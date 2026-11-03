@@ -216,6 +216,8 @@ pub struct IslandWindow {
     notification_list: gtk::Box,
     updating_notification_inhibit: Cell<bool>,
     search_entry: gtk::SearchEntry,
+    search_history: RefCell<search::SearchHistory>,
+    search_history_recalling: Cell<bool>,
     search_results: gtk::ListBox,
     search_status: gtk::Label,
     search_stack: gtk::Stack,

@@ -98,6 +98,17 @@ aggregate snapshot; Mithshell filters broadcasts to query IDs acknowledged on
 its own connection and ignores snapshots whose input no longer matches the
 entry.
 
+Use **↑/↓** to select results and **Alt+↑/↓** to recall older/newer search
+queries. Recall refreshes results and leaves the query editable with the cursor
+at the end. Moving past the newest query restores the draft you were typing;
+history stops at the oldest query without wrapping. Editing a recalled query
+starts a new draft.
+
+Each monitor's launcher keeps up to 100 distinct queries in memory for its
+lifetime. The final nonempty query is recorded when an action is launched or
+the launcher closes (including switching to dashboard/weather). Repeated queries
+move to the newest position; intermediate keystrokes are not recorded.
+
 The header reports:
 
 - aggregate result count;

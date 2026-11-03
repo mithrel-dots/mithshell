@@ -513,9 +513,11 @@ and results retain their originating session ID, even while another session is
 recording. Search, read, summary, cancellation responses, and prominent
 clarification questions are displayed separately from transcripts; they are
 never saved by Mithshell. Responses remain until another selected session or
-outcome replaces them, and long responses can be scrolled. Referenced note IDs
-appear in server-provided order. Saved results include acknowledgments and
-available processing/fallback/image metadata.
+outcome replaces them. Text stays on one line, with long text ellipsized so the
+bubble does not grow vertically. Live captions update while recording, and
+canceled capture dismisses the bubble. The bubble shows only
+status and main text, including saved-result acknowledgments. Session and note
+IDs, namespace, mode, and processing/image metadata are kept internal.
 
 Helper renewal preserves the conversation while resetting audio-meter state
 when the capture epoch changes. A new stream, daemon epoch, or reconnect

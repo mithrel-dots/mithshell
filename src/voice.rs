@@ -126,13 +126,24 @@ struct VoiceState {
 }
 
 impl VoiceState {
+    fn dismissed(&self) -> bool {
+        self.capture_state == "canceled"
+            || (self.outcome == Outcome::Canceled && !self.recording && self.pending.is_empty())
+    }
+
+    fn shown(&self) -> bool {
+        self.connected && !self.dismissed() && (self.active() || self.lingering)
+    }
+
     fn active(&self) -> bool {
         self.connected
+            && !self.dismissed()
+            && self.capture_state != "error"
             && (self.recording
                 || !self.pending.is_empty()
                 || matches!(
                     self.capture_state.as_str(),
-                    "starting" | "renewing" | "stopping" | "error"
+                    "starting" | "renewing" | "stopping"
                 )
                 || matches!(self.outcome, Outcome::Response | Outcome::Clarify))
     }
@@ -444,33 +455,16 @@ pub fn start(application: &gtk::Application, config: &AppConfig, animations: boo
     text.set_valign(gtk::Align::Center);
     let status = gtk::Label::new(None);
     status.add_css_class("voice-status");
-    let context = gtk::Label::new(None);
-    context.set_max_width_chars(36);
-    context.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let transcript = gtk::Label::new(None);
     transcript.add_css_class("voice-transcript");
     transcript.set_max_width_chars(36);
-    transcript.set_wrap(true);
-    transcript.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    let details = gtk::Label::new(None);
-    details.set_wrap(true);
-    details.set_max_width_chars(36);
+    transcript.set_single_line_mode(true);
+    transcript.set_ellipsize(gtk::pango::EllipsizeMode::Start);
     let xalign = if left { 0.0 } else { 1.0 };
     status.set_xalign(xalign);
-    context.set_xalign(xalign);
     transcript.set_xalign(xalign);
-    details.set_xalign(xalign);
     text.append(&status);
-    text.append(&context);
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    body.append(&transcript);
-    body.append(&details);
-    let scroll = gtk::ScrolledWindow::new();
-    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroll.set_max_content_height(360);
-    scroll.set_propagate_natural_height(true);
-    scroll.set_child(Some(&body));
-    text.append(&scroll);
+    text.append(&transcript);
 
     if left {
         surface.append(&orb);
@@ -482,7 +476,7 @@ pub fn start(application: &gtk::Application, config: &AppConfig, animations: boo
     }
     window.set_child(Some(&surface));
 
-    // Conversation responses can be long; allow scrolling while they are shown.
+    // Click-through.
     window.connect_realize(|window| {
         if let Some(surface) = window.surface() {
             surface.set_input_region(Some(&gtk::cairo::Region::create()));
@@ -540,26 +534,10 @@ pub fn start(application: &gtk::Application, config: &AppConfig, animations: boo
                 }
             }
             status.set_label(s.status());
-            let stream_context = [s.namespace.as_deref(), s.mode.as_deref()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
-            context.set_label(&stream_context);
-            context.set_visible(!stream_context.is_empty());
             let body = s.capture_error.as_deref().unwrap_or(&s.text);
             transcript.set_label(body);
             transcript.set_visible(!body.is_empty());
-            details.set_label(&s.details);
-            details.set_visible(!s.details.is_empty());
-            if let Some(surface) = presence.window.surface() {
-                if matches!(s.outcome, Outcome::Response | Outcome::Clarify) {
-                    surface.set_input_region(None);
-                } else {
-                    surface.set_input_region(Some(&gtk::cairo::Region::create()));
-                }
-            }
-            presence.set_shown(s.active() || s.lingering);
+            presence.set_shown(s.shown());
             orb.queue_draw();
         })
     };
@@ -568,6 +546,7 @@ pub fn start(application: &gtk::Application, config: &AppConfig, animations: boo
         let linger_generation = Rc::new(Cell::new(0_u64));
         while let Ok(event) = receiver.recv().await {
             let was_active = state.borrow().active();
+            let was_failed = state.borrow().capture_state == "error";
             let outcome = matches!(&event, VoiceEvent::Event(e)
                 if matches!(e.kind.as_str(), "note.saved" | "note.canceled" | "note.error" | "error"));
             {
@@ -586,7 +565,8 @@ pub fn start(application: &gtk::Application, config: &AppConfig, animations: boo
                 }
             }
             let settled = state.borrow().connected && was_active && !state.borrow().active();
-            if settled || outcome {
+            let capture_failed = !was_failed && state.borrow().capture_state == "error";
+            if (settled || outcome || capture_failed) && !state.borrow().dismissed() {
                 state.borrow_mut().lingering = true;
                 let generation = linger_generation.get().wrapping_add(1);
                 linger_generation.set(generation);
@@ -671,8 +651,11 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
             {
                 return;
             }
-            // Never infer attribution from the currently recording session.
-            if !event.note_session_id.is_empty() && !s.outcomes.contains_key(&event.note_session_id)
+            // Ambient revisions provide live captions during recording too.
+            // Displaying them does not attribute them to the active session.
+            if (event.note_session_id.is_empty() && s.recording)
+                || (!event.note_session_id.is_empty()
+                    && !s.outcomes.contains_key(&event.note_session_id))
             {
                 s.outcome = Outcome::None;
                 s.text = event.text.clone();
@@ -688,6 +671,9 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
                 "note.saved" => Outcome::Saved,
                 "conversation.response" if event.action.as_deref() == Some("clarify") => {
                     Outcome::Clarify
+                }
+                "conversation.response" if event.action.as_deref() == Some("cancel") => {
+                    Outcome::Canceled
                 }
                 "conversation.response" => Outcome::Response,
                 "note.canceled" => Outcome::Canceled,
@@ -732,6 +718,9 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
             s.lingering = true;
         }
         _ => {}
+    }
+    if s.dismissed() {
+        s.lingering = false;
     }
 }
 
@@ -846,6 +835,68 @@ mod tests {
     }
 
     #[test]
+    fn live_ambient_revisions_display_without_session_attribution() {
+        let mut s = state();
+        for (seq, revision, text) in [(0, 1, "live"), (1, 2, "live words"), (2, 1, "stale")] {
+            apply(
+                &mut s,
+                event(
+                    seq,
+                    json!({"type": "transcript", "utterance_id": "ambient",
+                "revision": revision, "text": text, "recording_note": true,
+                "active_note_session_id": "selected"}),
+                ),
+            );
+        }
+        assert_eq!(s.text, "live words");
+        assert!(s.displayed_session.is_empty());
+        assert!(s.transcripts["ambient"].note_session_id.is_empty());
+        assert!(s.shown());
+    }
+
+    #[test]
+    fn canceled_capture_hides_pending_work_and_responses_without_lingering() {
+        let mut s = state();
+        apply(
+            &mut s,
+            event(
+                0,
+                json!({"recording_note": true, "active_note_session_id": "pending"}),
+            ),
+        );
+        apply(
+            &mut s,
+            event(
+                1,
+                json!({"type": "conversation.response", "action": "clarify",
+            "note_session_id": "old", "text": "Which note?"}),
+            ),
+        );
+        assert!(s.shown());
+        apply(&mut s, event(2, json!({"capture_state": "canceled"})));
+        assert!(!s.active());
+        assert!(!s.lingering);
+        assert!(!s.shown());
+        apply(
+            &mut s,
+            event(
+                3,
+                json!({"capture_state": "canceled", "type": "level", "level": 0.0}),
+            ),
+        );
+        assert!(!s.shown());
+        apply(
+            &mut s,
+            event(
+                4,
+                json!({"capture_state": "streaming", "recording_note": true,
+            "active_note_session_id": "next"}),
+            ),
+        );
+        assert!(s.shown());
+    }
+
+    #[test]
     fn revisions_replace_and_delayed_results_keep_their_session() {
         let mut s = state();
         apply(&mut s, event(0, json!({})));
@@ -895,7 +946,9 @@ mod tests {
             "text": "ambient speech", "recording_note": true, "active_note_session_id": "new"}),
             ),
         );
-        assert_eq!(s.text, "Created it");
+        assert_eq!(s.text, "ambient speech");
+        assert!(s.displayed_session.is_empty());
+        assert_eq!(s.outcomes["old"].text, "Created it");
     }
 
     #[test]
@@ -985,7 +1038,7 @@ mod tests {
                 ),
             );
             assert_eq!(s.status(), label);
-            assert!(s.active());
+            assert_eq!(s.active(), action != "cancel");
             assert!(s.transcripts.is_empty());
             assert_eq!(s.outcomes["s"].note_ids.as_ref().unwrap(), &["z", "a"]);
             assert!(s.details.contains("1. z\n2. a"));
@@ -1160,6 +1213,47 @@ mod tests {
             ),
         );
         assert_eq!(s.status(), "Capture failed");
-        assert!(s.active());
+        assert!(!s.active());
+    }
+
+    #[test]
+    fn retained_capture_error_does_not_keep_bubble_active() {
+        let mut s = state();
+        apply(
+            &mut s,
+            event(
+                0,
+                json!({"recording_note": true, "active_note_session_id": "pending"}),
+            ),
+        );
+        apply(
+            &mut s,
+            event(
+                1,
+                json!({"type": "conversation.response", "action": "clarify",
+            "note_session_id": "old", "text": "Which note?"}),
+            ),
+        );
+        apply(
+            &mut s,
+            event(
+                2,
+                json!({"capture_state": "error", "capture_error": "Helper failed"}),
+            ),
+        );
+        assert!(!s.active());
+        // The UI gives a new capture error the normal outcome linger interval.
+        s.lingering = true;
+        assert!(s.shown());
+        s.lingering = false;
+        assert!(!s.shown());
+        apply(
+            &mut s,
+            event(
+                3,
+                json!({"capture_state": "error", "capture_error": "Helper failed"}),
+            ),
+        );
+        assert!(!s.shown());
     }
 }

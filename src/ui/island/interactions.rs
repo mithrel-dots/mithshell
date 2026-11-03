@@ -413,6 +413,15 @@ impl IslandWindow {
         // `schedule_search` own the coalescing window.
         self.search_entry.set_search_delay(0);
         let weak = Rc::downgrade(self);
+        self.search_entry.connect_changed(move |_| {
+            if let Some(island) = weak.upgrade()
+                && !island.search_history_recalling.get()
+            {
+                // Editing a recalled query makes it the new draft.
+                island.search_history.borrow_mut().reset_navigation();
+            }
+        });
+        let weak = Rc::downgrade(self);
         self.search_entry.connect_search_changed(move |entry| {
             if let Some(island) = weak.upgrade() {
                 island.schedule_search(entry.text().to_string());
@@ -481,6 +490,12 @@ impl IslandWindow {
                     if let Some(row) = island.search_results.row_at_index(index) {
                         island.open_search_actions(index, &row);
                     }
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Up | gdk::Key::Down
+                    if results_active && modifiers.contains(gdk::ModifierType::ALT_MASK) =>
+                {
+                    island.recall_search_query(key == gdk::Key::Up);
                     glib::Propagation::Stop
                 }
                 gdk::Key::Down if results_active => {

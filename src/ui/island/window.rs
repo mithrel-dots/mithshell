@@ -511,6 +511,8 @@ impl IslandWindow {
             dashboard_open: Cell::new(false),
             island_hovered: Cell::new(false),
             search_open: Cell::new(false),
+            search_history: RefCell::new(search::SearchHistory::default()),
+            search_history_recalling: Cell::new(false),
             weather_open: Cell::new(false),
             search_connected: Cell::new(false),
             search_generation: Cell::new(0),
@@ -724,7 +726,7 @@ impl IslandWindow {
 
     pub fn open(self: &Rc<Self>) {
         self.clear_osd();
-        self.search_open.set(false);
+        self.finish_search_session();
         self.weather_open.set(false);
         self.dashboard_open.set(true);
         self.reconcile_view();
@@ -740,7 +742,7 @@ impl IslandWindow {
         self.search_action_generation
             .set(self.search_action_generation.get().wrapping_add(1));
         self.clear_osd();
-        self.search_open.set(false);
+        self.finish_search_session();
         self.reconcile_view();
         self.dismiss_search_window(self.geometry_for_view(self.current_view.get()));
     }
@@ -751,7 +753,7 @@ impl IslandWindow {
     pub fn open_weather(self: &Rc<Self>) {
         self.clear_osd();
         self.dashboard_open.set(false);
-        self.search_open.set(false);
+        self.finish_search_session();
         self.weather_open.set(true);
         if self.latest_weather.borrow().is_none() {
             self.weather_status.set_label("FETCHING FORECAST");

@@ -34,6 +34,58 @@ const SEARCH_THROTTLE: Duration = Duration::from_millis(16);
 /// far too expensive to issue for every intermediate row.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
 
+/// Oldest-first, in-memory query history for this launcher's lifetime.
+#[derive(Default)]
+pub(super) struct SearchHistory {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+    draft: String,
+}
+
+impl SearchHistory {
+    fn record(&mut self, query: &str) {
+        self.reset_navigation();
+        if query.trim().is_empty() {
+            return;
+        }
+        self.entries.retain(|entry| entry != query);
+        self.entries.push(query.to_owned());
+        if self.entries.len() > 100 {
+            self.entries.remove(0);
+        }
+    }
+
+    pub(super) fn reset_navigation(&mut self) {
+        self.cursor = None;
+        self.draft.clear();
+    }
+
+    fn recall(&mut self, older: bool, current: &str) -> Option<String> {
+        if older {
+            let index = match self.cursor {
+                Some(0) => return None,
+                Some(index) => index - 1,
+                None => {
+                    let index = self.entries.len().checked_sub(1)?;
+                    self.draft = current.to_owned();
+                    index
+                }
+            };
+            self.cursor = Some(index);
+            Some(self.entries[index].clone())
+        } else {
+            let index = self.cursor? + 1;
+            if index == self.entries.len() {
+                self.cursor = None;
+                Some(std::mem::take(&mut self.draft))
+            } else {
+                self.cursor = Some(index);
+                Some(self.entries[index].clone())
+            }
+        }
+    }
+}
+
 pub(super) struct SearchWidgets {
     pub(super) root: gtk::Box,
     pub(super) entry: gtk::SearchEntry,
@@ -87,7 +139,16 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
     status.add_css_class("search-status");
     status.set_halign(Align::Start);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    root.append(&status);
+    status.set_hexpand(true);
+    let status_row = gtk::Box::new(Orientation::Horizontal, metrics.spacing(9));
+    let history_hint = gtk::Label::new(Some("Alt+↑↓ History"));
+    history_hint.add_css_class("search-status");
+    history_hint.set_tooltip_text(Some(
+        "Alt+↑: older query · Alt+↓: newer query or your draft",
+    ));
+    status_row.append(&status);
+    status_row.append(&history_hint);
+    root.append(&status_row);
 
     let results = gtk::ListBox::new();
     results.add_css_class("search-results");
@@ -890,6 +951,7 @@ impl IslandWindow {
         self.embed_current_notification_for_search();
         self.search_plugin_toggle.set_active(false);
         self.search_stack.set_visible_child_name("results");
+        self.search_history.borrow_mut().reset_navigation();
         self.search_entry.set_text("");
         clear_list_box(&self.search_results);
         *self.search_snapshot.borrow_mut() = None;
@@ -1116,6 +1178,34 @@ impl IslandWindow {
         }
     }
 
+    pub(super) fn finish_search_session(&self) {
+        if self.search_open.replace(false) {
+            self.record_search_query();
+        }
+    }
+
+    fn record_search_query(&self) {
+        self.search_history
+            .borrow_mut()
+            .record(self.search_entry.text().as_str());
+    }
+
+    pub(super) fn recall_search_query(&self, older: bool) {
+        let query = self
+            .search_history
+            .borrow_mut()
+            .recall(older, self.search_entry.text().as_str());
+        if let Some(query) = query {
+            // `changed` is synchronous; keep programmatic recall from ending
+            // navigation, while letting `search-changed` dispatch as usual.
+            self.search_history_recalling.set(true);
+            self.search_entry.set_text(&query);
+            self.search_history_recalling.set(false);
+            self.search_entry.grab_focus();
+            self.search_entry.set_position(-1);
+        }
+    }
+
     pub(super) fn schedule_search(self: &Rc<Self>, text: String) {
         let generation = self.search_generation.get().wrapping_add(1);
         self.search_generation.set(generation);
@@ -1200,6 +1290,7 @@ impl IslandWindow {
     pub(super) fn execute_search_action(self: &Rc<Self>, index: i32, action: &TarragonAction) {
         if action.action_type.as_deref() == Some("query_replace") {
             if let Some(query) = action.query.as_deref() {
+                self.record_search_query();
                 self.search_entry.set_text(query);
                 self.search_entry.grab_focus();
             } else {
@@ -1220,6 +1311,7 @@ impl IslandWindow {
         };
         self.search_selection_keep_open
             .set(action.action_type.as_deref() == Some("keep_open"));
+        self.record_search_query();
         (self.actions.select)(TarragonSelection {
             query_id: snapshot.query_id,
             plugin: result.plugin.clone(),
@@ -1329,6 +1421,63 @@ fn focus_integrated_search_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_history_restores_draft_and_stops_at_boundaries() {
+        let mut history = SearchHistory::default();
+        assert_eq!(history.recall(true, "draft"), None);
+        assert_eq!(history.recall(false, "draft"), None);
+        history.record("first");
+        history.record("second");
+
+        assert_eq!(history.recall(true, "draft"), Some("second".into()));
+        assert_eq!(history.recall(true, "second"), Some("first".into()));
+        assert_eq!(history.recall(true, "first"), None);
+        assert_eq!(history.recall(false, "first"), Some("second".into()));
+        assert_eq!(history.recall(false, "second"), Some("draft".into()));
+        assert_eq!(history.recall(false, "draft"), None);
+
+        assert_eq!(history.recall(true, ""), Some("second".into()));
+        assert_eq!(history.recall(false, "second"), Some(String::new()));
+    }
+
+    #[test]
+    fn search_history_editing_and_recording_start_fresh_navigation() {
+        let mut history = SearchHistory::default();
+        history.record("first");
+        history.record("second");
+        history.recall(true, "original draft");
+        history.reset_navigation(); // the entry's user-edit signal
+        assert_eq!(history.recall(false, "edited second"), None);
+        assert_eq!(history.recall(true, "edited second"), Some("second".into()));
+        assert_eq!(
+            history.recall(false, "second"),
+            Some("edited second".into())
+        );
+
+        history.recall(true, "draft");
+        history.record("third"); // action launch or close while browsing
+        assert_eq!(history.recall(true, "new draft"), Some("third".into()));
+        assert_eq!(history.recall(false, "third"), Some("new draft".into()));
+    }
+
+    #[test]
+    fn search_history_deduplicates_bounds_and_preserves_query_text() {
+        let mut history = SearchHistory::default();
+        history.record(" \t ");
+        for index in 0..101 {
+            history.record(&format!("query {index}"));
+        }
+        history.record("query 50");
+        assert_eq!(history.entries.len(), 100);
+        assert_eq!(history.entries.first().unwrap(), "query 1");
+        assert_eq!(history.recall(true, ""), Some("query 50".into()));
+        assert_eq!(history.recall(true, "query 50"), Some("query 100".into()));
+
+        history.record("= résumé ");
+        assert_eq!(history.entries.len(), 100);
+        assert_eq!(history.recall(true, ""), Some("= résumé ".into()));
+    }
 
     #[test]
     #[ignore = "requires an isolated GTK display; run scripts/run-ui-regressions-gtk.py"]
