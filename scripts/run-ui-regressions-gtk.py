@@ -49,7 +49,7 @@ def stop(process, group=False):
 
 with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
     runtime = pathlib.Path(name)
-    for directory in ("tmp", "cache", "config", "data", "chromium"):
+    for directory in ("tmp", "cache", "config", "data", "state", "chromium"):
         (runtime / directory).mkdir(mode=0o700)
     gtk_css = pathlib.Path.home() / ".config" / "gtk-4.0" / "gtk.css"
     if gtk_css.is_file():
@@ -63,6 +63,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
         XDG_CACHE_HOME=str(runtime / "cache"),
         XDG_CONFIG_HOME=str(runtime / "config"),
         XDG_DATA_HOME=str(runtime / "data"),
+        XDG_STATE_HOME=str(runtime / "state"),
         XDG_RUNTIME_DIR=str(runtime),
         GDK_BACKEND="broadway",
         BROADWAY_DISPLAY=f":{os.getpid()}",
