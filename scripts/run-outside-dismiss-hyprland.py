@@ -47,7 +47,7 @@ def freeze_test_binary(env, destination):
 
 
 if "--variant" not in sys.argv:
-    with tempfile.TemporaryDirectory(prefix="od-tests-", dir="/tmp/opencode") as name:
+    with tempfile.TemporaryDirectory(prefix="od-tests-") as name:
         variant = os.environ.copy()
         variant["CARGO_TARGET_DIR"] = str(ROOT / "target/ui-regressions-cargo")
         variant["MITHSHELL_NATIVE_TEST_BINARY"] = freeze_test_binary(variant, pathlib.Path(name) / "tests")
@@ -59,7 +59,7 @@ if "--variant" not in sys.argv:
                     print(f"native fixture: independent={independent} circles={circles} source={source}", flush=True)
                     subprocess.run([sys.executable, __file__, "--variant"], env=variant, check=True)
     raise SystemExit(0)
-with tempfile.TemporaryDirectory(prefix="od-", dir="/tmp/opencode") as name:
+with tempfile.TemporaryDirectory(prefix="od-") as name:
     runtime = pathlib.Path(name)
     runtime.chmod(0o700)
     env = os.environ.copy()

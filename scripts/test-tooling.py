@@ -61,5 +61,33 @@ class GtkIsolationTests(unittest.TestCase):
                                  [sandbox / "target/ui-regressions-cargo"])
 
 
+class NativeTempTests(unittest.TestCase):
+    def test_both_entry_paths_honor_tmpdir_without_external_commands(self):
+        for variant in (False, True):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as name:
+                parent = Path(name) / "portable-tmp"
+                parent.mkdir()
+                runner = ROOT / "scripts/run-outside-dismiss-hyprland.py"
+                argv = [str(runner), *(["--variant"] if variant else [])]
+
+                def inspect_boundary(command, **kwargs):
+                    self.assertEqual(command[0], "wayland-scanner" if variant else "cargo")
+                    directories = list(parent.iterdir())
+                    self.assertEqual(len(directories), 1)
+                    self.assertTrue(directories[0].name.startswith("od-"))
+                    self.assertEqual(directories[0].stat().st_mode & 0o777, 0o700)
+                    raise BoundaryReached
+
+                with mock.patch.dict(os.environ, {"TMPDIR": str(parent),
+                                                  "MITHSHELL_PRIVATE_NATIVE_BUS": "1"}), \
+                        mock.patch("tempfile.tempdir", None), \
+                        mock.patch("sys.argv", argv), \
+                        mock.patch("subprocess.run", side_effect=inspect_boundary) as run:
+                    with self.assertRaises(BoundaryReached):
+                        runpy.run_path(str(runner), run_name="__main__")
+                    run.assert_called_once()
+                self.assertEqual(list(parent.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()
