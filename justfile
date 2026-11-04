@@ -5,8 +5,10 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Paths
 project_dir := justfile_directory()
-release_binary := project_dir / "target/release/mithshell"
-debug_binary := project_dir / "target/debug/mithshell"
+# Cargo resolves CARGO_TARGET_DIR and .cargo/config.toml (including relative paths).
+target_dir := `cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'`
+release_binary := target_dir / "release/mithshell"
+debug_binary := target_dir / "debug/mithshell"
 bin_dir := env("HOME") / ".local/bin"
 bin_symlink := bin_dir / "mithshell"
 zsh_completion_dir := env("HOME") / ".zsh/completions"
@@ -33,20 +35,20 @@ build-debug *FLAGS:
 
 [doc("Symlink the release binary to ~/.local/bin/mithshell")]
 install-binary: build
-    mkdir -p {{ bin_dir }}
-    ln -sfn {{ release_binary }} {{ bin_symlink }}
+    mkdir -p {{ quote(bin_dir) }}
+    ln -sfn {{ quote(release_binary) }} {{ quote(bin_symlink) }}
     @echo "Binary symlinked to {{ bin_symlink }}"
 
 [doc("Symlink the debug binary to ~/.local/bin/mithshell")]
 install-debug-binary: build-debug
-    mkdir -p {{ bin_dir }}
-    ln -sfn {{ debug_binary }} {{ bin_symlink }}
+    mkdir -p {{ quote(bin_dir) }}
+    ln -sfn {{ quote(debug_binary) }} {{ quote(bin_symlink) }}
     @echo "Debug binary symlinked to {{ bin_symlink }}"
 
 [doc("Generate the current Zsh completion script")]
 install-completions: build
-    mkdir -p {{ zsh_completion_dir }}
-    {{ release_binary }} completions zsh > {{ zsh_completion_file }}
+    mkdir -p {{ quote(zsh_completion_dir) }}
+    {{ quote(release_binary) }} completions zsh > {{ quote(zsh_completion_file) }}
     @echo "Zsh completions installed at {{ zsh_completion_file }}"
 
 [doc("Install the example config only when no config exists")]
@@ -117,35 +119,35 @@ check: fmt-check lint test build
 
 [doc("Run the debug daemon in the foreground")]
 daemon *FLAGS: build-debug
-    {{ debug_binary }} daemon {{ FLAGS }}
+    {{ quote(debug_binary) }} daemon {{ FLAGS }}
 
 [doc("Run the debug daemon without animations")]
 daemon-static *FLAGS: build-debug
-    {{ debug_binary }} daemon --no-animations {{ FLAGS }}
+    {{ quote(debug_binary) }} daemon --no-animations {{ FLAGS }}
 
 [doc("Open the TarraGon launcher on the focused monitor")]
 search *FLAGS: build-debug
-    {{ debug_binary }} search {{ FLAGS }}
+    {{ quote(debug_binary) }} search {{ FLAGS }}
 
 [doc("Toggle the dashboard on the focused monitor")]
 toggle *FLAGS: build-debug
-    {{ debug_binary }} toggle {{ FLAGS }}
+    {{ quote(debug_binary) }} toggle {{ FLAGS }}
 
 [doc("Close all Mithshell overlays")]
 close: build-debug
-    {{ debug_binary }} close --monitor all
+    {{ quote(debug_binary) }} close --monitor all
 
 [doc("Print daemon status as JSON")]
 status: build-debug
-    {{ debug_binary }} status --json
+    {{ quote(debug_binary) }} status --json
 
 [doc("Reload the running daemon configuration")]
 reload: build-debug
-    {{ debug_binary }} reload
+    {{ quote(debug_binary) }} reload
 
 [doc("Print CLI help")]
 help: build-debug
-    {{ debug_binary }} --help
+    {{ quote(debug_binary) }} --help
 
 # --- Benchmarking ------------------------------------------------------------
 
