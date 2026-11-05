@@ -184,8 +184,21 @@ impl PreviewEngine {
 
         let truncated_bytes = bytes.len() > MAX_TEXT_BYTES;
         bytes.truncate(MAX_TEXT_BYTES);
-        while std::str::from_utf8(&bytes).is_err() && bytes.pop().is_some() {}
-        let mut text = String::from_utf8(bytes).map_err(|_| "text preview is not UTF-8")?;
+        let mut text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                let invalid = error.utf8_error();
+                if !truncated_bytes || invalid.error_len().is_some() {
+                    return Err("text preview is not UTF-8".into());
+                }
+                // Only an incomplete code point at the byte cap may be dropped.
+                // UTF-8 validation already established that this prefix is valid.
+                let mut bytes = error.into_bytes();
+                bytes.truncate(invalid.valid_up_to());
+                // SAFETY: valid_up_to() identifies the fully validated prefix.
+                unsafe { String::from_utf8_unchecked(bytes) }
+            }
+        };
         let language = language_hint.or_else(|| detect_language(path, text.lines().next()));
 
         let mut line_count = text.lines().count();
@@ -842,6 +855,56 @@ mod tests {
                 .contains(&("Language".into(), "Rust".into()))
         );
         assert!(preview.metadata.contains(&("Lines".into(), "3".into())));
+    }
+
+    #[test]
+    fn text_byte_cap_only_discards_an_incomplete_final_code_point() {
+        let path = temporary_path("txt");
+        for character in ["é", "€", "😀"] {
+            for split in 1..character.len() {
+                let prefix = "a".repeat(MAX_TEXT_BYTES - split);
+                fs::write(&path, format!("{prefix}{character}suffix")).unwrap();
+                let preview = PreviewEngine::new()
+                    .load_text(&path, &path.metadata().unwrap(), None)
+                    .unwrap();
+                let PreviewContent::Text { text, .. } = preview.content else {
+                    panic!("expected text preview");
+                };
+                assert_eq!(text, prefix);
+                assert!(preview.metadata.iter().any(|(key, _)| key == "Preview"));
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_text_is_rejected_and_the_next_preview_loads() {
+        let path = temporary_path("rs");
+        let mut engine = PreviewEngine::new();
+        // An interior error with a large valid suffix used to trigger quadratic
+        // rescanning and silently discard everything after the invalid byte.
+        let mut bytes = vec![b'a'; MAX_TEXT_BYTES + 1];
+        bytes[MAX_TEXT_BYTES / 2] = 0xff;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            engine.load(&path, (640, 480)).unwrap_err(),
+            "text preview is not UTF-8"
+        );
+        // Incomplete encoding at EOF (including exactly at the cap) is not
+        // truncation introduced by the preview and must also be rejected.
+        for length in [7, MAX_TEXT_BYTES] {
+            let mut bytes = vec![b'a'; length];
+            bytes[length - 1] = 0xe2;
+            fs::write(&path, bytes).unwrap();
+            assert!(engine.load(&path, (640, 480)).is_err());
+        }
+        fs::write(&path, "fn main() {}\n").unwrap();
+        let preview = engine.load(&path, (640, 480)).unwrap();
+        fs::remove_file(path).unwrap();
+        let PreviewContent::Text { text, .. } = preview.content else {
+            panic!("expected text preview");
+        };
+        assert_eq!(text, "fn main() {}\n");
     }
 
     #[test]
