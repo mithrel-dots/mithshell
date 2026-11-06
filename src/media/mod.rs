@@ -49,7 +49,9 @@ fn run_mpris_listener(
             let Some((name, _, _)) = signal.parameters.get::<(String, String, String)>() else {
                 return;
             };
-            if is_mpris_service(&name) && !publish(signal.connection, &name_sender, &name_latest) {
+            if is_mpris_service(&name)
+                && !publish(signal.connection, &name_sender, &name_latest, false)
+            {
                 name_loop.quit();
             }
         },
@@ -67,17 +69,40 @@ fn run_mpris_listener(
         gio::DBusSignalFlags::NONE,
         move |signal| {
             if relevant_property_change(signal.parameters)
-                && !publish(signal.connection, &property_sender, &property_latest)
+                && !publish(signal.connection, &property_sender, &property_latest, false)
             {
                 property_loop.quit();
             }
         },
     );
 
-    if publish(&connection, &sender, &latest) {
+    let seek_sender = sender.clone();
+    let seek_latest = latest.clone();
+    let seek_loop = main_loop.clone();
+    let seeked = connection.subscribe_to_signal(
+        None,
+        Some(PLAYER_INTERFACE),
+        Some("Seeked"),
+        Some(PLAYER_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            if !handle_seeked(signal.parameters, || {
+                // Re-query all players so a background player's seek cannot set
+                // the active player's position. Force delivery even if the seek
+                // returns to the last captured position: the UI must rebase its
+                // interpolation clock in that case too.
+                publish(signal.connection, &seek_sender, &seek_latest, true)
+            }) {
+                seek_loop.quit();
+            }
+        },
+    );
+
+    if publish(&connection, &sender, &latest, false) {
         main_loop.run();
     }
-    drop([names, properties]);
+    drop([names, properties, seeked]);
     Ok(())
 }
 
@@ -85,6 +110,7 @@ fn publish(
     connection: &gio::DBusConnection,
     sender: &Sender<Option<MediaState>>,
     latest: &RefCell<Option<MediaState>>,
+    force: bool,
 ) -> bool {
     let state = match query_active_media(connection) {
         Ok(state) => state,
@@ -93,11 +119,28 @@ fn publish(
             return !sender.is_closed();
         }
     };
-    if *latest.borrow() == state {
+    publish_state(sender, latest, state, force)
+}
+
+fn publish_state(
+    sender: &Sender<Option<MediaState>>,
+    latest: &RefCell<Option<MediaState>>,
+    state: Option<MediaState>,
+    force: bool,
+) -> bool {
+    if !force && *latest.borrow() == state {
         return !sender.is_closed();
     }
     *latest.borrow_mut() = state.clone();
     sender.try_send(state).is_ok()
+}
+
+fn handle_seeked(parameters: &glib::Variant, refresh: impl FnOnce() -> bool) -> bool {
+    if parameters.get::<(i64,)>().is_some() {
+        refresh()
+    } else {
+        true
+    }
 }
 
 fn query_active_media(connection: &gio::DBusConnection) -> Result<Option<MediaState>> {
@@ -174,7 +217,17 @@ fn relevant_property_change(parameters: &glib::Variant) -> bool {
         return false;
     };
     interface == PLAYER_INTERFACE
-        && ["PlaybackStatus", "Metadata"].iter().any(|property| {
+        && [
+            "PlaybackStatus",
+            "Metadata",
+            "Position",
+            "CanPlay",
+            "CanPause",
+            "CanGoNext",
+            "CanGoPrevious",
+        ]
+        .iter()
+        .any(|property| {
             changed.contains_key(*property) || invalidated.iter().any(|value| value == property)
         })
 }
@@ -308,6 +361,112 @@ mod tests {
             ("PlaybackStatus".to_owned(), status.to_variant()),
             ("Metadata".to_owned(), metadata.to_variant()),
         ])
+    }
+
+    #[test]
+    fn seeked_refreshes_the_snapshot_and_rebases_even_an_unchanged_position() {
+        let active = media_player_from_properties(
+            "org.mpris.MediaPlayer2.spotify",
+            &properties("Playing", "Active track"),
+            None,
+        )
+        .unwrap();
+        let mut background = media_player_from_properties(
+            "org.mpris.MediaPlayer2.vlc",
+            &properties("Paused", "Background track"),
+            None,
+        )
+        .unwrap();
+        let initial =
+            MediaState::from_player(active.clone(), vec![active.clone(), background.clone()]);
+        let latest = RefCell::new(Some(initial.clone()));
+        let (sender, receiver) = async_channel::unbounded();
+
+        // Exercise the same handler and publication path as the subscription,
+        // replacing only the D-Bus query with a deterministic fresh snapshot.
+        assert!(handle_seeked(&(0_i64,).to_variant(), || {
+            publish_state(&sender, &latest, Some(initial.clone()), true)
+        }));
+        assert_eq!(receiver.try_recv().unwrap(), Some(initial.clone()));
+        assert!(publish_state(&sender, &latest, Some(initial), false));
+        assert!(
+            receiver.try_recv().is_err(),
+            "ordinary refreshes still deduplicate"
+        );
+
+        background.position_us = 90_000_000;
+        let refreshed = MediaState::from_player(active.clone(), vec![active, background]);
+        assert!(handle_seeked(&(90_000_000_i64,).to_variant(), || {
+            publish_state(&sender, &latest, Some(refreshed.clone()), true)
+        }));
+        let received = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(received.service, "org.mpris.MediaPlayer2.spotify");
+        assert_eq!(received.position_us, 0, "do not seek the wrong player");
+        assert_eq!(received.players[1].position_us, 90_000_000);
+
+        let mut moved = refreshed.players[0].clone();
+        moved.position_us = 30_000_000;
+        let refreshed = MediaState::from_player(moved.clone(), vec![moved]);
+        assert!(handle_seeked(&(30_000_000_i64,).to_variant(), || {
+            publish_state(&sender, &latest, Some(refreshed), true)
+        }));
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap().position_us,
+            30_000_000
+        );
+
+        for malformed in [
+            ().to_variant(),
+            ("bad",).to_variant(),
+            (1_u64,).to_variant(),
+        ] {
+            assert!(handle_seeked(&malformed, || panic!("must not refresh")));
+        }
+        drop(receiver);
+        assert!(
+            !handle_seeked(&(0_i64,).to_variant(), || {
+                publish_state(&sender, &latest, None, true)
+            }),
+            "a closed receiver stops the listener"
+        );
+    }
+
+    #[test]
+    fn refreshes_changed_and_invalidated_player_properties() {
+        for property in [
+            "PlaybackStatus",
+            "Metadata",
+            "Position",
+            "CanPlay",
+            "CanPause",
+            "CanGoNext",
+            "CanGoPrevious",
+        ] {
+            let changed = HashMap::from([(property.to_owned(), false.to_variant())]);
+            assert!(relevant_property_change(
+                &(PLAYER_INTERFACE, changed.clone(), Vec::<String>::new()).to_variant()
+            ));
+            assert!(relevant_property_change(
+                &(
+                    PLAYER_INTERFACE,
+                    HashMap::<String, glib::Variant>::new(),
+                    vec![property]
+                )
+                    .to_variant()
+            ));
+            assert!(!relevant_property_change(
+                &(ROOT_INTERFACE, changed, Vec::<String>::new()).to_variant()
+            ));
+        }
+        assert!(!relevant_property_change(&().to_variant()));
+        assert!(!relevant_property_change(
+            &(
+                PLAYER_INTERFACE,
+                HashMap::from([("Volume", 1.0_f64.to_variant())]),
+                Vec::<String>::new()
+            )
+                .to_variant()
+        ));
     }
 
     #[test]
