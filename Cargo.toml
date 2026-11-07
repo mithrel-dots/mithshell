@@ -41,6 +41,7 @@ tree-sitter-typescript = "0.23.2"
 tree-sitter-yaml = "0.7.2"
 ureq = "3.3.0"
 wait-timeout = "0.2.1"
+zeroize = "1.9"
 
 [profile.release]
 # A long-lived shell daemon benefits more from a small resident image than

@@ -19,6 +19,7 @@ use std::{
 
 use async_channel::Sender;
 use log::{info, warn};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use pam::Outcome;
 
@@ -46,10 +47,27 @@ const MITHSHELL_SERVICE_FILE: &str = "/etc/pam.d/mithshell";
 /// `generation` lets the UI discard the answer to an attempt it has already
 /// abandoned (for example because the session was torn down while a slow
 /// PAM module was still deliberating).
+///
+/// This request owns the secret and wipes it on drop, including when a send
+/// fails or a queued request is discarded without being authenticated.
 pub struct AuthRequest {
     pub generation: u64,
     pub password: String,
 }
+
+impl Zeroize for AuthRequest {
+    fn zeroize(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl Drop for AuthRequest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for AuthRequest {}
 
 /// A message from the authentication worker for a given attempt.
 pub enum AuthEvent {
@@ -141,16 +159,16 @@ pub fn start_authenticator(
     let handle = thread::spawn(move || {
         let user = current_user();
         while let Ok(request) = receiver.recv_blocking() {
-            let mut password = request.password;
             let generation = request.generation;
             let progress_events = events.clone();
-            let outcome = pam::authenticate(service, &user, &password, &mut |message| {
+            let outcome = pam::authenticate(service, &user, &request.password, &mut |message| {
                 let _ = progress_events.send_blocking(AuthEvent::Progress {
                     generation,
                     message,
                 });
             });
-            password.clear();
+            // Wipe before publishing the verdict, not at the end of the loop.
+            drop(request);
             if events
                 .send_blocking(AuthEvent::Result {
                     generation,
@@ -168,6 +186,52 @@ pub fn start_authenticator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_password_wiped(mut request: AuthRequest) {
+        fn requires_wipe_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        requires_wipe_on_drop(&request);
+        let address = request.password.as_ptr().addr();
+        let length = request.password.len();
+        let capacity = request.password.capacity();
+        request.zeroize();
+        assert!(request.password.is_empty());
+        assert_eq!(request.password.capacity(), capacity);
+        assert_eq!(request.password.as_ptr().addr(), address);
+        // SAFETY: String::zeroize retains the allocation, overwriting all of
+        // its capacity before clearing its length. The original initialized
+        // bytes remain readable until request is dropped below.
+        let bytes = unsafe { std::slice::from_raw_parts(request.password.as_ptr(), length) };
+        assert!(bytes.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn owned_request_wipes_the_original_password_allocation() {
+        assert_password_wiped(AuthRequest {
+            generation: next_auth_generation(),
+            password: "test password".to_owned(),
+        });
+    }
+
+    #[test]
+    fn rejected_and_queued_requests_retain_zeroizing_ownership() {
+        let (sender, receiver) = async_channel::unbounded();
+        sender
+            .try_send(AuthRequest {
+                generation: next_auth_generation(),
+                password: "queued password".to_owned(),
+            })
+            .unwrap();
+        receiver.close();
+        let rejected = sender
+            .try_send(AuthRequest {
+                generation: next_auth_generation(),
+                password: "rejected password".to_owned(),
+            })
+            .unwrap_err()
+            .into_inner();
+        assert_password_wiped(rejected);
+        assert_password_wiped(receiver.try_recv().unwrap());
+    }
 
     #[test]
     fn late_auth_events_cannot_authorize_a_replacement_session() {

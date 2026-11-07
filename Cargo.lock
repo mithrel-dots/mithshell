@@ -1377,6 +1377,7 @@ dependencies = [
  "tree-sitter-yaml",
  "ureq",
  "wait-timeout",
+ "zeroize",
 ]
 
 [[package]]
