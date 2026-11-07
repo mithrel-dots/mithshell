@@ -611,14 +611,18 @@ impl LockSession {
             return;
         };
         let monitors = display.monitors();
+        let deadline = std::time::Instant::now() + backdrop::CAPTURE_TIMEOUT;
         for index in 0..monitors.n_items() {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() else {
                 continue;
             };
             let Some(connector) = monitor.connector().map(|value| value.to_string()) else {
                 continue;
             };
-            match backdrop::capture(&connector) {
+            match backdrop::capture(&connector, deadline) {
                 Ok(image) => {
                     self.captures.borrow_mut().insert(connector, image);
                 }
