@@ -10,7 +10,10 @@ mod pam;
 use std::{
     ffi::CStr,
     path::Path,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -18,6 +21,20 @@ use async_channel::Sender;
 use log::{info, warn};
 
 pub use pam::Outcome;
+
+/// Process-wide IDs must never repeat, even when a lock session is replaced
+/// while the persistent PAM worker is still handling its previous request.
+pub(crate) fn next_auth_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .expect("authentication attempt IDs exhausted")
+}
+
+pub(crate) fn auth_event_is_current(current: u64, busy: bool, incoming: u64) -> bool {
+    busy && current != 0 && current == incoming
+}
 
 /// Written by an administrator who wants the lock screen to use a stack
 /// other than `login` -- for example one that adds `pam_fprintd` but omits
@@ -151,6 +168,29 @@ pub fn start_authenticator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_auth_events_cannot_authorize_a_replacement_session() {
+        let (sender, receiver) = async_channel::unbounded();
+        let old_attempt = next_auth_generation();
+        // Model a slow worker completing after the old session was discarded.
+        sender
+            .try_send(AuthEvent::Result {
+                generation: old_attempt,
+                outcome: Outcome::Granted,
+            })
+            .unwrap();
+        assert!(!auth_event_is_current(0, false, old_attempt));
+        let new_attempt = next_auth_generation();
+        let AuthEvent::Result { generation, .. } = receiver.try_recv().unwrap() else {
+            panic!("expected a fake authentication result");
+        };
+        assert!(!auth_event_is_current(new_attempt, true, generation));
+        assert!(auth_event_is_current(new_attempt, true, new_attempt));
+        // Once resolved, duplicate results/progress are no longer authoritative.
+        assert!(!auth_event_is_current(new_attempt, false, new_attempt));
+        assert!(next_auth_generation() > new_attempt);
+    }
 
     /// `service_name` caches in a process-wide `OnceLock`, so the override
     /// and detection paths cannot be asserted independently from the same

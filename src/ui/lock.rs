@@ -386,8 +386,7 @@ pub struct LockSession {
     power: LockPowerAction,
     on_ended: LockEndedAction,
     state_changed: LockStateAction,
-    /// Incremented per attempt so a verdict that arrives after the user has
-    /// already typed something else is ignored.
+    /// Process-wide attempt ID; zero means this session has not submitted.
     generation: Cell<u64>,
     /// Set while PAM is deliberating; blocks further submissions.
     busy: Cell<bool>,
@@ -747,7 +746,7 @@ impl LockSession {
         if self.busy.get() {
             return;
         }
-        let generation = self.generation.get().wrapping_add(1);
+        let generation = crate::lock::next_auth_generation();
         self.generation.set(generation);
         self.busy.set(true);
         // Disabling the entry is not just cosmetic: PAM sleeps for seconds
@@ -771,7 +770,9 @@ impl LockSession {
     /// `pam_u2f`'s "Please touch the device"). Ignored if it belongs to an
     /// attempt the user has already abandoned.
     pub fn progress(&self, generation: u64, message: &str) {
-        if generation != self.generation.get() || message.is_empty() {
+        if !crate::lock::auth_event_is_current(self.generation.get(), self.busy.get(), generation)
+            || message.is_empty()
+        {
             return;
         }
         self.broadcast_status(message, false);
@@ -782,7 +783,7 @@ impl LockSession {
     /// [`Instance::unlock`][gtk4_session_lock::Instance::unlock], which is
     /// what actually ends the compositor-enforced lock.
     pub fn resolve(self: &Rc<Self>, generation: u64, outcome: &Outcome) {
-        if generation != self.generation.get() {
+        if !crate::lock::auth_event_is_current(self.generation.get(), self.busy.get(), generation) {
             debug!("ignoring a stale authentication result");
             return;
         }
