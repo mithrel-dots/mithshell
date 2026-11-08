@@ -80,7 +80,7 @@ struct WireEvent {
 #[derive(Debug, Clone)]
 enum VoiceEvent {
     Connected(bool),
-    Event(WireEvent),
+    Event(Box<WireEvent>),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -288,18 +288,16 @@ fn start_listener(sender: Sender<VoiceEvent>) -> thread::JoinHandle<()> {
                     let started = Instant::now();
                     let mut reader = BufReader::new(stream);
                     let mut first = true;
-                    loop {
-                        match read_event(&mut reader) {
-                            Ok(event) => {
-                                if first && event.kind != "state" {
-                                    break;
-                                }
-                                first = false;
-                                if sender.send_blocking(VoiceEvent::Event(event)).is_err() {
-                                    return;
-                                }
-                            }
-                            Err(_) => break,
+                    while let Ok(event) = read_event(&mut reader) {
+                        if first && event.kind != "state" {
+                            break;
+                        }
+                        first = false;
+                        if sender
+                            .send_blocking(VoiceEvent::Event(Box::new(event)))
+                            .is_err()
+                        {
+                            return;
                         }
                     }
                     if started.elapsed() >= MAX_RETRY_DELAY {
@@ -626,7 +624,7 @@ pub fn start(application: &gtk::Application, config: &AppConfig, animations: boo
                             s.lingering = false;
                         }
                     }
-                    VoiceEvent::Event(event) => apply(&mut s, event),
+                    VoiceEvent::Event(event) => apply(&mut s, *event),
                 }
             }
             let settled = state.borrow().connected && was_active && !state.borrow().active();
@@ -790,10 +788,11 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
                 &event.processing,
                 &event.fallback_reason,
                 &event.image_status,
-            ] {
-                if let Some(value) = value {
-                    details.push(value.clone());
-                }
+            ]
+            .into_iter()
+            .flatten()
+            {
+                details.push(value.clone());
             }
             s.details = details.join("\n");
             s.lingering = true;
