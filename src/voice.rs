@@ -31,6 +31,10 @@ use crate::{
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(16);
 const MAX_MESSAGE_BYTES: u64 = 65_536;
+// Bounded tombstone windows, not a conversation archive. Old identities may be
+// accepted again after eviction; delayed outcomes always carry their own session.
+const MAX_HISTORY: usize = 512;
+const MAX_PENDING: usize = 128;
 const ORB_SIZE: i32 = 124;
 /// Must match `.voice-surface { margin }`, which leaves room for its shadow.
 const SHADOW_SPACE: i32 = 24;
@@ -91,6 +95,20 @@ enum Outcome {
     Failed,
 }
 
+#[derive(Debug)]
+struct Revision {
+    revision: u64,
+    final_text: bool,
+    session: String,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct Settled {
+    action: Option<String>,
+    seq: u64,
+}
+
 #[derive(Debug, Default)]
 struct VoiceState {
     connected: bool,
@@ -106,8 +124,10 @@ struct VoiceState {
     capture_error: Option<String>,
     active_session: String,
     /// Revisions are keyed by opaque utterance identity, never audio offsets.
-    transcripts: HashMap<String, WireEvent>,
-    outcomes: HashMap<String, WireEvent>,
+    transcripts: HashMap<String, Revision>,
+    outcomes: HashMap<String, Settled>,
+    displayed_utterance: String,
+    history_overflow: bool,
     displayed_session: String,
     details: String,
     recording: bool,
@@ -126,6 +146,51 @@ struct VoiceState {
 }
 
 impl VoiceState {
+    fn protected_session(&self, session: &str) -> bool {
+        !session.is_empty()
+            && (session == self.active_session
+                || session == self.displayed_session
+                || self.pending.contains(session))
+    }
+
+    fn trim_history(&mut self) {
+        // Pin only the newest revision identity per unresolved/displayed session,
+        // not every utterance ever spoken in a single long recording. Including
+        // the displayed ambient caption, at most MAX_PENDING + 3 entries are pinned.
+        let mut latest = HashMap::new();
+        for (id, revision) in &self.transcripts {
+            if self.protected_session(&revision.session) {
+                let entry = latest
+                    .entry(&revision.session)
+                    .or_insert((id, revision.seq));
+                if revision.seq > entry.1 {
+                    *entry = (id, revision.seq);
+                }
+            }
+        }
+        let pinned: HashSet<_> = latest.values().map(|(id, _)| (*id).clone()).collect();
+        while self.transcripts.len() > MAX_HISTORY {
+            let victim = self
+                .transcripts
+                .iter()
+                .filter(|(id, _)| **id != self.displayed_utterance && !pinned.contains(*id))
+                .min_by_key(|(_, revision)| revision.seq)
+                .map(|(id, _)| id.clone())
+                .expect("history capacity exceeds pinned revision count");
+            self.transcripts.remove(&victim);
+        }
+        while self.outcomes.len() > MAX_HISTORY {
+            let victim = self
+                .outcomes
+                .iter()
+                .filter(|(session, _)| !self.protected_session(session))
+                .min_by_key(|(_, outcome)| outcome.seq)
+                .map(|(session, _)| session.clone())
+                .expect("history capacity exceeds protected session count");
+            self.outcomes.remove(&victim);
+        }
+    }
+
     fn dismissed(&self) -> bool {
         self.capture_state == "canceled"
             || (self.outcome == Outcome::Canceled && !self.recording && self.pending.is_empty())
@@ -604,6 +669,24 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
             ..VoiceState::default()
         };
     }
+    if s.history_overflow {
+        return;
+    }
+    if !event.active_note_session_id.is_empty()
+        && !s.pending.contains(&event.active_note_session_id)
+        && s.pending.len() >= MAX_PENDING
+    {
+        // No finite cache can preserve arbitrarily many unresolved identities.
+        // Fail visibly until a fresh snapshot/stream rather than dropping pending
+        // work and pretending that the current conversation is still complete.
+        s.history_overflow = true;
+        s.recording = false;
+        s.capture_state = "error".into();
+        s.capture_error =
+            Some("Too many unresolved voice sessions; reconnect voice service".into());
+        s.lingering = true;
+        return;
+    }
     s.awaiting_snapshot = false;
     s.epoch_id = event.epoch_id.clone();
     s.seq = Some(event.seq);
@@ -625,6 +708,7 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
         s.outcome = Outcome::None;
         s.lingering = false;
         s.displayed_session = event.active_note_session_id.clone();
+        s.displayed_utterance.clear();
     }
     s.recording = event.recording_note;
     s.active_session = event.active_note_session_id.clone();
@@ -645,9 +729,9 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
                 return;
             };
             if event.revision.unwrap_or(0) == 0
-                || s.transcripts
-                    .get(id)
-                    .is_some_and(|old| old.final_text || old.revision >= event.revision)
+                || s.transcripts.get(id).is_some_and(|old| {
+                    old.final_text || old.revision >= event.revision.unwrap_or(0)
+                })
             {
                 return;
             }
@@ -660,9 +744,18 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
                 s.outcome = Outcome::None;
                 s.text = event.text.clone();
                 s.displayed_session = event.note_session_id.clone();
+                s.displayed_utterance = id.clone();
                 s.details = format!("Session: {}", event.note_session_id);
             }
-            s.transcripts.insert(id.clone(), event);
+            s.transcripts.insert(
+                id.clone(),
+                Revision {
+                    revision: event.revision.unwrap_or(0),
+                    final_text: event.final_text,
+                    session: event.note_session_id,
+                    seq: event.seq,
+                },
+            );
         }
         "note.saved" | "conversation.response" | "note.canceled" | "note.error" => {
             s.pending.remove(&event.note_session_id);
@@ -680,6 +773,7 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
                 _ => Outcome::Failed,
             };
             s.displayed_session = event.note_session_id.clone();
+            s.displayed_utterance.clear();
             s.text = event.error.clone().unwrap_or_else(|| event.text.clone());
             let mut details = vec![format!("Session: {}", event.note_session_id)];
             if let Some(id) = &event.note_id {
@@ -703,13 +797,20 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
             }
             s.details = details.join("\n");
             s.lingering = true;
-            s.outcomes.insert(event.note_session_id.clone(), event);
+            s.outcomes.insert(
+                event.note_session_id,
+                Settled {
+                    action: event.action,
+                    seq: event.seq,
+                },
+            );
         }
         "error" => {
             s.pending.remove(&event.note_session_id);
             s.outcome = Outcome::Failed;
             s.text = event.error.unwrap_or_default();
             s.displayed_session = event.note_session_id;
+            s.displayed_utterance.clear();
             s.details = if s.displayed_session.is_empty() {
                 String::new()
             } else {
@@ -722,6 +823,7 @@ fn apply(s: &mut VoiceState, event: WireEvent) {
     if s.dismissed() {
         s.lingering = false;
     }
+    s.trim_history();
 }
 
 fn draw_orb(
@@ -809,6 +911,187 @@ mod tests {
     }
 
     #[test]
+    fn thousands_of_ambient_events_and_renewals_keep_bounded_revision_metadata() {
+        let mut s = state();
+        for seq in 0..4000 {
+            apply(
+                &mut s,
+                event(
+                    seq,
+                    json!({
+                        "type": "transcript", "utterance_id": format!("ambient/{seq}"),
+                        "revision": 2, "final": true, "text": "not displayed",
+                        "stream_id": "stream", "capture_epoch_id": format!("clock/{}", seq / 20)
+                    }),
+                ),
+            );
+            assert!(s.transcripts.len() <= MAX_HISTORY);
+            assert!(s.outcomes.is_empty());
+            assert!(s.text.is_empty());
+            assert!(!s.shown());
+        }
+        assert!(!s.transcripts.contains_key("ambient/0"));
+        apply(
+            &mut s,
+            event(
+                4000,
+                json!({
+                    "type": "transcript", "utterance_id": "ambient/3999", "revision": 3,
+                    "recording_note": true, "active_note_session_id": "new", "text": "too late",
+                    "stream_id": "stream", "capture_epoch_id": "renewed"
+                }),
+            ),
+        );
+        assert!(
+            s.text.is_empty(),
+            "recent final tombstone must reject revisions"
+        );
+    }
+
+    #[test]
+    fn long_recording_and_delayed_outcomes_preserve_pinned_identity_and_display() {
+        let mut s = state();
+        apply(
+            &mut s,
+            event(
+                0,
+                json!({
+                    "type": "transcript", "utterance_id": "waiting/u", "revision": 2,
+                    "note_session_id": "waiting", "recording_note": true,
+                    "active_note_session_id": "waiting", "text": "waiting text", "stream_id": "s"
+                }),
+            ),
+        );
+        for seq in 1..4000 {
+            apply(
+                &mut s,
+                event(
+                    seq,
+                    json!({
+                        "type": "transcript", "utterance_id": format!("active/{seq}"), "revision": 2,
+                        "note_session_id": "active", "recording_note": true,
+                        "active_note_session_id": "active", "text": "current caption", "stream_id": "s",
+                        "capture_epoch_id": format!("clock/{}", seq / 10)
+                    }),
+                ),
+            );
+            assert!(s.transcripts.len() <= MAX_HISTORY);
+        }
+        assert!(s.transcripts.contains_key("waiting/u"));
+        for seq in 4000..7000 {
+            apply(
+                &mut s,
+                event(
+                    seq,
+                    json!({
+                        "type": "note.saved", "note_session_id": format!("settled/{seq}"),
+                        "text": "saved", "stream_id": "s", "capture_epoch_id": "renewed",
+                        "recording_note": true, "active_note_session_id": "active"
+                    }),
+                ),
+            );
+            assert!(s.outcomes.len() <= MAX_HISTORY);
+            assert_eq!(s.pending.len(), 2);
+        }
+        assert!(!s.outcomes.contains_key("settled/4000"));
+        apply(
+            &mut s,
+            event(
+                7000,
+                json!({
+                    "type": "conversation.response", "note_session_id": "waiting", "action": "search",
+                    "text": "delayed results", "stream_id": "s", "capture_epoch_id": "renewed",
+                    "recording_note": true, "active_note_session_id": "active"
+                }),
+            ),
+        );
+        assert_eq!(s.displayed_session, "waiting");
+        assert_eq!(s.text, "delayed results");
+        assert_eq!(s.status(), "Search results");
+        assert!(s.shown());
+        assert!(s.pending.contains("active"));
+        assert!(!s.pending.contains("waiting"));
+        // Idle ambient traffic cannot evict the displayed outcome or the latest
+        // revision of the unresolved session, even over many capture renewals.
+        for seq in 7001..10000 {
+            apply(
+                &mut s,
+                event(
+                    seq,
+                    json!({
+                        "type": "transcript", "utterance_id": format!("ambient/{seq}"), "revision": 1,
+                        "text": "ambient", "stream_id": "s", "capture_epoch_id": format!("c/{seq}")
+                    }),
+                ),
+            );
+        }
+        assert_eq!(s.text, "delayed results");
+        assert_eq!(s.status(), "Search results");
+        assert!(s.transcripts.contains_key("active/3999"));
+        apply(
+            &mut s,
+            event(
+                10000,
+                json!({
+                    "type": "transcript", "utterance_id": "active/3999", "revision": 1,
+                    "note_session_id": "active", "text": "stale", "stream_id": "s"
+                }),
+            ),
+        );
+        assert_eq!(s.text, "delayed results");
+        apply(
+            &mut s,
+            event(
+                10001,
+                json!({
+                    "type": "transcript", "utterance_id": "late/waiting", "revision": 1,
+                    "note_session_id": "waiting", "text": "late caption", "stream_id": "s"
+                }),
+            ),
+        );
+        assert_eq!(s.text, "delayed results");
+    }
+
+    #[test]
+    fn adversarial_pending_growth_fails_visibly_until_a_new_snapshot() {
+        let mut s = state();
+        for seq in 0..4000 {
+            apply(
+                &mut s,
+                event(
+                    seq,
+                    json!({
+                        "recording_note": true, "active_note_session_id": format!("session/{seq}"),
+                        "capture_epoch_id": format!("clock/{seq}")
+                    }),
+                ),
+            );
+            assert!(s.pending.len() <= MAX_PENDING);
+        }
+        assert!(s.history_overflow);
+        assert_eq!(s.pending.len(), MAX_PENDING);
+        assert_eq!(s.active_session, format!("session/{}", MAX_PENDING - 1));
+        assert_eq!(s.status(), "Capture failed");
+        assert!(s.capture_error.as_deref().unwrap().contains("reconnect"));
+        assert!(s.shown());
+        s.awaiting_snapshot = true;
+        apply(
+            &mut s,
+            event(
+                4000,
+                json!({
+                    "recording_note": true, "active_note_session_id": "recovered"
+                }),
+            ),
+        );
+        assert!(!s.history_overflow);
+        assert_eq!(s.pending.len(), 1);
+        assert_eq!(s.active_session, "recovered");
+        assert!(s.capture_error.is_none());
+        assert!(s.active());
+    }
+
+    #[test]
     fn socket_frames_are_bounded_and_subscription_sends_no_bytes() {
         use std::io::{Cursor, ErrorKind, Write};
 
@@ -850,7 +1133,7 @@ mod tests {
         }
         assert_eq!(s.text, "live words");
         assert!(s.displayed_session.is_empty());
-        assert!(s.transcripts["ambient"].note_session_id.is_empty());
+        assert!(s.transcripts["ambient"].session.is_empty());
         assert!(s.shown());
     }
 
@@ -936,7 +1219,7 @@ mod tests {
         assert_eq!(s.displayed_session, "old");
         assert!(s.pending.contains("new"));
         assert!(!s.pending.contains("old"));
-        assert_eq!(s.outcomes["old"].note_id.as_deref(), Some("n"));
+        assert!(s.details.contains("Note: n"));
         assert_eq!(s.status(), "Note saved");
         apply(
             &mut s,
@@ -948,7 +1231,7 @@ mod tests {
         );
         assert_eq!(s.text, "ambient speech");
         assert!(s.displayed_session.is_empty());
-        assert_eq!(s.outcomes["old"].text, "Created it");
+        assert!(s.outcomes.contains_key("old"));
     }
 
     #[test]
@@ -1040,7 +1323,6 @@ mod tests {
             assert_eq!(s.status(), label);
             assert_eq!(s.active(), action != "cancel");
             assert!(s.transcripts.is_empty());
-            assert_eq!(s.outcomes["s"].note_ids.as_ref().unwrap(), &["z", "a"]);
             assert!(s.details.contains("1. z\n2. a"));
         }
     }
