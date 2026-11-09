@@ -263,8 +263,7 @@ pub struct IslandWindow {
     search_focus_pending: Cell<bool>,
     preview_generation: Cell<u64>,
     search_action_generation: Cell<u64>,
-    search_selection_pending: Cell<bool>,
-    search_selection_keep_open: Cell<bool>,
+    search_selection: Cell<Option<search::PendingSelection>>,
     search_preview_key: RefCell<Option<String>>,
     /// Last dispatched query, so typing ahead does not discard in-flight results.
     search_dispatched: RefCell<Option<String>>,

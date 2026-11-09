@@ -34,6 +34,33 @@ const SEARCH_THROTTLE: Duration = Duration::from_millis(16);
 /// far too expensive to issue for every intermediate row.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
 
+/// Ownership lasts only for this open launcher session. Tokens are unique even
+/// across monitors and destroyed/recreated island windows.
+#[derive(Clone, Copy)]
+pub(super) struct PendingSelection {
+    owner: u64,
+    keep_open: bool,
+}
+
+impl PendingSelection {
+    fn begin(slot: &Cell<Option<Self>>, connected: bool, keep_open: bool) -> Option<u64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        if !connected || slot.get().is_some() {
+            return None;
+        }
+        let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+        slot.set(Some(Self { owner, keep_open }));
+        Some(owner)
+    }
+
+    fn complete(slot: &Cell<Option<Self>>, owner: u64) -> Option<bool> {
+        let pending = slot.get().filter(|pending| pending.owner == owner)?;
+        slot.set(None);
+        Some(pending.keep_open)
+    }
+}
+
 /// Oldest-first, in-memory query history for this launcher's lifetime.
 #[derive(Default)]
 pub(super) struct SearchHistory {
@@ -526,10 +553,11 @@ impl IslandWindow {
         self.search_connected.set(connected);
         self.search_entry.set_sensitive(connected);
         self.search_plugin_toggle.set_sensitive(connected);
+        self.search_results.set_sensitive(connected);
         if connected {
             self.search_status.set_label("READY  //  TYPE TO SEARCH");
         } else {
-            self.search_selection_pending.set(false);
+            self.search_selection.set(None);
             self.search_action_generation
                 .set(self.search_action_generation.get().wrapping_add(1));
             self.search_status
@@ -640,9 +668,16 @@ impl IslandWindow {
         }
     }
 
-    pub fn update_tarragon_selection(self: &Rc<Self>, success: bool, message: &str) {
-        let keep_open = self.search_selection_keep_open.replace(false);
-        self.search_selection_pending.set(false);
+    pub fn owns_tarragon_selection(&self, owner: u64) -> bool {
+        self.search_selection
+            .get()
+            .is_some_and(|pending| pending.owner == owner)
+    }
+
+    pub fn update_tarragon_selection(self: &Rc<Self>, owner: u64, success: bool, message: &str) {
+        let Some(keep_open) = PendingSelection::complete(&self.search_selection, owner) else {
+            return;
+        };
         if success && !keep_open && self.search_open.get() {
             self.close();
         } else if self.search_open.get() {
@@ -958,7 +993,7 @@ impl IslandWindow {
         self.clear_search_preview();
         if self.search_connected.get() {
             self.search_status
-                .set_label(if self.search_selection_pending.get() {
+                .set_label(if self.search_selection.get().is_some() {
                     "ACTION STILL PENDING"
                 } else {
                     "READY  //  TYPE TO SEARCH"
@@ -1179,6 +1214,7 @@ impl IslandWindow {
     }
 
     pub(super) fn finish_search_session(&self) {
+        self.search_selection.set(None);
         if self.search_open.replace(false) {
             self.record_search_query();
         }
@@ -1288,6 +1324,9 @@ impl IslandWindow {
     }
 
     pub(super) fn execute_search_action(self: &Rc<Self>, index: i32, action: &TarragonAction) {
+        if !self.search_open.get() || !self.search_connected.get() {
+            return;
+        }
         if action.action_type.as_deref() == Some("query_replace") {
             if let Some(query) = action.query.as_deref() {
                 self.record_search_query();
@@ -1298,34 +1337,35 @@ impl IslandWindow {
             }
             return;
         }
-        if self.search_selection_pending.replace(true) {
-            return;
-        }
         let Some(snapshot) = self.search_snapshot.borrow().clone() else {
-            self.search_selection_pending.set(false);
             return;
         };
         let Some(result) = snapshot.list.get(index.max(0) as usize) else {
-            self.search_selection_pending.set(false);
             return;
         };
-        self.search_selection_keep_open
-            .set(action.action_type.as_deref() == Some("keep_open"));
+        let Some(owner) = PendingSelection::begin(
+            &self.search_selection,
+            self.search_connected.get(),
+            action.action_type.as_deref() == Some("keep_open"),
+        ) else {
+            return;
+        };
         self.record_search_query();
+        self.search_status.set_label("RUNNING ACTION");
         (self.actions.select)(TarragonSelection {
+            owner,
             query_id: snapshot.query_id,
             plugin: result.plugin.clone(),
             result_id: result.id.clone(),
             action: action.name.clone(),
         });
-        self.search_status.set_label("RUNNING ACTION");
         let generation = self.search_action_generation.get().wrapping_add(1);
         self.search_action_generation.set(generation);
         let weak = Rc::downgrade(self);
         glib::timeout_add_local_once(Duration::from_secs(5), move || {
             if let Some(island) = weak.upgrade()
                 && island.search_action_generation.get() == generation
-                && island.search_selection_pending.get()
+                && island.owns_tarragon_selection(owner)
                 && island.search_open.get()
             {
                 island.search_status.set_label("ACTION STILL PENDING");
@@ -1421,6 +1461,40 @@ fn focus_integrated_search_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_ownership_is_monitor_local_and_preserves_keep_open() {
+        let first = Cell::new(None);
+        let second = Cell::new(None);
+        let owner = PendingSelection::begin(&first, true, true).unwrap();
+        let other = PendingSelection::begin(&second, true, false).unwrap();
+        assert_ne!(owner, other);
+        assert_eq!(PendingSelection::complete(&second, owner), None);
+        assert_eq!(PendingSelection::complete(&first, owner), Some(true));
+        assert_eq!(PendingSelection::complete(&second, other), Some(false));
+    }
+
+    #[test]
+    fn stale_session_completion_cannot_change_reopened_launcher() {
+        let session = Cell::new(None);
+        let old = PendingSelection::begin(&session, true, false).unwrap();
+        session.set(None); // finish_search_session
+        let new = PendingSelection::begin(&session, true, true).unwrap();
+        assert_eq!(PendingSelection::complete(&session, old), None);
+        assert_eq!(PendingSelection::complete(&session, new), Some(true));
+    }
+
+    #[test]
+    fn offline_activation_never_becomes_pending_and_reconnect_recovers() {
+        let session = Cell::new(None);
+        assert_eq!(PendingSelection::begin(&session, false, false), None);
+        assert!(session.get().is_none());
+        let owner = PendingSelection::begin(&session, true, false).unwrap();
+        assert_eq!(PendingSelection::begin(&session, true, true), None);
+        session.set(None); // update_tarragon_connection(false)
+        assert_eq!(PendingSelection::complete(&session, owner), None);
+        assert!(PendingSelection::begin(&session, true, false).is_some());
+    }
 
     #[test]
     fn search_history_restores_draft_and_stops_at_boundaries() {

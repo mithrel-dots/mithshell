@@ -5,10 +5,7 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Write},
     os::unix::{fs::MetadataExt, io::AsRawFd, net::UnixStream},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
     time::Duration,
 };
@@ -142,6 +139,7 @@ pub enum TarragonEvent {
     },
     Error(String),
     Selection {
+        owner: u64,
         success: bool,
         message: String,
     },
@@ -149,6 +147,8 @@ pub enum TarragonEvent {
 
 #[derive(Debug, Clone)]
 pub struct TarragonSelection {
+    /// Process-unique activation identity; never serialized onto the wire.
+    pub owner: u64,
     pub query_id: String,
     pub plugin: String,
     pub result_id: String,
@@ -294,45 +294,69 @@ enum Request<'a> {
 /// the connection thread's next read to finish.
 #[derive(Default)]
 struct Connection {
-    stream: Mutex<Option<UnixStream>>,
-    pending_selection: AtomicBool,
+    state: Mutex<ConnectionState>,
+}
+
+#[derive(Default)]
+struct ConnectionState {
+    stream: Option<UnixStream>,
+    pending_selection: Option<u64>,
 }
 
 impl Connection {
     fn attach(&self, stream: UnixStream) {
-        *self.lock() = Some(stream);
+        self.lock().stream = Some(stream);
     }
 
-    fn detach(&self) {
-        *self.lock() = None;
+    fn detach(&self, events: &Sender<TarragonEvent>) {
+        let mut state = self.lock();
+        state.stream = None;
+        if let Some(owner) = state.pending_selection.take() {
+            selection_failure(events, owner, "TarraGon disconnected during action");
+        }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<UnixStream>> {
-        self.stream.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, ConnectionState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Writes a command when connected, dropping the socket if the write fails
     /// so the connection thread can reconnect.
-    fn send(&self, command: &TarragonCommand) {
-        let mut guard = self.lock();
-        let Some(stream) = guard.as_mut() else {
-            return;
-        };
-        if write_command(stream, command).is_err() {
-            *guard = None;
-            return;
+    fn send(&self, command: &TarragonCommand) -> Result<(), String> {
+        let mut state = self.lock();
+        // The protocol has no response IDs. Reserve exactly one owner under
+        // the same lock as the write, before the reader can consume a reply.
+        if matches!(command, TarragonCommand::Select(_)) && state.pending_selection.is_some() {
+            return Err("Another TarraGon action is still pending".into());
+        }
+        let stream = state.stream.as_mut().ok_or("TarraGon is offline")?;
+        if let Err(error) = write_command(stream, command) {
+            // Wake the reader as well; otherwise it may block forever after a
+            // failed write while the UI waits for a disconnect notification.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            state.stream = None;
+            return Err(error);
         }
         if matches!(command, TarragonCommand::Query(_)) {
             crate::latency::mark_write();
         }
-        if matches!(command, TarragonCommand::Select(_)) {
-            self.pending_selection.store(true, Ordering::Relaxed);
+        if let TarragonCommand::Select(selection) = command {
+            state.pending_selection = Some(selection.owner);
         }
+        Ok(())
     }
 
-    fn take_pending_selection(&self) -> bool {
-        self.pending_selection.swap(false, Ordering::Relaxed)
+    fn take_pending_selection(&self) -> Option<u64> {
+        self.lock().pending_selection.take()
     }
+}
+
+fn selection_failure(events: &Sender<TarragonEvent>, owner: u64, message: &str) {
+    let _ = events.send_blocking(TarragonEvent::Selection {
+        owner,
+        success: false,
+        message: message.into(),
+    });
 }
 
 pub fn start_listener(
@@ -343,7 +367,8 @@ pub fn start_listener(
 
     let writer_connection = Arc::clone(&connection);
     let writer_receiver = command_receiver.clone();
-    thread::spawn(move || write_loop(&writer_receiver, &writer_connection));
+    let writer_events = event_sender.clone();
+    thread::spawn(move || write_loop(&writer_receiver, &writer_connection, &writer_events));
 
     let handle = thread::spawn(move || run(&command_receiver, &connection, &event_sender));
     (command_sender, handle)
@@ -351,12 +376,20 @@ pub fn start_listener(
 
 /// Blocks on the command channel so queries reach the socket without waiting
 /// for a poll cycle.
-fn write_loop(command_receiver: &Receiver<TarragonCommand>, connection: &Connection) {
+fn write_loop(
+    command_receiver: &Receiver<TarragonCommand>,
+    connection: &Connection,
+    events: &Sender<TarragonEvent>,
+) {
     while let Ok(command) = command_receiver.recv_blocking() {
-        connection.send(&command);
+        if let Err(error) = connection.send(&command)
+            && let TarragonCommand::Select(selection) = command
+        {
+            selection_failure(events, selection.owner, &error);
+        }
     }
     let mut guard = connection.lock();
-    if let Some(stream) = guard.as_mut() {
+    if let Some(stream) = guard.stream.as_mut() {
         let _ = write_request(
             stream,
             &Request::Detach {
@@ -364,7 +397,7 @@ fn write_loop(command_receiver: &Receiver<TarragonCommand>, connection: &Connect
             },
         );
     }
-    *guard = None;
+    guard.stream = None;
 }
 
 fn run(
@@ -377,12 +410,8 @@ fn run(
         match connect_verified(ui_socket_path()) {
             Ok(stream) => {
                 reported_disconnected = false;
-                let _ = event_sender.send_blocking(TarragonEvent::Connection {
-                    connected: true,
-                    message: None,
-                });
                 let outcome = run_connection(stream, connection, event_sender);
-                connection.detach();
+                connection.detach(event_sender);
                 if let Err(error) = outcome {
                     let _ = event_sender.send_blocking(TarragonEvent::Connection {
                         connected: false,
@@ -416,7 +445,11 @@ fn run_connection(
     let mut line = String::new();
 
     connection.attach(writer);
-    connection.send(&TarragonCommand::Status);
+    connection.send(&TarragonCommand::Status)?;
+    let _ = event_sender.send_blocking(TarragonEvent::Connection {
+        connected: true,
+        message: None,
+    });
 
     loop {
         match reader.read_line(&mut line) {
@@ -520,9 +553,9 @@ fn handle_message(
             }
         }
         Some("select_response") => {
-            if !connection.take_pending_selection() {
+            let Some(owner) = connection.take_pending_selection() else {
                 return;
-            }
+            };
             let success = message
                 .get("success")
                 .and_then(|value| value.as_bool())
@@ -536,6 +569,7 @@ fn handle_message(
                     "Action failed"
                 });
             let _ = event_sender.send_blocking(TarragonEvent::Selection {
+                owner,
                 success,
                 message: text.to_owned(),
             });
@@ -547,6 +581,106 @@ fn handle_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn selection(owner: u64) -> TarragonCommand {
+        TarragonCommand::Select(TarragonSelection {
+            owner,
+            query_id: "q".into(),
+            plugin: "test".into(),
+            result_id: "result".into(),
+            action: "open".into(),
+        })
+    }
+
+    #[test]
+    fn concurrent_selection_is_rejected_before_any_second_write() {
+        use std::io::Read;
+        let (client, server) = UnixStream::pair().unwrap();
+        let connection = Connection::default();
+        connection.attach(client);
+        connection.send(&selection(1)).unwrap();
+        let mut reader = BufReader::new(server);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&first).unwrap()["type"],
+            "select"
+        );
+        assert!(!first.contains("owner")); // Keep the public wire protocol unchanged.
+        assert!(
+            connection
+                .send(&selection(2))
+                .unwrap_err()
+                .contains("still pending")
+        );
+        reader.get_ref().set_nonblocking(true).unwrap();
+        assert_eq!(
+            reader.read(&mut [0]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let (events, responses) = async_channel::unbounded();
+        handle_message(
+            r#"{"type":"select_response","success":true}"#,
+            &mut None,
+            &connection,
+            &events,
+        );
+        assert!(matches!(
+            responses.try_recv().unwrap(),
+            TarragonEvent::Selection {
+                owner: 1,
+                success: true,
+                ..
+            }
+        ));
+        assert!(responses.try_recv().is_err());
+    }
+
+    #[test]
+    fn offline_activation_reports_failure_and_reconnect_can_select() {
+        let connection = Connection::default();
+        let (commands, receiver) = async_channel::unbounded();
+        let (events, responses) = async_channel::unbounded();
+        commands.try_send(selection(7)).unwrap();
+        commands.close();
+        write_loop(&receiver, &connection, &events);
+        assert!(matches!(
+            responses.try_recv().unwrap(),
+            TarragonEvent::Selection {
+                owner: 7,
+                success: false,
+                ..
+            }
+        ));
+        assert_eq!(connection.take_pending_selection(), None);
+        let (client, _server) = UnixStream::pair().unwrap();
+        connection.attach(client);
+        connection.send(&selection(8)).unwrap();
+        connection.detach(&events);
+        assert!(matches!(
+            responses.try_recv().unwrap(),
+            TarragonEvent::Selection {
+                owner: 8,
+                success: false,
+                ..
+            }
+        ));
+        let (client, _server) = UnixStream::pair().unwrap();
+        connection.attach(client);
+        connection.send(&selection(9)).unwrap();
+        assert_eq!(connection.take_pending_selection(), Some(9));
+    }
+
+    #[test]
+    fn failed_selection_write_does_not_reserve_owner() {
+        let (client, server) = UnixStream::pair().unwrap();
+        drop(server);
+        let connection = Connection::default();
+        connection.attach(client);
+        assert!(connection.send(&selection(1)).is_err());
+        assert_eq!(connection.take_pending_selection(), None);
+        assert!(connection.lock().stream.is_none());
+    }
 
     #[test]
     fn peer_verifier_accepts_our_uid_and_rejects_another_uid() {
@@ -653,7 +787,7 @@ mod tests {
     }
 
     /// Selections are written by the separate writer thread, so the pending
-    /// flag lives on the shared `Connection` rather than in the read loop. A
+    /// owner lives on the shared `Connection` rather than in the read loop. A
     /// response must be reported exactly once, and only when a selection is
     /// actually pending.
     #[test]
@@ -671,15 +805,21 @@ mod tests {
         handle_message(&message, &mut None, &connection, &sender);
         assert!(receiver.try_recv().is_err());
 
-        connection.pending_selection.store(true, Ordering::Relaxed);
+        connection.lock().pending_selection = Some(17);
         handle_message(&message, &mut None, &connection, &sender);
-        let TarragonEvent::Selection { success, message } = receiver.try_recv().unwrap() else {
+        let TarragonEvent::Selection {
+            owner,
+            success,
+            message,
+        } = receiver.try_recv().unwrap()
+        else {
             panic!("expected selection event");
         };
         assert!(success);
+        assert_eq!(owner, 17);
         assert_eq!(message, "Launched");
 
-        // The flag is consumed, so a duplicate response is not reported again.
+        // The owner is consumed, so a duplicate response is not reported again.
         handle_message(
             &serde_json::json!({ "type": "select_response", "success": true }).to_string(),
             &mut None,

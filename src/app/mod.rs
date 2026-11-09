@@ -642,9 +642,18 @@ impl Controller {
                         }
                         warn!("TarraGon protocol error: {message}");
                     }
-                    TarragonEvent::Selection { success, message } => {
-                        for island in controller.islands.borrow().values() {
-                            island.update_tarragon_selection(success, &message);
+                    TarragonEvent::Selection {
+                        owner,
+                        success,
+                        message,
+                    } => {
+                        if let Some(island) = controller
+                            .islands
+                            .borrow()
+                            .values()
+                            .find(|island| island.owns_tarragon_selection(owner))
+                        {
+                            island.update_tarragon_selection(owner, success, &message);
                         }
                         if success {
                             info!("TarraGon: {message}");
@@ -1724,8 +1733,23 @@ impl Controller {
                 let _ = tarragon_sender.try_send(TarragonCommand::Query(text));
             });
             let tarragon_sender = self.tarragon_sender.clone();
+            let weak = Rc::downgrade(self);
             let select = Rc::new(move |selection| {
-                let _ = tarragon_sender.try_send(TarragonCommand::Select(selection));
+                if let Err(error) = tarragon_sender.try_send(TarragonCommand::Select(selection))
+                    && let TarragonCommand::Select(selection) = error.into_inner()
+                    && let Some(controller) = weak.upgrade()
+                    && let Some(island) = controller
+                        .islands
+                        .borrow()
+                        .values()
+                        .find(|island| island.owns_tarragon_selection(selection.owner))
+                {
+                    island.update_tarragon_selection(
+                        selection.owner,
+                        false,
+                        "TarraGon transport stopped",
+                    );
+                }
             });
             let tarragon_sender = self.tarragon_sender.clone();
             let tarragon_status = Rc::new(move || {
