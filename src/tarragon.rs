@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::OsString,
     io::{BufRead, BufReader, ErrorKind, Write},
-    os::unix::net::UnixStream,
+    os::unix::{fs::MetadataExt, io::AsRawFd, net::UnixStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -65,6 +65,59 @@ fn resolve_ui_socket_path_from(
         return PathBuf::from(dir).join("tarragon").join("ui.sock");
     }
     PathBuf::from(format!("/tmp/tarragon-{euid}/ui.sock"))
+}
+
+fn connect_verified(path: &Path) -> Result<UnixStream, String> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if path == resolve_ui_socket_path_from(None, None, uid) {
+        validate_fallback_path(path, uid)?;
+    }
+    let stream = UnixStream::connect(path).map_err(|error| error.to_string())?;
+    verify_peer_uid(&stream, uid)?;
+    Ok(stream)
+}
+
+fn validate_fallback_path(path: &Path, uid: u32) -> Result<(), String> {
+    let parent = path.parent().ok_or("Socket has no parent directory")?;
+    let directory = std::fs::symlink_metadata(parent).map_err(|error| error.to_string())?;
+    let socket = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    use std::os::unix::fs::FileTypeExt;
+    if !directory.is_dir() || directory.uid() != uid || directory.mode() & 0o022 != 0 {
+        return Err("Unsafe TarraGon fallback directory".into());
+    }
+    if !socket.file_type().is_socket() || socket.uid() != uid {
+        return Err("Unsafe TarraGon fallback socket".into());
+    }
+    Ok(())
+}
+
+fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), String> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the fd is live, and credentials/length are valid writable buffers.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut credentials).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(format!(
+            "SO_PEERCRED failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if length as usize != std::mem::size_of::<libc::ucred>() || credentials.uid != expected_uid {
+        return Err(format!(
+            "TarraGon peer uid {} does not match effective uid {expected_uid}",
+            credentials.uid
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -321,7 +374,7 @@ fn run(
 ) {
     let mut reported_disconnected = false;
     while !command_receiver.is_closed() {
-        match UnixStream::connect(ui_socket_path()) {
+        match connect_verified(ui_socket_path()) {
             Ok(stream) => {
                 reported_disconnected = false;
                 let _ = event_sender.send_blocking(TarragonEvent::Connection {
@@ -494,6 +547,52 @@ fn handle_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_verifier_accepts_our_uid_and_rejects_another_uid() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert!(verify_peer_uid(&client, uid).is_ok());
+        assert!(verify_peer_uid(&client, uid.wrapping_add(1)).is_err());
+    }
+
+    #[test]
+    fn private_socket_connect_and_fallback_metadata_checks() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let dir = PathBuf::from(format!(
+            "/tmp/opencode/mithshell-tarragon-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0.join("ui.sock"));
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("ui.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert!(validate_fallback_path(&path, uid).is_ok());
+        assert!(validate_fallback_path(&path, uid.wrapping_add(1)).is_err());
+        let _client = connect_verified(&path).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        use std::io::Read;
+        assert_eq!(
+            (&server).read(&mut [0]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_fallback_path(&path, uid).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+        assert!(validate_fallback_path(&path, uid).is_err());
+    }
 
     #[test]
     fn chooses_default_action_then_first_action() {
