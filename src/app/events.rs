@@ -126,8 +126,11 @@ impl Controller {
         });
     }
 
-    pub(super) fn attach_weather(self: &Rc<Self>, receiver: Receiver<WeatherState>) {
-        self.subscribe(receiver, |controller, state| {
+    pub(super) fn attach_weather(self: &Rc<Self>, receiver: Receiver<(u64, WeatherState)>) {
+        self.subscribe(receiver, |controller, (generation, state)| {
+            if !controller.weather_generation.accepts(generation) {
+                return;
+            }
             for island in controller.islands.borrow().values() {
                 island.update_weather(Some(&state));
             }
@@ -138,8 +141,11 @@ impl Controller {
         });
     }
 
-    pub(super) fn attach_tray(self: &Rc<Self>, receiver: Receiver<Vec<TrayItem>>) {
-        self.subscribe(receiver, |controller, items| {
+    pub(super) fn attach_tray(self: &Rc<Self>, receiver: Receiver<Vec<TrayItem>>, generation: u64) {
+        self.subscribe(receiver, move |controller, items| {
+            if !controller.tray_runtime.borrow().accepts(generation) {
+                return;
+            }
             for island in controller.islands.borrow().values() {
                 island.update_tray(&items);
             }

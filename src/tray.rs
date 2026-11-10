@@ -72,34 +72,66 @@ const WATCHER_INTROSPECTION_XML: &str = r#"
 </node>
 "#;
 
-/// Starts the tray listener thread and returns a handle to it.
-///
-/// Failures (no session bus, malformed introspection XML, ...) are logged
-/// from the worker thread rather than surfaced here, matching
-/// `media::start_listener`/`notifications::start_server`: a daemon that
-/// cannot serve a tray should still start normally.
-pub fn start_listener(sender: Sender<Vec<TrayItem>>) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+/// Cancellation handle: dropping it waits for D-Bus resources to be released.
+pub struct Listener {
+    stop: Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Listener {
+    pub(crate) fn new(stop: Sender<()>, worker: thread::JoinHandle<()>) -> Self {
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.stop.try_send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Starts the tray listener. Failures are logged from the worker so an
+/// unavailable session bus does not prevent the daemon from starting.
+pub fn start_listener(sender: Sender<Vec<TrayItem>>) -> Listener {
+    let (stop, stopped) = async_channel::bounded(1);
+    let worker = thread::spawn(move || {
         let context = glib::MainContext::new();
-        let result = context.with_thread_default(|| run(&context, sender));
+        let result = context.with_thread_default(|| run(&context, sender, stopped));
         match result {
             Ok(Err(error)) => warn!("tray listener stopped: {error:#}"),
             Err(error) => warn!("failed to create the tray D-Bus context: {error}"),
             Ok(Ok(())) => {}
         }
-    })
+    });
+    Listener::new(stop, worker)
 }
 
-fn run(context: &glib::MainContext, sender: Sender<Vec<TrayItem>>) -> Result<()> {
-    let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
-        .context("failed to connect to the session D-Bus")?;
+fn run(
+    context: &glib::MainContext,
+    sender: Sender<Vec<TrayItem>>,
+    stopped: async_channel::Receiver<()>,
+) -> Result<()> {
+    // A private connection releases our host identity on disable without
+    // closing the process-wide shared bus connection used by other services.
+    let address =
+        gio::dbus_address_get_for_bus_sync(gio::BusType::Session, None::<&gio::Cancellable>)?;
+    let connection = gio::DBusConnection::for_address_sync(
+        &address,
+        gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+            | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+        None::<&gio::DBusAuthObserver>,
+        None::<&gio::Cancellable>,
+    )
+    .context("failed to connect to the session D-Bus")?;
 
     let watcher = Rc::new(WatcherRegistry::default());
-    // Kept alive for the rest of this function (which only returns at
-    // process exit, via `main_loop.run()` below) so the object stays
-    // registered; `notifications::run_server` unregisters its equivalent
-    // explicitly at the end for the same reason this one doesn't need to.
-    let _watcher_registration = match install_watcher_object(&connection, watcher.clone()) {
+    let watcher_registration = match install_watcher_object(&connection, watcher.clone()) {
         Ok(registration) => Some(registration),
         Err(error) => {
             warn!("could not register the local tray watcher object: {error:#}");
@@ -119,9 +151,9 @@ fn run(context: &glib::MainContext, sender: Sender<Vec<TrayItem>>) -> Result<()>
     // `on_watcher_appeared` straight from `name_acquired` sidesteps that
     // race entirely (`add_item`/`WatcherLink` are idempotent, so it's safe
     // even if `watch_watcher` *also* catches the same transition).
-    let _watch = watch_watcher(host.clone());
+    let watch = watch_watcher(host.clone());
     let name_acquired_host = host.clone();
-    let _owner = gio::bus_own_name_on_connection(
+    let owner = gio::bus_own_name_on_connection(
         &connection,
         WATCHER_BUS_NAME,
         gio::BusNameOwnerFlags::NONE,
@@ -136,7 +168,21 @@ fn run(context: &glib::MainContext, sender: Sender<Vec<TrayItem>>) -> Result<()>
     );
 
     let main_loop = glib::MainLoop::new(Some(context), false);
+    let stop_loop = main_loop.clone();
+    context.spawn_local(async move {
+        let _ = stopped.recv().await;
+        stop_loop.quit();
+    });
     main_loop.run();
+    // Explicitly break callback/Rc cycles before dropping the connection.
+    drop(watch);
+    gio::bus_unown_name(owner);
+    if let Some(registration) = watcher_registration {
+        let _ = connection.unregister_object(registration);
+    }
+    watcher.item_watches.borrow_mut().clear();
+    host.clear();
+    let _ = connection.close_sync(None::<&gio::Cancellable>);
     Ok(())
 }
 
@@ -389,6 +435,7 @@ struct ItemEntry {
 }
 
 struct WatcherLink {
+    owner: String,
     _registered_sub: gio::SignalSubscription,
     _unregistered_sub: gio::SignalSubscription,
 }
@@ -556,6 +603,15 @@ fn on_watcher_appeared(
     name_owner: &str,
     host: &Rc<HostRegistry>,
 ) {
+    if host
+        .watcher_link
+        .borrow()
+        .as_ref()
+        .is_some_and(|link| link.owner == name_owner)
+    {
+        return;
+    }
+    host.clear();
     let host_id = connection
         .unique_name()
         .map_or_else(String::new, |name| name.to_string());
@@ -600,6 +656,7 @@ fn on_watcher_appeared(
         },
     );
     *host.watcher_link.borrow_mut() = Some(WatcherLink {
+        owner: name_owner.to_owned(),
         _registered_sub: registered_sub,
         _unregistered_sub: unregistered_sub,
     });

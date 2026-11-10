@@ -1,4 +1,13 @@
-use std::{collections::HashMap, fs, path::PathBuf, str::FromStr, thread};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::PathBuf,
+    str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+};
 
 use anyhow::{Context, Result};
 use async_channel::Sender;
@@ -60,6 +69,27 @@ fn build_gtk_palette(
 
 const OVERRIDE_FILE: &str = "theme.toml";
 const PALETTE_FILE: &str = "palette.json";
+
+/// Main-thread request ordering: workers only calculate; the current result
+/// alone may publish to disk and update the UI, in that same serial callback.
+#[derive(Default)]
+pub(crate) struct Generation(Cell<u64>);
+
+impl Generation {
+    pub(crate) fn next(&self) -> u64 {
+        let next = self
+            .0
+            .get()
+            .checked_add(1)
+            .expect("worker generation exhausted");
+        self.0.set(next);
+        next
+    }
+
+    pub(crate) fn accepts(&self, generation: u64) -> bool {
+        self.0.get() == generation
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThemeOverride {
@@ -306,11 +336,35 @@ pub fn export_palette(palette: &Palette) -> Result<PathBuf> {
     fs::create_dir_all(&directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     let destination = directory.join(PALETTE_FILE);
-    let temporary = directory.join(format!("{PALETTE_FILE}.tmp"));
-    fs::write(&temporary, serde_json::to_vec_pretty(palette)?)
-        .with_context(|| format!("failed to write {}", temporary.display()))?;
-    fs::rename(&temporary, &destination)
-        .with_context(|| format!("failed to publish {}", destination.display()))?;
+    // CLI exports can overlap the daemon, so never share palette.json.tmp.
+    static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let sequence = NEXT_EXPORT.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(
+            ".{PALETTE_FILE}.{}.{sequence}.tmp",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("failed to create temporary palette"),
+        }
+    };
+    let result = (|| -> Result<()> {
+        file.write_all(&serde_json::to_vec_pretty(palette)?)
+            .with_context(|| format!("failed to write {}", temporary.display()))?;
+        fs::rename(&temporary, &destination)
+            .with_context(|| format!("failed to publish {}", destination.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
     Ok(destination)
 }
 
@@ -377,6 +431,27 @@ pub fn apply_override(config: &mut ThemeConfig, override_theme: ThemeOverride) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_a_cannot_publish_after_fast_b_or_replace_latest_error() {
+        let generations = Generation::default();
+        let a = generations.next();
+        let b = generations.next();
+        let mut published = Vec::new();
+        // Completion order is deliberately reversed, without timing or I/O.
+        for (generation, value) in [(b, "B"), (a, "A")] {
+            if generations.accepts(generation) {
+                published.push(value);
+            }
+        }
+        assert_eq!(published, ["B"]);
+        let failed = generations.next();
+        assert!(generations.accepts(failed));
+        assert!(
+            !generations.accepts(b),
+            "a failed new request must not revive an old result"
+        );
+    }
 
     #[test]
     fn generates_expected_material_roles() {

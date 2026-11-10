@@ -171,7 +171,11 @@ struct Controller {
     /// never inferred from configuration, so ordinary daemon behavior stays
     /// unchanged.
     no_global_services: bool,
-    theme_sender: Sender<Result<Palette, String>>,
+    theme_sender: Sender<(u64, Result<Palette, String>)>,
+    theme_generation: theme::Generation,
+    theme_pending: Cell<bool>,
+    theme_last_error: RefCell<Option<String>>,
+    weather_generation: theme::Generation,
     auth_sender: Sender<AuthRequest>,
     logind_sender: Sender<LogindCommand>,
     logind_session_path: RefCell<Option<String>>,
@@ -189,8 +193,8 @@ struct Controller {
     _media_listener: thread::JoinHandle<()>,
     _visualizer_listener: thread::JoinHandle<()>,
     _telemetry_listener: thread::JoinHandle<()>,
-    _weather_listener: thread::JoinHandle<()>,
-    _tray_listener: Option<thread::JoinHandle<()>>,
+    weather_listener: Option<weather::Poller>,
+    tray_runtime: RefCell<TrayRuntime>,
     _phone_listener: Option<thread::JoinHandle<()>>,
     _notification_listener: Option<thread::JoinHandle<()>>,
     tarragon_listener: Option<thread::JoinHandle<()>>,
@@ -208,7 +212,44 @@ struct StartupServices {
     tray: bool,
 }
 
-type TrayFactory = fn(Sender<Vec<TrayItem>>) -> thread::JoinHandle<()>;
+type TrayFactory = fn(Sender<Vec<TrayItem>>) -> tray::Listener;
+
+struct TrayRuntime {
+    listener: Option<tray::Listener>,
+    generation: u64,
+    allowed: bool,
+    factory: TrayFactory,
+}
+
+impl TrayRuntime {
+    fn configure(
+        &mut self,
+        enabled: bool,
+        cached: &mut Vec<TrayItem>,
+    ) -> Option<(u64, Receiver<Vec<TrayItem>>)> {
+        let enabled = enabled && self.allowed;
+        if !enabled {
+            cached.clear();
+        }
+        if enabled == self.listener.is_some() {
+            return None;
+        }
+        self.generation += 1;
+        cached.clear();
+        // Join the old worker before starting another watcher/host.
+        self.listener.take();
+        if !enabled {
+            return None;
+        }
+        let (sender, receiver) = async_channel::unbounded();
+        self.listener = Some((self.factory)(sender));
+        Some((self.generation, receiver))
+    }
+
+    fn accepts(&self, generation: u64) -> bool {
+        self.listener.is_some() && self.generation == generation
+    }
+}
 type TarragonFactory =
     fn(Sender<TarragonEvent>) -> (Sender<TarragonCommand>, thread::JoinHandle<()>);
 type NotificationFactory =
@@ -402,21 +443,27 @@ impl Controller {
             crate::telemetry::start_sampler(telemetry_sender, telemetry_receiver.clone())
         };
         let (weather_sender, weather_receiver) = async_channel::unbounded();
-        let weather_listener = if hooks.skip_passive_workers {
-            idle_worker()
-        } else {
+        let weather_generation = theme::Generation::default();
+        let generation = weather_generation.next();
+        let weather_listener = (!hooks.skip_passive_workers).then(|| {
             weather::start_poller(
+                generation,
                 config.weather.provider,
                 config.weather.city.clone(),
                 weather_sender,
             )
-        };
-        let (tray_sender, tray_receiver) = async_channel::unbounded();
+        });
         let (phone_sender, phone_receiver) = async_channel::unbounded();
         let phone_listener = (!no_global_services && !hooks.skip_passive_workers)
             .then(|| crate::kdeconnect::start_listener(phone_sender));
-        let tray_listener =
-            (startup_services.tray && config.tray.enabled).then(|| (hooks.tray)(tray_sender));
+        let mut tray_runtime = TrayRuntime {
+            listener: None,
+            generation: 0,
+            allowed: startup_services.tray,
+            factory: hooks.tray,
+        };
+        let mut tray_cache = Vec::new();
+        let tray_subscription = tray_runtime.configure(config.tray.enabled, &mut tray_cache);
         let (tarragon_event_sender, tarragon_event_receiver) = async_channel::unbounded();
         let (tarragon_sender, tarragon_listener) = if startup_services.tarragon {
             let (sender, listener) = (hooks.tarragon)(tarragon_event_sender);
@@ -477,7 +524,7 @@ impl Controller {
             system: RefCell::new(system::SystemState::new(test_battery)),
             media: RefCell::new(None),
             weather: RefCell::new(None),
-            tray: RefCell::new(Vec::new()),
+            tray: RefCell::new(tray_cache),
             phones: RefCell::new(Vec::new()),
             visualizer: RefCell::new([0; media::VISUALIZER_BARS]),
             tarragon_connected: Cell::new(false),
@@ -490,6 +537,10 @@ impl Controller {
             animations,
             no_global_services,
             theme_sender,
+            theme_generation: theme::Generation::default(),
+            theme_pending: Cell::new(false),
+            theme_last_error: RefCell::new(None),
+            weather_generation,
             auth_sender,
             logind_sender,
             logind_session_path: RefCell::new(None),
@@ -504,8 +555,8 @@ impl Controller {
             _media_listener: media_listener,
             _visualizer_listener: visualizer_listener,
             _telemetry_listener: telemetry_listener,
-            _weather_listener: weather_listener,
-            _tray_listener: tray_listener,
+            weather_listener,
+            tray_runtime: RefCell::new(tray_runtime),
             _phone_listener: phone_listener,
             _notification_listener: notification_listener,
             tarragon_listener,
@@ -537,7 +588,9 @@ impl Controller {
         }
         controller.attach_media(media_receiver);
         controller.attach_weather(weather_receiver);
-        controller.attach_tray(tray_receiver);
+        if let Some((generation, receiver)) = tray_subscription {
+            controller.attach_tray(receiver, generation);
+        }
         controller.attach_phones(phone_receiver);
         controller.attach_visualizer(visualizer_receiver);
         controller.attach_telemetry(telemetry_receiver);
@@ -1139,22 +1192,36 @@ impl Controller {
         // its revision-tagged Closed event reconciles the UI afterwards.
     }
 
-    fn attach_theme(self: &Rc<Self>, receiver: Receiver<Result<Palette, String>>) {
+    fn attach_theme(self: &Rc<Self>, receiver: Receiver<(u64, Result<Palette, String>)>) {
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
-            while let Ok(result) = receiver.recv().await {
+            while let Ok((generation, result)) = receiver.recv().await {
                 let Some(controller) = weak.upgrade() else {
                     break;
                 };
+                if !controller.theme_generation.accepts(generation) {
+                    continue;
+                }
+                controller.theme_pending.set(false);
                 match result {
                     Ok(palette) => {
+                        // Publication is serialized with acceptance on the GTK
+                        // thread; background workers must never export directly.
+                        if let Err(error) = theme::export_palette(&palette) {
+                            warn!("failed to export current palette: {error:#}");
+                            *controller.theme_last_error.borrow_mut() =
+                                Some(format!("palette export failed: {error:#}"));
+                        }
                         ui::update_styles(&controller.css_provider, &palette);
                         for island in controller.islands.borrow().values() {
                             island.update_palette();
                         }
                         *controller.palette.borrow_mut() = palette;
                     }
-                    Err(message) => warn!("theme generation failed: {message}"),
+                    Err(message) => {
+                        warn!("theme generation failed: {message}");
+                        *controller.theme_last_error.borrow_mut() = Some(message);
+                    }
                 }
             }
         });
@@ -1367,6 +1434,10 @@ impl Controller {
                         "plugins": self.tarragon_status.borrow().as_ref().map_or(0, |status| status.plugins.len()),
                     },
                     "palette": &*self.palette.borrow(),
+                    "theme": {
+                        "pending": self.theme_pending.get(),
+                        "error": &*self.theme_last_error.borrow(),
+                    },
                     "lock": self.lock.borrow().as_ref().map(|session| session.debug_state()),
                     "logind": {
                         "session": &*self.logind_session_path.borrow(),
@@ -1602,6 +1673,29 @@ impl Controller {
         if let Some(theme_override) = theme::load_override()? {
             theme::apply_override(&mut theme_config, theme_override);
         }
+        let weather_changed = {
+            let previous = self.config.borrow();
+            previous.weather.provider != config.weather.provider
+                || previous.weather.city != config.weather.city
+        };
+        if weather_changed {
+            let generation = self.weather_generation.next();
+            self.weather.borrow_mut().take();
+            if let Some(poller) = &self.weather_listener {
+                poller.reconfigure(
+                    generation,
+                    config.weather.provider,
+                    config.weather.city.clone(),
+                );
+            }
+        }
+        let tray_subscription = self
+            .tray_runtime
+            .borrow_mut()
+            .configure(config.tray.enabled, &mut self.tray.borrow_mut());
+        if let Some((generation, receiver)) = tray_subscription {
+            self.attach_tray(receiver, generation);
+        }
         *self.config.borrow_mut() = config;
         *self.theme_config.borrow_mut() = theme_config.clone();
         let transient: Vec<_> = self
@@ -1633,20 +1727,18 @@ impl Controller {
 
     fn generate_theme(&self, config: crate::config::ThemeConfig) {
         let requires_gtk_thread = matches!(config.engine, PaletteEngine::Gtk);
+        let generation = self.theme_generation.next();
+        self.theme_pending.set(true);
+        self.theme_last_error.borrow_mut().take();
         let sender = self.theme_sender.clone();
-        let generate_and_publish = move || {
-            let result = theme::generate(&config)
-                .and_then(|palette| {
-                    theme::export_palette(&palette)?;
-                    Ok(palette)
-                })
-                .map_err(|error| format!("{error:#}"));
-            let _ = sender.send_blocking(result);
+        let generate_result = move || {
+            let result = theme::generate(&config).map_err(|error| format!("{error:#}"));
+            let _ = sender.send_blocking((generation, result));
         };
         if requires_gtk_thread {
-            generate_and_publish();
+            generate_result();
         } else {
-            thread::spawn(generate_and_publish);
+            thread::spawn(generate_result);
         }
     }
 
@@ -1983,9 +2075,80 @@ mod tests {
     static NOTIFICATION_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
     static LOGIND_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    fn spy_tray(_: Sender<Vec<TrayItem>>) -> thread::JoinHandle<()> {
+    #[test]
+    fn tray_false_true_false_releases_worker_and_rejects_queued_snapshots() {
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        fn factory(sender: Sender<Vec<TrayItem>>) -> tray::Listener {
+            assert_eq!(
+                ACTIVE.fetch_add(1, Ordering::SeqCst),
+                0,
+                "duplicate tray workers"
+            );
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            let (stop, stopped) = async_channel::bounded(1);
+            sender.try_send(Vec::new()).unwrap();
+            tray::Listener::new(
+                stop,
+                thread::spawn(move || {
+                    let _ = stopped.recv_blocking();
+                    ACTIVE.fetch_sub(1, Ordering::SeqCst);
+                }),
+            )
+        }
+        let mut runtime = TrayRuntime {
+            listener: None,
+            generation: 0,
+            allowed: true,
+            factory,
+        };
+        let mut cached = Vec::new();
+        assert!(runtime.configure(false, &mut cached).is_none());
+        let (old, queued) = runtime.configure(true, &mut cached).unwrap();
+        cached.push(TrayItem {
+            key: "old".into(),
+            service: "old".into(),
+            object_path: "/old".into(),
+            id: "old".into(),
+            title: "old".into(),
+            tooltip: None,
+            icon: crate::state::TrayIcon::None,
+            status: crate::state::TrayStatus::Active,
+            item_is_menu: false,
+            menu_path: None,
+        });
+        assert!(runtime.accepts(old));
+        assert!(runtime.configure(true, &mut cached).is_none());
+        assert_eq!(
+            cached.len(),
+            1,
+            "unchanged reload preserves current snapshot"
+        );
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+        runtime.configure(false, &mut cached);
+        assert!(cached.is_empty(), "disabled tray must not replay its cache");
+        assert_eq!(
+            ACTIVE.load(Ordering::SeqCst),
+            0,
+            "disable must join cleanup"
+        );
+        assert!(queued.try_recv().is_ok(), "simulate an old queued snapshot");
+        assert!(!runtime.accepts(old));
+        let (new, _) = runtime.configure(true, &mut cached).unwrap();
+        assert!(!runtime.accepts(old));
+        assert!(runtime.accepts(new));
+        runtime.configure(false, &mut cached);
+        assert_eq!(ACTIVE.load(Ordering::SeqCst), 0);
+        runtime.allowed = false;
+        assert!(
+            runtime.configure(true, &mut cached).is_none(),
+            "isolation must survive reload"
+        );
+    }
+
+    fn spy_tray(_: Sender<Vec<TrayItem>>) -> tray::Listener {
         TRAY_FACTORY_CALLS.fetch_add(1, Ordering::SeqCst);
-        idle_worker()
+        tray::Listener::new(closed_sender(), idle_worker())
     }
 
     fn spy_tarragon(_: Sender<TarragonEvent>) -> (Sender<TarragonCommand>, thread::JoinHandle<()>) {

@@ -1,4 +1,4 @@
-use std::{thread, time::Duration};
+use std::{sync::mpsc, thread, time::Duration};
 
 use anyhow::Result;
 use async_channel::Sender;
@@ -38,24 +38,71 @@ impl WeatherProvider {
     }
 }
 
-/// Spawns a background thread that fetches the forecast from `provider` on
-/// an interval and pushes each successful result down `sender`. Failures are
-/// logged and retried sooner than the normal interval, without ever sending
-/// a value.
+/// Reconfigures one poller rather than spawning overlapping subscriptions.
+/// Dropping this handle disconnects its command channel and wakes interval
+/// waits immediately. An already-running HTTP request finishes under the
+/// provider's timeout, but its result is discarded after cancellation.
+pub struct Poller {
+    commands: mpsc::Sender<(u64, WeatherProvider, Option<String>)>,
+}
+
+impl Poller {
+    pub fn reconfigure(&self, generation: u64, provider: WeatherProvider, city: Option<String>) {
+        let _ = self.commands.send((generation, provider, city));
+    }
+}
+
+/// Fetch forecasts on an interruptible interval; retry failures sooner.
 pub fn start_poller(
+    generation: u64,
     provider: WeatherProvider,
     city: Option<String>,
-    sender: Sender<WeatherState>,
-) -> thread::JoinHandle<()> {
+    sender: Sender<(u64, WeatherState)>,
+) -> Poller {
+    start_poller_with(generation, provider, city, sender, WeatherProvider::fetch)
+}
+
+fn start_poller_with(
+    generation: u64,
+    provider: WeatherProvider,
+    city: Option<String>,
+    sender: Sender<(u64, WeatherState)>,
+    fetch: impl Fn(WeatherProvider, Option<&str>) -> Result<WeatherState> + Send + 'static,
+) -> Poller {
+    let (commands, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let city = city
-            .as_deref()
-            .map(str::trim)
-            .filter(|city| !city.is_empty());
+        let mut request = (generation, provider, city);
         loop {
-            let sleep_for = match provider.fetch(city) {
+            // Coalesce rapid reloads before starting another blocking fetch.
+            loop {
+                match receiver.try_recv() {
+                    Ok(latest) => request = latest,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            let (generation, provider, city) = &request;
+            let city = city
+                .as_deref()
+                .map(str::trim)
+                .filter(|city| !city.is_empty());
+            let result = fetch(*provider, city);
+            // Drain reconfiguration before publishing an in-flight old request.
+            let mut latest = None;
+            loop {
+                match receiver.try_recv() {
+                    Ok(request) => latest = Some(request),
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if let Some(latest) = latest {
+                request = latest;
+                continue;
+            }
+            let sleep_for = match result {
                 Ok(state) => {
-                    if sender.send_blocking(state).is_err() {
+                    if sender.send_blocking((*generation, state)).is_err() {
                         return;
                     }
                     POLL_INTERVAL
@@ -71,9 +118,14 @@ pub fn start_poller(
             if sender.is_closed() {
                 return;
             }
-            thread::sleep(sleep_for);
+            match receiver.recv_timeout(sleep_for) {
+                Ok(latest) => request = latest,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
-    })
+    });
+    Poller { commands }
 }
 
 /// Julian day number of a proleptic Gregorian date, per Richards' algorithm.
@@ -186,6 +238,67 @@ fn pad_forecast(days: &mut Vec<WeatherDay>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconfigure_rejects_in_flight_a_and_interrupts_b_wait() {
+        let (events, receiver) = async_channel::unbounded();
+        let (started, starts) = mpsc::channel();
+        let (release_a, released_a) = mpsc::channel();
+        let (exited, exits) = mpsc::channel();
+        struct Exit(mpsc::Sender<()>);
+        impl Drop for Exit {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let exit = Exit(exited);
+        let poller = start_poller_with(
+            1,
+            WeatherProvider::Wttr,
+            Some("A".into()),
+            events,
+            move |provider, city| {
+                let _keep_alive = &exit;
+                started.send((provider, city.unwrap().to_owned())).unwrap();
+                if city == Some("A") {
+                    released_a.recv().unwrap();
+                }
+                Ok(WeatherState {
+                    provider,
+                    location: city.unwrap().to_owned(),
+                    current_c: 0,
+                    condition: WeatherCondition::Unknown,
+                    description: String::new(),
+                    days: Vec::new(),
+                })
+            },
+        );
+        let timeout = Duration::from_secs(2);
+        assert_eq!(
+            starts.recv_timeout(timeout).unwrap(),
+            (WeatherProvider::Wttr, "A".into())
+        );
+        poller.reconfigure(2, WeatherProvider::OpenMeteo, Some("B".into()));
+        release_a.send(()).unwrap();
+        assert_eq!(
+            starts.recv_timeout(timeout).unwrap(),
+            (WeatherProvider::OpenMeteo, "B".into())
+        );
+        let (generation, _) = receiver.recv_blocking().unwrap();
+        assert_eq!(generation, 2, "old A must never be published");
+        assert!(receiver.try_recv().is_err());
+        // B is now waiting for its 30-minute interval. C must wake it up.
+        poller.reconfigure(3, WeatherProvider::Wttr, Some("C".into()));
+        assert_eq!(
+            starts.recv_timeout(timeout).unwrap(),
+            (WeatherProvider::Wttr, "C".into())
+        );
+        assert_eq!(receiver.recv_blocking().unwrap().0, 3);
+        drop(poller);
+        exits
+            .recv_timeout(timeout)
+            .expect("drop must interrupt the interval wait");
+    }
 
     #[test]
     fn computes_known_weekdays() {
