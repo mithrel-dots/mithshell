@@ -187,7 +187,14 @@ fn run(
     // A private connection releases our host identity on disable without
     // closing the process-wide shared bus connection used by other services.
     let address = gio::dbus_address_get_for_bus_sync(gio::BusType::Session, Some(cancellation))?;
-    run_at_address(context, sender, stopped, cancellation, &address, |_| {})
+    run_at_address(
+        context,
+        sender,
+        stopped,
+        cancellation,
+        &address,
+        |_, _, _| {},
+    )
 }
 
 fn run_at_address(
@@ -196,7 +203,7 @@ fn run_at_address(
     stopped: async_channel::Receiver<()>,
     cancellation: &gio::Cancellable,
     address: &str,
-    acquired: impl Fn(&gio::DBusConnection) + 'static,
+    acquired: impl Fn(&gio::DBusConnection, &Rc<HostRegistry>, &Rc<WatcherRegistry>) + 'static,
 ) -> Result<()> {
     let connection = gio::DBusConnection::for_address_sync(
         address,
@@ -249,7 +256,11 @@ fn run_at_address(
                 .unique_name()
                 .map_or_else(String::new, |name| name.to_string());
             on_watcher_appeared(&connection, &owner, &name_acquired_host);
-            acquired(&connection);
+            acquired(
+                &connection,
+                &name_acquired_host,
+                &name_acquired_host.local_watcher,
+            );
         },
         |_, _| {},
     );
@@ -262,6 +273,7 @@ fn run_at_address(
     });
     main_loop.run();
     // Explicitly break callback/Rc cycles before dropping the connection.
+    watcher.stopping.set(true);
     drop(watch);
     gio::bus_unown_name(owner);
     if let Some(registration) = watcher_registration {
@@ -274,7 +286,32 @@ fn run_at_address(
     // The connection is always backed by GIO's socket transport here.
     let _ = transport.socket().close();
     let _ = connection.close_sync(Some(cancellation));
+    drop(host);
+    drop(watcher);
+    drop(connection);
+    drain_callback_destruction(context);
     Ok(())
+}
+
+/// GIO's unsubscribe contract requires iteration through a lower-than-default
+/// priority idle scheduled AFTER unsubscription. Closing the transport alone
+/// does not release closures queued on this context. This barrier never waits
+/// for peer I/O: the socket is closed, calls are canceled, and shutdown guards
+/// prevent queued callbacks from registering new work. Keep the WorkerLease
+/// until the barrier has dispatched all the finite, deferred destruction.
+fn drain_callback_destruction(context: &glib::MainContext) {
+    let cleanup = glib::MainLoop::new(Some(context), false);
+    let complete = cleanup.clone();
+    let barrier = glib::idle_source_new(
+        Some("tray-callback-cleanup"),
+        glib::Priority::LOW,
+        move || {
+            complete.quit();
+            glib::ControlFlow::Break
+        },
+    );
+    barrier.attach(Some(context));
+    cleanup.run();
 }
 
 // --- Watcher role: broker `RegisterStatusNotifierItem`/`RegisterStatusNotifierHost` ---
@@ -284,6 +321,7 @@ struct WatcherRegistry {
     items: RefCell<Vec<String>>,
     item_watches: RefCell<HashMap<String, gio::SignalSubscription>>,
     hosts: Cell<u32>,
+    stopping: Cell<bool>,
 }
 
 impl WatcherRegistry {
@@ -293,6 +331,9 @@ impl WatcherRegistry {
         sender: Option<&str>,
         service: String,
     ) {
+        if self.stopping.get() {
+            return;
+        }
         let (bus_name, object_path) = split_service(&service, sender);
         if bus_name.is_empty() {
             return;
@@ -453,6 +494,13 @@ fn handle_watcher_method(
     invocation: gio::DBusMethodInvocation,
     registry: &Rc<WatcherRegistry>,
 ) {
+    if registry.stopping.get() {
+        invocation.return_dbus_error(
+            "org.freedesktop.DBus.Error.Disconnected",
+            "tray watcher is stopping",
+        );
+        return;
+    }
     match method {
         "RegisterStatusNotifierItem" => {
             let Some((service,)) = parameters.get::<(String,)>() else {
@@ -573,6 +621,9 @@ impl HostRegistry {
     }
 
     fn add_item(self: &Rc<Self>, service: String) {
+        if self.cancellation.is_cancelled() {
+            return;
+        }
         if self.items.borrow().contains_key(&service) {
             return;
         }
@@ -639,6 +690,9 @@ impl HostRegistry {
     }
 
     fn refresh_item(self: &Rc<Self>, service: &str) {
+        if self.cancellation.is_cancelled() {
+            return;
+        }
         let Some((bus_name, object_path)) = self
             .items
             .borrow()
@@ -1194,7 +1248,7 @@ mod tests {
                         stopped,
                         &cancellation,
                         &format!("unix:abstract={name}"),
-                        |_| {},
+                        |_, _, _| {},
                     )
                 })
                 .unwrap()
@@ -1303,6 +1357,10 @@ mod tests {
         let mut listener = Listener::spawn(move |cancellation, stopped| {
             let context = glib::MainContext::new();
             let (sender, _) = async_channel::unbounded();
+            let registries = Rc::new(RefCell::new(None));
+            let captured_registries = registries.clone();
+            let callback_capture = Rc::new(());
+            let callback_weak = Rc::downgrade(&callback_capture);
             context
                 .with_thread_default(|| {
                     run_at_address(
@@ -1311,7 +1369,10 @@ mod tests {
                         stopped,
                         &cancellation,
                         &listener_address,
-                        move |connection| {
+                        move |connection, host, watcher| {
+                            let _keep_capture_alive = &callback_capture;
+                            *captured_registries.borrow_mut() =
+                                Some((Rc::downgrade(host), Rc::downgrade(watcher)));
                             ready
                                 .send(connection.unique_name().unwrap().to_string())
                                 .unwrap();
@@ -1320,6 +1381,21 @@ mod tests {
                 })
                 .unwrap()
                 .unwrap();
+            // Assert while the private MainContext is STILL ALIVE. Merely
+            // dropping it here would hide leaked queued callback captures.
+            assert!(
+                callback_weak.upgrade().is_none(),
+                "name-owner callback capture must be destroyed by cleanup"
+            );
+            let (host, watcher) = registries.borrow_mut().take().unwrap();
+            assert!(
+                host.upgrade().is_none(),
+                "all signal subscription captures must release HostRegistry"
+            );
+            assert!(
+                watcher.upgrade().is_none(),
+                "registered object and subscription captures must release WatcherRegistry"
+            );
         });
         // Local watcher registration must not spend two sync-call timeouts
         // waiting for replies that this very context would have to dispatch.
@@ -1416,7 +1492,14 @@ mod tests {
             let (sender, _) = async_channel::unbounded();
             context
                 .with_thread_default(|| {
-                    run_at_address(&context, sender, stopped, &cancellation, &address, |_| {})
+                    run_at_address(
+                        &context,
+                        sender,
+                        stopped,
+                        &cancellation,
+                        &address,
+                        |_, _, _| {},
+                    )
                 })
                 .unwrap()
                 .unwrap();
