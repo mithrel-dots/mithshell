@@ -236,7 +236,8 @@ impl TrayRuntime {
         }
         self.generation += 1;
         cached.clear();
-        // Join the old worker before starting another watcher/host.
+        // Cancel without blocking GTK. The listener serializes replacement
+        // setup behind the old connection's resource cleanup.
         self.listener.take();
         if !enabled {
             return None;
@@ -2076,25 +2077,14 @@ mod tests {
     static LOGIND_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
-    fn tray_false_true_false_releases_worker_and_rejects_queued_snapshots() {
-        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    fn tray_false_true_false_clears_cache_and_rejects_queued_snapshots() {
         static STARTS: AtomicUsize = AtomicUsize::new(0);
         fn factory(sender: Sender<Vec<TrayItem>>) -> tray::Listener {
-            assert_eq!(
-                ACTIVE.fetch_add(1, Ordering::SeqCst),
-                0,
-                "duplicate tray workers"
-            );
             STARTS.fetch_add(1, Ordering::SeqCst);
-            let (stop, stopped) = async_channel::bounded(1);
             sender.try_send(Vec::new()).unwrap();
-            tray::Listener::new(
-                stop,
-                thread::spawn(move || {
-                    let _ = stopped.recv_blocking();
-                    ACTIVE.fetch_sub(1, Ordering::SeqCst);
-                }),
-            )
+            tray::Listener::spawn(move |_, stopped| {
+                let _ = stopped.recv_blocking();
+            })
         }
         let mut runtime = TrayRuntime {
             listener: None,
@@ -2127,18 +2117,12 @@ mod tests {
         assert_eq!(STARTS.load(Ordering::SeqCst), 1);
         runtime.configure(false, &mut cached);
         assert!(cached.is_empty(), "disabled tray must not replay its cache");
-        assert_eq!(
-            ACTIVE.load(Ordering::SeqCst),
-            0,
-            "disable must join cleanup"
-        );
         assert!(queued.try_recv().is_ok(), "simulate an old queued snapshot");
         assert!(!runtime.accepts(old));
         let (new, _) = runtime.configure(true, &mut cached).unwrap();
         assert!(!runtime.accepts(old));
         assert!(runtime.accepts(new));
         runtime.configure(false, &mut cached);
-        assert_eq!(ACTIVE.load(Ordering::SeqCst), 0);
         runtime.allowed = false;
         assert!(
             runtime.configure(true, &mut cached).is_none(),
@@ -2148,7 +2132,7 @@ mod tests {
 
     fn spy_tray(_: Sender<Vec<TrayItem>>) -> tray::Listener {
         TRAY_FACTORY_CALLS.fetch_add(1, Ordering::SeqCst);
-        tray::Listener::new(closed_sender(), idle_worker())
+        tray::Listener::spawn(|_, _| {})
     }
 
     fn spy_tarragon(_: Sender<TarragonEvent>) -> (Sender<TarragonCommand>, thread::JoinHandle<()>) {

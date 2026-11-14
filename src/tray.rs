@@ -26,10 +26,19 @@
 //! here, since the result only matters to the specific button that
 //! triggered it.
 
-use std::{cell::Cell, cell::RefCell, collections::HashMap, rc::Rc, thread};
+use std::{
+    cell::Cell,
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Condvar, Mutex},
+    thread,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use async_channel::Sender;
+use gio::prelude::*;
 use glib::variant::ToVariant;
 use gtk::{gio, glib};
 use log::{debug, warn};
@@ -72,63 +81,135 @@ const WATCHER_INTROSPECTION_XML: &str = r#"
 </node>
 "#;
 
-/// Cancellation handle: dropping it waits for D-Bus resources to be released.
+// A replacement may be requested before cancellation finishes. Keep all
+// connection setup and teardown serialized off the GTK thread, including
+// workers canceled before they get their turn.
+static WORKER_ACTIVE: Mutex<bool> = Mutex::new(false);
+static WORKER_CHANGED: Condvar = Condvar::new();
+
+struct WorkerLease;
+
+impl WorkerLease {
+    fn acquire(cancellation: &gio::Cancellable) -> Option<Self> {
+        let mut active = WORKER_ACTIVE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while *active {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            // Cancellation notifies without acquiring a GTK-side mutex. The
+            // timeout also closes the check/wait lost-notification window.
+            active = WORKER_CHANGED
+                .wait_timeout(active, Duration::from_millis(25))
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        *active = true;
+        Some(Self)
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        *WORKER_ACTIVE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = false;
+        WORKER_CHANGED.notify_all();
+    }
+}
+
+/// Dropping cancels setup and in-flight calls without joining the GTK thread.
 pub struct Listener {
     stop: Sender<()>,
-    worker: Option<thread::JoinHandle<()>>,
+    cancellation: gio::Cancellable,
+    #[cfg(test)]
+    finished: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl Listener {
-    pub(crate) fn new(stop: Sender<()>, worker: thread::JoinHandle<()>) -> Self {
+    pub(crate) fn spawn(
+        run: impl FnOnce(gio::Cancellable, async_channel::Receiver<()>) + Send + 'static,
+    ) -> Self {
+        let (stop, stopped) = async_channel::bounded(1);
+        let (done, finished) = std::sync::mpsc::channel();
+        let cancellation = gio::Cancellable::new();
+        let worker_cancellation = cancellation.clone();
+        thread::spawn(move || {
+            if let Some(_lease) = WorkerLease::acquire(&worker_cancellation) {
+                run(worker_cancellation, stopped);
+            }
+            let _ = done.send(());
+        });
+        #[cfg(not(test))]
+        drop(finished);
         Self {
             stop,
-            worker: Some(worker),
+            cancellation,
+            #[cfg(test)]
+            finished: Some(finished),
         }
     }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        self.cancellation.cancel();
         let _ = self.stop.try_send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        WORKER_CHANGED.notify_all();
     }
 }
 
 /// Starts the tray listener. Failures are logged from the worker so an
 /// unavailable session bus does not prevent the daemon from starting.
 pub fn start_listener(sender: Sender<Vec<TrayItem>>) -> Listener {
-    let (stop, stopped) = async_channel::bounded(1);
-    let worker = thread::spawn(move || {
+    Listener::spawn(move |cancellation, stopped| {
         let context = glib::MainContext::new();
-        let result = context.with_thread_default(|| run(&context, sender, stopped));
+        let result = context.with_thread_default(|| run(&context, sender, stopped, &cancellation));
         match result {
+            Ok(Err(_)) if cancellation.is_cancelled() => {}
             Ok(Err(error)) => warn!("tray listener stopped: {error:#}"),
             Err(error) => warn!("failed to create the tray D-Bus context: {error}"),
             Ok(Ok(())) => {}
         }
-    });
-    Listener::new(stop, worker)
+    })
 }
 
 fn run(
     context: &glib::MainContext,
     sender: Sender<Vec<TrayItem>>,
     stopped: async_channel::Receiver<()>,
+    cancellation: &gio::Cancellable,
 ) -> Result<()> {
     // A private connection releases our host identity on disable without
     // closing the process-wide shared bus connection used by other services.
-    let address =
-        gio::dbus_address_get_for_bus_sync(gio::BusType::Session, None::<&gio::Cancellable>)?;
+    let address = gio::dbus_address_get_for_bus_sync(gio::BusType::Session, Some(cancellation))?;
+    run_at_address(context, sender, stopped, cancellation, &address, |_| {})
+}
+
+fn run_at_address(
+    context: &glib::MainContext,
+    sender: Sender<Vec<TrayItem>>,
+    stopped: async_channel::Receiver<()>,
+    cancellation: &gio::Cancellable,
+    address: &str,
+    acquired: impl Fn(&gio::DBusConnection) + 'static,
+) -> Result<()> {
     let connection = gio::DBusConnection::for_address_sync(
-        &address,
+        address,
         gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
             | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
         None::<&gio::DBusAuthObserver>,
-        None::<&gio::Cancellable>,
+        Some(cancellation),
     )
     .context("failed to connect to the session D-Bus")?;
+    let transport = connection
+        .stream()
+        .downcast::<gio::SocketConnection>()
+        .map_err(|_| anyhow::anyhow!("tray D-Bus transport is not a cancellable socket"))?;
 
     let watcher = Rc::new(WatcherRegistry::default());
     let watcher_registration = match install_watcher_object(&connection, watcher.clone()) {
@@ -138,7 +219,12 @@ fn run(
             None
         }
     };
-    let host = Rc::new(HostRegistry::new(connection.clone(), sender));
+    let host = Rc::new(HostRegistry::new(
+        connection.clone(),
+        sender,
+        cancellation.clone(),
+        watcher.clone(),
+    ));
     // `watch_watcher` covers the general case (an external watcher, or a
     // future ownership transfer) by reacting to `NameOwnerChanged`. It
     // can't be relied on for our *own* acquisition below, though: this
@@ -163,6 +249,7 @@ fn run(
                 .unique_name()
                 .map_or_else(String::new, |name| name.to_string());
             on_watcher_appeared(&connection, &owner, &name_acquired_host);
+            acquired(&connection);
         },
         |_, _| {},
     );
@@ -182,7 +269,11 @@ fn run(
     }
     watcher.item_watches.borrow_mut().clear();
     host.clear();
-    let _ = connection.close_sync(None::<&gio::Cancellable>);
+    // Do not wait for peer cooperation during teardown. Closing the private
+    // socket releases the bus name/host identity before the WorkerLease ends.
+    // The connection is always backed by GIO's socket transport here.
+    let _ = transport.socket().close();
+    let _ = connection.close_sync(Some(cancellation));
     Ok(())
 }
 
@@ -300,7 +391,11 @@ fn watch_name_vanished<F: Fn(&gio::DBusConnection) + 'static>(
 }
 
 /// The unique bus name currently owning `name`, if any.
-fn current_name_owner(connection: &gio::DBusConnection, name: &str) -> Option<String> {
+fn current_name_owner(
+    connection: &gio::DBusConnection,
+    name: &str,
+    cancellation: &gio::Cancellable,
+) -> Option<String> {
     let reply = connection
         .call_sync(
             Some("org.freedesktop.DBus"),
@@ -311,7 +406,7 @@ fn current_name_owner(connection: &gio::DBusConnection, name: &str) -> Option<St
             None,
             gio::DBusCallFlags::NONE,
             1_000,
-            None::<&gio::Cancellable>,
+            Some(cancellation),
         )
         .ok()?;
     reply.get::<(String,)>().map(|(owner,)| owner)
@@ -445,15 +540,24 @@ struct HostRegistry {
     events: Sender<Vec<TrayItem>>,
     items: RefCell<HashMap<String, ItemEntry>>,
     watcher_link: RefCell<Option<WatcherLink>>,
+    cancellation: gio::Cancellable,
+    local_watcher: Rc<WatcherRegistry>,
 }
 
 impl HostRegistry {
-    fn new(connection: gio::DBusConnection, events: Sender<Vec<TrayItem>>) -> Self {
+    fn new(
+        connection: gio::DBusConnection,
+        events: Sender<Vec<TrayItem>>,
+        cancellation: gio::Cancellable,
+        local_watcher: Rc<WatcherRegistry>,
+    ) -> Self {
         Self {
             connection,
             events,
             items: RefCell::new(HashMap::new()),
             watcher_link: RefCell::new(None),
+            cancellation,
+            local_watcher,
         }
     }
 
@@ -476,7 +580,12 @@ impl HostRegistry {
         if bus_name.is_empty() {
             return;
         }
-        let Some(item) = fetch_tray_item(&self.connection, &bus_name, &object_path) else {
+        let Some(item) = fetch_tray_item(
+            &self.connection,
+            &bus_name,
+            &object_path,
+            &self.cancellation,
+        ) else {
             return;
         };
 
@@ -538,7 +647,12 @@ impl HostRegistry {
         else {
             return;
         };
-        let Some(item) = fetch_tray_item(&self.connection, &bus_name, &object_path) else {
+        let Some(item) = fetch_tray_item(
+            &self.connection,
+            &bus_name,
+            &object_path,
+            &self.cancellation,
+        ) else {
             // The item stopped answering; wait for its bus name to
             // actually vanish (`_vanish_sub`) rather than dropping it
             // eagerly here on what might be a transient hiccup.
@@ -592,7 +706,8 @@ fn watch_watcher(host: Rc<HostRegistry>) -> gio::SignalSubscription {
     // `bus_own_name_on_connection`, or another process') already owns the
     // name right now, since we'd otherwise miss an acquisition that landed
     // before this subscription was in place.
-    if let Some(owner) = current_name_owner(&host.connection, WATCHER_BUS_NAME) {
+    if let Some(owner) = current_name_owner(&host.connection, WATCHER_BUS_NAME, &host.cancellation)
+    {
         on_watcher_appeared(&host.connection, &owner, &host);
     }
     subscription
@@ -603,6 +718,9 @@ fn on_watcher_appeared(
     name_owner: &str,
     host: &Rc<HostRegistry>,
 ) {
+    if host.cancellation.is_cancelled() {
+        return;
+    }
     if host
         .watcher_link
         .borrow()
@@ -615,17 +733,35 @@ fn on_watcher_appeared(
     let host_id = connection
         .unique_name()
         .map_or_else(String::new, |name| name.to_string());
-    let _ = connection.call_sync(
-        Some(name_owner),
-        WATCHER_OBJECT_PATH,
-        WATCHER_INTERFACE,
-        "RegisterStatusNotifierHost",
-        Some(&(host_id,).to_variant()),
-        None,
-        gio::DBusCallFlags::NONE,
-        2_000,
-        None::<&gio::Cancellable>,
-    );
+    let local = connection
+        .unique_name()
+        .is_some_and(|name| name.as_str() == name_owner);
+    if local {
+        // Calling our own object synchronously prevents this same main
+        // context from dispatching the reply. Use the local registry instead.
+        host.local_watcher
+            .hosts
+            .set(host.local_watcher.hosts.get().saturating_add(1));
+        let _ = connection.emit_signal(
+            None,
+            WATCHER_OBJECT_PATH,
+            WATCHER_INTERFACE,
+            "StatusNotifierHostRegistered",
+            None,
+        );
+    } else {
+        let _ = connection.call_sync(
+            Some(name_owner),
+            WATCHER_OBJECT_PATH,
+            WATCHER_INTERFACE,
+            "RegisterStatusNotifierHost",
+            Some(&(host_id,).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            2_000,
+            Some(&host.cancellation),
+        );
+    }
 
     let registered_host = host.clone();
     let registered_sub = connection.subscribe_to_signal(
@@ -661,21 +797,25 @@ fn on_watcher_appeared(
         _unregistered_sub: unregistered_sub,
     });
 
-    let existing = connection
-        .call_sync(
-            Some(name_owner),
-            WATCHER_OBJECT_PATH,
-            PROPERTIES_INTERFACE,
-            "Get",
-            Some(&(WATCHER_INTERFACE, "RegisteredStatusNotifierItems").to_variant()),
-            None,
-            gio::DBusCallFlags::NONE,
-            2_000,
-            None::<&gio::Cancellable>,
-        )
-        .ok()
-        .and_then(|reply| reply.get::<(glib::Variant,)>())
-        .and_then(|(value,)| value.get::<Vec<String>>());
+    let existing = if local {
+        Some(host.local_watcher.items.borrow().clone())
+    } else {
+        connection
+            .call_sync(
+                Some(name_owner),
+                WATCHER_OBJECT_PATH,
+                PROPERTIES_INTERFACE,
+                "Get",
+                Some(&(WATCHER_INTERFACE, "RegisteredStatusNotifierItems").to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                2_000,
+                Some(&host.cancellation),
+            )
+            .ok()
+            .and_then(|reply| reply.get::<(glib::Variant,)>())
+            .and_then(|(value,)| value.get::<Vec<String>>())
+    };
     for service in existing.into_iter().flatten() {
         host.add_item(service);
     }
@@ -685,9 +825,24 @@ fn fetch_tray_item(
     connection: &gio::DBusConnection,
     bus_name: &str,
     object_path: &str,
+    cancellation: &gio::Cancellable,
 ) -> Option<TrayItem> {
-    let properties = fetch_properties(connection, bus_name, object_path, ITEM_INTERFACE)
-        .or_else(|| fetch_properties(connection, bus_name, object_path, ITEM_INTERFACE_FALLBACK))?;
+    let properties = fetch_properties(
+        connection,
+        bus_name,
+        object_path,
+        ITEM_INTERFACE,
+        cancellation,
+    )
+    .or_else(|| {
+        fetch_properties(
+            connection,
+            bus_name,
+            object_path,
+            ITEM_INTERFACE_FALLBACK,
+            cancellation,
+        )
+    })?;
     Some(build_tray_item(bus_name, object_path, &properties))
 }
 
@@ -696,6 +851,7 @@ fn fetch_properties(
     bus_name: &str,
     object_path: &str,
     interface: &str,
+    cancellation: &gio::Cancellable,
 ) -> Option<HashMap<String, glib::Variant>> {
     let reply = connection
         .call_sync(
@@ -707,7 +863,7 @@ fn fetch_properties(
             None,
             gio::DBusCallFlags::NONE,
             1_500,
-            None::<&gio::Cancellable>,
+            Some(cancellation),
         )
         .ok()?;
     let (properties,) = reply.get::<(HashMap<String, glib::Variant>,)>()?;
@@ -993,6 +1149,296 @@ fn strip_mnemonic(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn disable_cancels_stalled_private_socket_auth_without_joining() {
+        use std::os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixListener},
+        };
+        let name = format!("mithshell-tray-stalled-auth-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let socket = UnixListener::bind_addr(&address).unwrap();
+        let (accepted, accept) = mpsc::channel();
+        let (closed, close) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = socket.accept().unwrap();
+            stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            accepted.send(()).unwrap();
+            // Deliberately never answer the D-Bus AUTH handshake.
+            let mut bytes = [0; 256];
+            loop {
+                if stream.read(&mut bytes).unwrap() == 0 {
+                    break;
+                }
+            }
+            closed.send(()).unwrap();
+        });
+        let (result, results) = mpsc::channel();
+        let mut listener = Listener::spawn(move |cancellation, stopped| {
+            let context = glib::MainContext::new();
+            let (sender, _) = async_channel::unbounded();
+            let error = context
+                .with_thread_default(|| {
+                    run_at_address(
+                        &context,
+                        sender,
+                        stopped,
+                        &cancellation,
+                        &format!("unix:abstract={name}"),
+                        |_| {},
+                    )
+                })
+                .unwrap()
+                .unwrap_err();
+            result.send(error.to_string()).unwrap();
+        });
+        accept.recv_timeout(TEST_TIMEOUT).unwrap();
+        let finished = listener.finished.take().unwrap();
+        let start = Instant::now();
+        drop(listener);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "disable must not join authentication"
+        );
+        finished
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("authentication must observe cancellation");
+        assert!(
+            results
+                .recv_timeout(TEST_TIMEOUT)
+                .unwrap()
+                .contains("failed to connect")
+        );
+        close
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("canceled authentication must close its private transport");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn replacement_waits_for_cleanup_and_canceled_queued_workers_never_start() {
+        let (ready, started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut first = Listener::spawn(move |_, stopped| {
+            ready.send(()).unwrap();
+            stopped.recv_blocking().unwrap();
+            // Model a teardown that cannot finish yet, after cancel arrived.
+            released.recv_timeout(TEST_TIMEOUT).unwrap();
+        });
+        started.recv_timeout(TEST_TIMEOUT).unwrap();
+        let first_done = first.finished.take().unwrap();
+        let start = Instant::now();
+        drop(first);
+        assert!(start.elapsed() < Duration::from_millis(250));
+        let (unexpected, unexpected_start) = mpsc::channel();
+        let mut queued = Listener::spawn(move |_, _| {
+            unexpected.send(()).unwrap();
+        });
+        let queued_done = queued.finished.take().unwrap();
+        drop(queued);
+        queued_done
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("canceled queued worker must finish even while old cleanup is stalled");
+        let (latest, latest_start) = mpsc::channel();
+        let mut last = Listener::spawn(move |_, stopped| {
+            latest.send(()).unwrap();
+            stopped.recv_blocking().unwrap();
+        });
+        assert!(
+            latest_start.try_recv().is_err(),
+            "replacement cannot own resources before old cleanup"
+        );
+        release.send(()).unwrap();
+        first_done.recv_timeout(TEST_TIMEOUT).unwrap();
+        latest_start.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(
+            unexpected_start.recv_timeout(TEST_TIMEOUT).is_err(),
+            "canceled queued worker must not connect"
+        );
+        let last_done = last.finished.take().unwrap();
+        drop(last);
+        last_done.recv_timeout(TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn private_bus_disable_releases_ownership_and_cancels_stalled_watcher_calls() {
+        struct PrivateBus(Child);
+        impl Drop for PrivateBus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut bus = PrivateBus(
+            Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("private dbus-daemon must be installed"),
+        );
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let address = address.trim().to_owned();
+        let observer = gio::DBusConnection::for_address_sync(
+            &address,
+            gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+            None::<&gio::DBusAuthObserver>,
+            None::<&gio::Cancellable>,
+        )
+        .unwrap();
+        let (ready, acquired) = mpsc::channel();
+        let listener_address = address.clone();
+        let mut listener = Listener::spawn(move |cancellation, stopped| {
+            let context = glib::MainContext::new();
+            let (sender, _) = async_channel::unbounded();
+            context
+                .with_thread_default(|| {
+                    run_at_address(
+                        &context,
+                        sender,
+                        stopped,
+                        &cancellation,
+                        &listener_address,
+                        move |connection| {
+                            ready
+                                .send(connection.unique_name().unwrap().to_string())
+                                .unwrap();
+                        },
+                    )
+                })
+                .unwrap()
+                .unwrap();
+        });
+        // Local watcher registration must not spend two sync-call timeouts
+        // waiting for replies that this very context would have to dispatch.
+        let listener_owner = acquired
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("self watcher registration must be immediate");
+        let has_owner = |name: &str| {
+            observer
+                .call_sync(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "NameHasOwner",
+                    Some(&(name,).to_variant()),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    1_000,
+                    None::<&gio::Cancellable>,
+                )
+                .unwrap()
+                .get::<(bool,)>()
+                .unwrap()
+                .0
+        };
+        assert!(has_owner(WATCHER_BUS_NAME));
+        let finished = listener.finished.take().unwrap();
+        let start = Instant::now();
+        drop(listener);
+        assert!(start.elapsed() < Duration::from_millis(250));
+        finished
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("private watcher teardown must finish");
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while has_owner(WATCHER_BUS_NAME) || has_owner(&listener_owner) {
+            assert!(
+                Instant::now() < deadline,
+                "both watcher and unique names must vanish: the bus must drop the connection and all its match rules"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Now an external watcher deliberately retains the invocation without
+        // replying. Cancellation must interrupt this setup-time sync call too.
+        let service = observer.clone();
+        let (service_ready, service_started) = mpsc::channel();
+        let (called, calls) = mpsc::channel();
+        let (stop_service, service_stopped) = async_channel::bounded(1);
+        let server = thread::spawn(move || {
+            let context = glib::MainContext::new();
+            context
+                .with_thread_default(|| {
+                    let info = gio::DBusNodeInfo::for_xml(WATCHER_INTROSPECTION_XML).unwrap();
+                    let invocations = Rc::new(RefCell::new(Vec::new()));
+                    let pending = invocations.clone();
+                    let registration = service
+                        .register_object(
+                            WATCHER_OBJECT_PATH,
+                            &info.lookup_interface(WATCHER_INTERFACE).unwrap(),
+                        )
+                        .method_call(move |_, _, _, _, _, _, invocation| {
+                            pending.borrow_mut().push(invocation);
+                            called.send(()).unwrap();
+                        })
+                        .build()
+                        .unwrap();
+                    service
+                        .call_sync(
+                            Some("org.freedesktop.DBus"),
+                            "/org/freedesktop/DBus",
+                            "org.freedesktop.DBus",
+                            "RequestName",
+                            Some(&(WATCHER_BUS_NAME, 0u32).to_variant()),
+                            None,
+                            gio::DBusCallFlags::NONE,
+                            1_000,
+                            None::<&gio::Cancellable>,
+                        )
+                        .unwrap();
+                    let main_loop = glib::MainLoop::new(Some(&context), false);
+                    let stop_loop = main_loop.clone();
+                    context.spawn_local(async move {
+                        let _ = service_stopped.recv().await;
+                        stop_loop.quit();
+                    });
+                    service_ready.send(()).unwrap();
+                    main_loop.run();
+                    invocations.borrow_mut().clear();
+                    service.unregister_object(registration).unwrap();
+                })
+                .unwrap();
+        });
+        service_started.recv_timeout(TEST_TIMEOUT).unwrap();
+        let mut listener = Listener::spawn(move |cancellation, stopped| {
+            let context = glib::MainContext::new();
+            let (sender, _) = async_channel::unbounded();
+            context
+                .with_thread_default(|| {
+                    run_at_address(&context, sender, stopped, &cancellation, &address, |_| {})
+                })
+                .unwrap()
+                .unwrap();
+        });
+        calls
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("external watcher must receive the deliberately stalled call");
+        let finished = listener.finished.take().unwrap();
+        let start = Instant::now();
+        drop(listener);
+        assert!(start.elapsed() < Duration::from_millis(250));
+        finished.recv_timeout(Duration::from_secs(1)).expect(
+            "cancel must interrupt a pending synchronous watcher call before its 2-second timeout",
+        );
+        assert!(
+            has_owner(WATCHER_BUS_NAME),
+            "cancel must not release the external watcher's name"
+        );
+        stop_service.send_blocking(()).unwrap();
+        server.join().unwrap();
+        observer.close_sync(None::<&gio::Cancellable>).unwrap();
+    }
 
     #[test]
     fn splits_a_bare_bus_name() {
