@@ -408,22 +408,15 @@ impl IslandWindow {
             }
         });
 
-        // GtkSearchEntry withholds `search-changed` for 150ms by default. That
-        // sits on top of our own debounce, so disable it and let
-        // `schedule_search` own the coalescing window.
-        self.search_entry.set_search_delay(0);
+        // Invalidate the previous submission synchronously, even if the text
+        // changes back before GTK's delayed `search-changed` signal would fire.
+        // `schedule_search` owns the throttle for outgoing queries.
         let weak = Rc::downgrade(self);
-        self.search_entry.connect_changed(move |_| {
-            if let Some(island) = weak.upgrade()
-                && !island.search_history_recalling.get()
-            {
-                // Editing a recalled query makes it the new draft.
-                island.search_history.borrow_mut().reset_navigation();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.search_entry.connect_search_changed(move |entry| {
+        self.search_entry.connect_changed(move |entry| {
             if let Some(island) = weak.upgrade() {
+                if !island.search_history_recalling.get() {
+                    island.search_history.borrow_mut().reset_navigation();
+                }
                 island.schedule_search(entry.text().to_string());
             }
         });

@@ -159,6 +159,8 @@ struct Controller {
     phones: RefCell<Vec<crate::state::PhoneState>>,
     visualizer: RefCell<media::VisualizerLevels>,
     tarragon_connected: Cell<bool>,
+    tarragon_search: RefCell<Option<tarragon::SearchInput>>,
+    tarragon_connection_error: RefCell<Option<String>>,
     tarragon_snapshot: RefCell<Option<TarragonSnapshot>>,
     tarragon_status: RefCell<Option<TarragonStatus>>,
     pending_volume: Cell<Option<u8>>,
@@ -530,6 +532,8 @@ impl Controller {
             visualizer: RefCell::new([0; media::VISUALIZER_BARS]),
             tarragon_connected: Cell::new(false),
             tarragon_snapshot: RefCell::new(None),
+            tarragon_search: RefCell::new(None),
+            tarragon_connection_error: RefCell::new(None),
             tarragon_status: RefCell::new(None),
             pending_volume: Cell::new(None),
             audio_mutation_sender,
@@ -656,6 +660,9 @@ impl Controller {
                 match event {
                     TarragonEvent::Connection { connected, message } => {
                         controller.tarragon_connected.set(connected);
+                        controller
+                            .tarragon_connection_error
+                            .replace(message.clone());
                         if !connected {
                             *controller.tarragon_snapshot.borrow_mut() = None;
                         }
@@ -667,6 +674,9 @@ impl Controller {
                         }
                     }
                     TarragonEvent::Results(snapshot) => {
+                        if !controller.is_current_search(snapshot.submission) {
+                            continue;
+                        }
                         latency::mark_results();
                         for island in controller.islands.borrow().values() {
                             island.update_tarragon_results(&snapshot);
@@ -696,6 +706,17 @@ impl Controller {
                         }
                         warn!("TarraGon protocol error: {message}");
                     }
+                    TarragonEvent::QueryError {
+                        submission,
+                        message,
+                    } => {
+                        if controller.is_current_search(submission) {
+                            controller.tarragon_snapshot.borrow_mut().take();
+                            for island in controller.islands.borrow().values() {
+                                island.update_query_error(submission, &message);
+                            }
+                        }
+                    }
                     TarragonEvent::Selection {
                         owner,
                         success,
@@ -718,6 +739,13 @@ impl Controller {
                 }
             }
         });
+    }
+
+    fn is_current_search(&self, submission: u64) -> bool {
+        self.tarragon_search
+            .borrow()
+            .as_ref()
+            .is_some_and(|input| input.id == submission)
     }
 
     /// Routes PAM worker messages back to the lock screen.
@@ -1821,9 +1849,16 @@ impl Controller {
                         .try_send(system::AudioMutation::ToggleMute);
                 }
             });
-            let tarragon_sender = self.tarragon_sender.clone();
-            let search = Rc::new(move |text: String| {
-                let _ = tarragon_sender.try_send(TarragonCommand::Query(text));
+            let weak = Rc::downgrade(self);
+            let search = Rc::new(move |change: tarragon::SearchChange| {
+                if let Some(controller) = weak.upgrade() {
+                    change
+                        .clone()
+                        .apply(&mut controller.tarragon_search.borrow_mut());
+                    let _ = controller
+                        .tarragon_sender
+                        .try_send(TarragonCommand::Search(change));
+                }
             });
             let tarragon_sender = self.tarragon_sender.clone();
             let weak = Rc::downgrade(self);
@@ -2003,7 +2038,10 @@ impl Controller {
             island.update_phones(self.phones.borrow().as_slice());
             island.update_visualizer(*self.visualizer.borrow());
             island.update_palette();
-            island.update_tarragon_connection(self.tarragon_connected.get(), None);
+            island.update_tarragon_connection(
+                self.tarragon_connected.get(),
+                self.tarragon_connection_error.borrow().as_deref(),
+            );
             if let Some(snapshot) = self.tarragon_snapshot.borrow().as_ref() {
                 island.update_tarragon_results(snapshot);
             }

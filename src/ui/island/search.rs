@@ -14,8 +14,8 @@ use gtk::{Align, Orientation, glib};
 use super::{IslandWindow, Metrics};
 use crate::preview::{HIGHLIGHT_NAMES, PreviewContent, PreviewData};
 use crate::tarragon::{
-    TarragonAction, TarragonPlugin, TarragonPluginState, TarragonSelection, TarragonSnapshot,
-    TarragonStatus,
+    SearchChange, SearchInput, TarragonAction, TarragonPlugin, TarragonPluginState,
+    TarragonSelection, TarragonSnapshot, TarragonStatus,
 };
 
 const SEARCH_RESULTS_MIN_WIDTH: i32 = 340;
@@ -558,6 +558,7 @@ impl IslandWindow {
             self.search_status.set_label("READY  //  TYPE TO SEARCH");
         } else {
             self.search_selection.set(None);
+            self.clear_query_results();
             self.search_action_generation
                 .set(self.search_action_generation.get().wrapping_add(1));
             self.search_status
@@ -566,11 +567,9 @@ impl IslandWindow {
     }
 
     pub fn update_tarragon_results(self: &Rc<Self>, snapshot: &TarragonSnapshot) {
-        // Match the query this island actually asked for. Comparing against the
-        // live entry text instead would drop every snapshot whenever the user
-        // typed while results were in flight, pinning the UI on "SEARCHING".
         if !self.search_open.get()
-            || self.search_dispatched.borrow().as_deref() != Some(snapshot.input.as_str())
+            || self.search_dispatched.get() != Some(snapshot.submission)
+            || self.search_entry.text().as_str() != snapshot.input
         {
             return;
         }
@@ -665,6 +664,20 @@ impl IslandWindow {
             } else {
                 message
             });
+        }
+    }
+
+    fn clear_query_results(&self) {
+        self.search_snapshot.borrow_mut().take();
+        clear_list_box(&self.search_results);
+        self.clear_search_preview();
+    }
+
+    pub fn update_query_error(&self, submission: u64, message: &str) {
+        if self.search_dispatched.get() == Some(submission) {
+            self.clear_query_results();
+            self.render_plugin_list();
+            self.search_status.set_label(message);
         }
     }
 
@@ -1204,7 +1217,6 @@ impl IslandWindow {
         }
         self.search_generation
             .set(self.search_generation.get().wrapping_add(1));
-        self.search_dispatched.borrow_mut().take();
         self.search_snapshot.borrow_mut().take();
         clear_list_box(&self.search_results);
         clear_list_box(&self.search_plugins);
@@ -1216,6 +1228,7 @@ impl IslandWindow {
     pub(super) fn finish_search_session(&self) {
         self.search_selection.set(None);
         if self.search_open.replace(false) {
+            self.forget_search();
             self.record_search_query();
         }
     }
@@ -1233,7 +1246,7 @@ impl IslandWindow {
             .recall(older, self.search_entry.text().as_str());
         if let Some(query) = query {
             // `changed` is synchronous; keep programmatic recall from ending
-            // navigation, while letting `search-changed` dispatch as usual.
+            // navigation, while dispatching the recalled query as usual.
             self.search_history_recalling.set(true);
             self.search_entry.set_text(&query);
             self.search_history_recalling.set(false);
@@ -1245,18 +1258,20 @@ impl IslandWindow {
     pub(super) fn schedule_search(self: &Rc<Self>, text: String) {
         let generation = self.search_generation.get().wrapping_add(1);
         self.search_generation.set(generation);
-        if !self.search_connected.get() {
+        self.forget_search();
+        if !self.search_open.get() {
             return;
         }
         if text.trim().is_empty() {
-            *self.search_dispatched.borrow_mut() = None;
-            *self.search_snapshot.borrow_mut() = None;
-            clear_list_box(&self.search_results);
-            self.clear_search_preview();
-            self.search_status.set_label("READY  //  TYPE TO SEARCH");
+            self.clear_query_results();
+            if self.search_connected.get() {
+                self.search_status.set_label("READY  //  TYPE TO SEARCH");
+            }
             return;
         }
-        self.search_status.set_label("SEARCHING");
+        if self.search_connected.get() {
+            self.search_status.set_label("SEARCHING");
+        }
 
         let now = Instant::now();
         let throttle_elapsed = self
@@ -1284,8 +1299,15 @@ impl IslandWindow {
     fn dispatch_search(self: &Rc<Self>, text: String) {
         crate::latency::mark_dispatch();
         self.last_search_dispatch.set(Some(Instant::now()));
-        *self.search_dispatched.borrow_mut() = Some(text.clone());
-        (self.actions.search)(text);
+        let input = SearchInput::new(text);
+        self.search_dispatched.set(Some(input.id));
+        (self.actions.search)(SearchChange::Submit(input));
+    }
+
+    fn forget_search(&self) {
+        if let Some(id) = self.search_dispatched.take() {
+            (self.actions.search)(SearchChange::Forget(id));
+        }
     }
 
     pub(super) fn move_search_selection(&self, offset: i32) {

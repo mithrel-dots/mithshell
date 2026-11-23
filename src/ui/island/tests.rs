@@ -1147,11 +1147,16 @@ fn integrated_search_return_uses_real_finish_and_scheduler_path() {
         "list": [{"id": "file", "plugin": "files", "label": "Preview"}]
     }))
     .unwrap();
-    island
-        .search_dispatched
-        .replace(Some(snapshot.input.clone()));
+    island.search_entry.set_text(&snapshot.input);
+    island.search_dispatched.set(Some(snapshot.submission));
     island.update_tarragon_results(&snapshot);
     let old_row = island.search_results.row_at_index(0).unwrap().downgrade();
+    // A queued GTK callback can carry the right text from a previous
+    // submission. It must not rebuild (or replace) the current row.
+    let mut stale = snapshot.clone();
+    stale.submission = snapshot.submission.wrapping_add(1);
+    island.update_tarragon_results(&stale);
+    assert!(old_row.upgrade().is_some());
     island.update_tarragon_results(&snapshot);
     assert!(
         old_row.upgrade().is_none(),

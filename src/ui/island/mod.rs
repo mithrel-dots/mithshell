@@ -265,8 +265,8 @@ pub struct IslandWindow {
     search_action_generation: Cell<u64>,
     search_selection: Cell<Option<search::PendingSelection>>,
     search_preview_key: RefCell<Option<String>>,
-    /// Last dispatched query, so typing ahead does not discard in-flight results.
-    search_dispatched: RefCell<Option<String>>,
+    /// Submission whose results may still be rendered on this monitor.
+    search_dispatched: Cell<Option<u64>>,
     /// Timestamp for leading-edge query throttling.
     last_search_dispatch: Cell<Option<Instant>>,
     search_snapshot: RefCell<Option<TarragonSnapshot>>,

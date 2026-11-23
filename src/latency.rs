@@ -8,9 +8,9 @@
 //!
 //! | span      | from -> to                        | measures                        |
 //! |-----------|-----------------------------------|---------------------------------|
-//! | `debounce`| keystroke -> query dispatched     | GTK search-delay + own debounce |
-//! | `write`   | dispatched -> socket flushed      | command channel + writer thread |
-//! | `backend` | socket flushed -> snapshot parsed | TarraGon round trip             |
+//! | `debounce`| keystroke -> query dispatched     | entry change + query throttle   |
+//! | `write`   | dispatched -> transport send      | command channel + client worker |
+//! | `backend` | transport send -> snapshot parsed | TarraGon round trip             |
 //! | `build`   | snapshot -> widgets updated       | main-thread rendering work      |
 //! | `paint`   | widgets updated -> frame on screen| GTK/compositor paint            |
 //! | `total`   | keystroke -> frame on screen      | true perceived latency          |
@@ -184,7 +184,7 @@ pub fn mark_dispatch() {
     }
 }
 
-/// t2: the query was written and flushed to the TarraGon socket.
+/// t2: the query was submitted to NATS or written to the Unix socket.
 ///
 /// Called from the TarraGon client thread.
 pub fn mark_write() {

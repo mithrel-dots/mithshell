@@ -522,7 +522,7 @@ impl IslandWindow {
             search_action_generation: Cell::new(0),
             search_selection: Cell::new(None),
             search_preview_key: RefCell::new(None),
-            search_dispatched: RefCell::new(None),
+            search_dispatched: Cell::new(None),
             last_search_dispatch: Cell::new(None),
             search_snapshot: RefCell::new(None),
             search_backend_status: RefCell::new(None),
@@ -823,6 +823,7 @@ impl IslandWindow {
     }
 
     pub fn destroy(&self) {
+        self.finish_search_session();
         self.clear_osd();
         self.cancel_notification_timeouts();
         #[cfg(test)]

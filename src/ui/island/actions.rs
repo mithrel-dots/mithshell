@@ -5,11 +5,11 @@
 
 use std::rc::Rc;
 
-use crate::tarragon::TarragonSelection;
+use crate::tarragon::{SearchChange, TarragonSelection};
 
 pub type WorkspaceAction = Rc<dyn Fn(&str, i64)>;
 pub type ValueAction = Rc<dyn Fn(u8)>;
-pub type SearchAction = Rc<dyn Fn(String)>;
+pub type SearchAction = Rc<dyn Fn(SearchChange)>;
 pub type SelectionAction = Rc<dyn Fn(TarragonSelection)>;
 pub type UnitAction = Rc<dyn Fn()>;
 pub type PreviewAction = Rc<dyn Fn(u64, String, (i32, i32))>;
