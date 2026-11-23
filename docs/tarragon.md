@@ -62,16 +62,11 @@ systemctl --user enable --now tarragon.service
 ### Connect Mithshell
 
 Mithshell defaults to the daemon's embedded NATS listener at `127.0.0.1:4222`.
-Set `nats_tcp = true` at the top level of `tarragon.toml`. Provide the **same**
-`TARRAGON_NATS_TOKEN` in the environments of the TarraGon and Mithshell
-**services**. For systemd user services, one option is a private (mode `0600`)
-`~/.config/tarragon/nats.env` containing `TARRAGON_NATS_TOKEN=<your secret>`,
-referenced by a drop-in for each service:
-
-```ini
-[Service]
-EnvironmentFile=%h/.config/tarragon/nats.env
-```
+Set `nats_tcp = true` at the top level of `tarragon.toml`. TarraGon versions
+with optional authentication (starting at `bfc45a4`) accept local connections
+without credentials by default. No Mithshell config change is needed. To
+restrict access on a shared machine, set the same nonempty `TARRAGON_NATS_TOKEN`
+in the environments of both processes.
 
 Restart TarraGon after changing listener settings; a plugin reload does not
 rebind the listener. Restart Mithshell after changing its environment. If the

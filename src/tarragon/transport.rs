@@ -46,17 +46,18 @@ impl Transport {
     }
 
     async fn native() -> Result<Self> {
-        let token = env::var("TARRAGON_NATS_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .context("set TARRAGON_NATS_TOKEN to connect to TarraGon over NATS")?;
+        let options = match env::var("TARRAGON_NATS_TOKEN") {
+            Ok(token) if !token.is_empty() => ConnectOptions::with_token(token),
+            Ok(_) | Err(env::VarError::NotPresent) => ConnectOptions::new(),
+            Err(env::VarError::NotUnicode(_)) => bail!("TARRAGON_NATS_TOKEN must be valid UTF-8"),
+        };
         let port: u16 = match env::var("TARRAGON_NATS_PORT") {
             Err(env::VarError::NotPresent) => 4222,
             value => value?.parse().context("invalid TARRAGON_NATS_PORT")?,
         };
         let address = format!("127.0.0.1:{port}");
         let (sender, errors) = mpsc::channel(1);
-        let client = ConnectOptions::with_token(token)
+        let client = options
             .ignore_discovered_servers()
             .subscription_capacity(256)
             .reconnect_to_server_callback(|_, previous| async move {

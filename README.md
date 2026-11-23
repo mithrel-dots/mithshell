@@ -482,9 +482,9 @@ mithshell setup tarragon
 This clones and builds TarraGon (unless a `tarragon` binary is already on
 PATH), generates a default config through TarraGon's own binary, and
 installs and enables its systemd user service. It requires `git` and a Go
-toolchain and is safe to run more than once. Enable `nats_tcp = true`, give
-both services the same `TARRAGON_NATS_TOKEN`, and restart them before opening
-`mithshell search`. See [connection setup](docs/tarragon.md#connect-mithshell)
+toolchain and is safe to run more than once. Enable `nats_tcp = true` and restart
+TarraGon before opening `mithshell search`. No token is needed by default.
+See [connection setup](docs/tarragon.md#connect-mithshell)
 for service environment settings and the explicit Unix NDJSON option.
 
 The current TarraGon checkout provides applications, files, calculator, web

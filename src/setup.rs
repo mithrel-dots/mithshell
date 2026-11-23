@@ -296,7 +296,7 @@ fn print_summary(rebuilt: bool, skipped_service: bool) {
     );
     println!();
     println!(
-        "For native NATS, enable nats_tcp in TarraGon, set TARRAGON_NATS_TOKEN for both services, and restart them."
+        "For native NATS, enable nats_tcp in TarraGon and restart it. If TarraGon uses a token, set the same TARRAGON_NATS_TOKEN for Mithshell."
     );
     println!("For Unix compatibility, set MITHSHELL_TARRAGON_TRANSPORT=unix for Mithshell.");
     println!("Try it with: mithshell search");
