@@ -7,7 +7,7 @@ require Mithshell changes.
 
 ## Installation
 
-TarraGon must expose its UI socket. The primary install path is:
+Install a TarraGon version with native UI sessions. The primary install path is:
 
 ```sh
 mithshell setup tarragon
@@ -57,24 +57,41 @@ tarragon config generate    # only if ~/.config/tarragon/tarragon.toml doesn't e
 install -Dm644 systemd/tarragon.service ~/.config/systemd/user/tarragon.service
 systemctl --user daemon-reload
 systemctl --user enable --now tarragon.service
-mithshell search --monitor focused
 ```
 
-The same frontend opens from the dashboard's search button. The example
-Hyprland binding in `contrib/hyprland.conf` uses `SUPER+SPACE`.
+### Connect Mithshell
 
-Mithshell resolves TarraGon's UI socket path in this order:
+Mithshell defaults to the daemon's embedded NATS listener at `127.0.0.1:4222`.
+Set `nats_tcp = true` at the top level of `tarragon.toml`. Provide the **same**
+`TARRAGON_NATS_TOKEN` in the environments of the TarraGon and Mithshell
+**services**. For systemd user services, one option is a private (mode `0600`)
+`~/.config/tarragon/nats.env` containing `TARRAGON_NATS_TOKEN=<your secret>`,
+referenced by a drop-in for each service:
+
+```ini
+[Service]
+EnvironmentFile=%h/.config/tarragon/nats.env
+```
+
+Restart TarraGon after changing listener settings; a plugin reload does not
+rebind the listener. Restart Mithshell after changing its environment. If the
+daemon uses a different `nats_port`, set `TARRAGON_NATS_PORT` to that port for
+Mithshell. Connection and authentication failures appear as an offline state;
+Mithshell retries the selected transport every second.
+
+Open `mithshell search --monitor focused` or use the dashboard's search button.
+The example Hyprland binding in `contrib/hyprland.conf` uses `SUPER+SPACE`.
+
+**Unix compatibility:** Set `MITHSHELL_TARRAGON_TRANSPORT=unix` in Mithshell's
+environment and enable `run_ipc` in TarraGon. This uses NDJSON and does not
+require a token. `TARRAGON_UI_SOCKET` overrides the path only in this mode.
+Mithshell resolves the socket path once, in this order:
 
 1. `TARRAGON_UI_SOCKET`, used verbatim, when set and non-empty.
 2. `$XDG_RUNTIME_DIR/tarragon/ui.sock`, when `XDG_RUNTIME_DIR` is set and
    non-empty (the common case on any systemd or elogind session).
 3. `/tmp/tarragon-{euid}/ui.sock`, the effective UID as a decimal string,
    when neither of the above is available.
-
-The path is resolved once per process and reconnected to every second. The
-search entry, plugin inventory, and reload controls become unavailable while
-disconnected. TarraGon's own daemon-side resolution follows the exact same
-order, so the two agree on a default without any shared configuration.
 
 ## Launcher geometry
 
@@ -94,9 +111,10 @@ keystroke after an idle period is dispatched immediately, and only a burst
 faster than the window (held keys repeating, or a very fast typist) is
 coalesced into its final keystroke. Empty text is handled locally because
 TarraGon does not acknowledge empty queries. Each TarraGon update is a complete
-aggregate snapshot; Mithshell filters broadcasts to query IDs acknowledged on
-its own connection and ignores snapshots whose input no longer matches the
-entry.
+aggregate snapshot. Mithshell submits interactive input with
+`"query_stream": "search"`, matches acknowledgements to submissions in publish
+order, and renders only the current submission, even when an older search had
+identical text. A query-scoped error ends that search and leaves the session usable.
 
 Use **↑/↓** to select results and **Alt+↑/↓** to recall older/newer search
 queries. Recall refreshes results and leaves the query editable with the cursor
@@ -255,14 +273,19 @@ defined by TarraGon: it discovers new plugins, reapplies supported overrides,
 and starts or stops affected daemon plugins. It does not necessarily reread
 all metadata for already discovered plugins.
 
-On shutdown, the client sends a best-effort `detach` request before closing its
-socket. This asks TarraGon to discard aggregate snapshots owned by Mithshell.
+After a disconnect, server `close`, or NATS slow-consumer error, Mithshell
+opens a fresh session and resubmits only the current search. Selections and
+reloads are never replayed.
 
 ## Protocol implementation
 
-The integration uses one persistent Unix stream on a worker thread. Requests
-and responses are newline-delimited JSON. GTK never blocks on socket reads or
-base64/JSON decoding.
+The worker sends one empty request to `tarragon.ui.open`, subscribes to the
+returned session's `.out` subject and flushes before publishing to `.in`.
+Each query, selection and control is one JSON publish. The worker continues
+receiving and decoding while GTK renders. It sends an empty publish after
+30 idle seconds and the raw bytes `close` on shutdown. The Unix adapter uses
+one persistent socket, newline-delimited JSON and a best-effort `detach` at
+shutdown.
 
 Supported requests:
 
@@ -270,7 +293,7 @@ Supported requests:
 - `select`
 - `status`
 - `reload`
-- `detach`
+- `detach` (Unix)
 
 Supported responses:
 
@@ -298,8 +321,8 @@ These constraints come from TarraGon's current UI protocol:
   regular-file, size, and process-time limits.
 - Status has no process ID, health history, version, or last-seen timestamp.
 - Aggregate updates are broadcasts and complete snapshots, not deltas.
-- There is no query cancellation, aggregate history/fetch API, or plugin
-  enable/disable request on the UI socket.
+- Superseded stream queries may never receive a final snapshot. There is no
+  aggregate history/fetch API.
 - `reload` is available, but plugin installation and configuration remain
   TarraGon CLI responsibilities.
 

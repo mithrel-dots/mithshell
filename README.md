@@ -472,22 +472,20 @@ inventory, status refresh, and daemon reload. Result and plugin metadata come
 directly from TarraGon, so newly installed plugins work without Mithshell
 changes.
 
-Mithshell reconnects automatically (see
-[`docs/tarragon.md`](docs/tarragon.md) for the socket resolution order) and
-displays an offline state when TarraGon is unavailable. Install and enable it
-with:
+Mithshell connects to native NATS at `127.0.0.1:4222` and displays connection
+or authentication errors in the launcher. Install the backend with:
 
 ```sh
 mithshell setup tarragon
-mithshell search --monitor focused
 ```
 
 This clones and builds TarraGon (unless a `tarragon` binary is already on
 PATH), generates a default config through TarraGon's own binary, and
 installs and enables its systemd user service. It requires `git` and a Go
-toolchain and is safe to run more than once. See
-[`docs/tarragon.md`](docs/tarragon.md#installation) for flags and the
-manual install steps it automates.
+toolchain and is safe to run more than once. Enable `nats_tcp = true`, give
+both services the same `TARRAGON_NATS_TOKEN`, and restart them before opening
+`mithshell search`. See [connection setup](docs/tarragon.md#connect-mithshell)
+for service environment settings and the explicit Unix NDJSON option.
 
 The current TarraGon checkout provides applications, files, calculator, web
 search, and other installed plugins. Wallpaper and clipboard history will
@@ -894,7 +892,7 @@ just trace-off       # restart without tracing
 `mithshell latency` prints the collected report on demand and
 `mithshell latency --reset` clears it. Six spans are measured from the real key
 event through to the frame that paints the results: `debounce` (keystroke to
-query dispatched), `write` (dispatch to socket flush), `backend` (TarraGon
+query dispatched), `write` (dispatch to transport send), `backend` (TarraGon
 round trip), `build` (main-thread widget update), `paint` (frame presented),
 and `total`.
 
