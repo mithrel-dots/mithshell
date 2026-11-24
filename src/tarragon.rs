@@ -12,11 +12,11 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 mod transport;
 use transport::{IO_TIMEOUT, Transport};
@@ -355,13 +355,17 @@ enum Request<'a> {
 struct Session {
     awaiting_ack: VecDeque<u64>,
     acknowledged: Option<(u64, String)>,
-    pending_selection: Option<u64>,
+    pending_selection: Option<(u64, Instant)>,
 }
 
 impl Session {
     fn disconnected(&mut self, events: &Sender<TarragonEvent>) {
-        if let Some(owner) = self.pending_selection.take() {
-            selection_failure(events, owner, "TarraGon disconnected during action");
+        if let Some((owner, _)) = self.pending_selection.take() {
+            selection_failure(
+                events,
+                owner,
+                "TarraGon action outcome is unknown; session ended",
+            );
         }
     }
 
@@ -387,12 +391,13 @@ impl Session {
         current: &mut Option<SearchInput>,
         events: &Sender<TarragonEvent>,
     ) -> Result<bool> {
+        let write_deadline = Instant::now() + IO_TIMEOUT;
         let request = match command {
             TarragonCommand::Search(change) => {
                 let Some(input) = change.apply(current) else {
                     return Ok(false);
                 };
-                self.query(transport, input).await?;
+                timeout_at(write_deadline, self.query(transport, input)).await??;
                 return Ok(true);
             }
             TarragonCommand::Select(ref selection) => {
@@ -404,7 +409,7 @@ impl Session {
                     );
                     return Ok(false);
                 }
-                self.pending_selection = Some(selection.owner);
+                self.pending_selection = Some((selection.owner, write_deadline));
                 Request::Select {
                     client_id: CLIENT_ID,
                     query_id: &selection.query_id,
@@ -420,7 +425,7 @@ impl Session {
                 client_id: CLIENT_ID,
             },
         };
-        transport.send(request).await?;
+        timeout_at(write_deadline, transport.send(request)).await??;
         Ok(true)
     }
 }
@@ -534,19 +539,36 @@ async fn run_session(
     let idle = Duration::from_secs(30);
     let mut keepalive = Instant::now() + idle;
     loop {
-        tokio::select! {
-            cmd = commands.recv() => {
-                let Ok(cmd) = cmd else { return Ok(()); };
-                if timeout(IO_TIMEOUT, session.command(cmd, transport, current, events)).await?? {
+        let selection_deadline = session.pending_selection.map(|(_, deadline)| deadline);
+        // Race the entire turn so unrelated traffic (including blocked writes) can't extend it.
+        let turn = async {
+            tokio::select! {
+                cmd = commands.recv() => {
+                    let Ok(cmd) = cmd else { return Ok(false); };
+                    if session.command(cmd, transport, current, events).await? {
+                        keepalive = Instant::now() + idle;
+                    }
+                }
+                data = transport.receive() => {
+                    handle_message(&data?, session, current.as_ref(), events);
+                }
+                _ = sleep_until(keepalive) => {
+                    timeout(IO_TIMEOUT, transport.keepalive()).await??;
                     keepalive = Instant::now() + idle;
                 }
             }
-            data = transport.receive() => {
-                handle_message(&data?, session, current.as_ref(), events);
+            Ok::<_, anyhow::Error>(true)
+        };
+        tokio::select! {
+            biased;
+            _ = sleep_until(selection_deadline.unwrap_or_else(Instant::now)), if selection_deadline.is_some() => {
+                // Select replies carry no ID. Never reuse this session after a missing reply.
+                bail!("TarraGon action acknowledgement timed out; outcome is unknown");
             }
-            _ = sleep_until(keepalive) => {
-                timeout(IO_TIMEOUT, transport.keepalive()).await??;
-                keepalive = Instant::now() + idle;
+            result = turn => {
+                if !result? {
+                    return Ok(());
+                }
             }
         }
     }
@@ -628,9 +650,13 @@ fn handle_message(
             }
         }
         Some("select_response") => {
-            let Some(owner) = session.pending_selection.take() else {
+            let Some((owner, _)) = session
+                .pending_selection
+                .filter(|&(_, deadline)| Instant::now() < deadline)
+            else {
                 return;
             };
+            session.pending_selection = None;
             let success = message
                 .get("success")
                 .and_then(|value| value.as_bool())
@@ -770,7 +796,83 @@ mod tests {
             .command(selection(9), &mut transport, &mut None, &events)
             .await
             .unwrap();
-        assert_eq!(session.pending_selection, Some(9));
+        assert_eq!(session.pending_selection.map(|(owner, _)| owner), Some(9));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_transport_expires_selection_and_detaches() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut transport, peer) = unix_pair();
+        let (read, mut write) = peer.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let (commands, receiver) = async_channel::unbounded();
+        let (events, responses) = async_channel::unbounded();
+        let mut session = Session::default();
+        let mut current = None;
+        commands.try_send(selection(11)).unwrap();
+
+        let (result, ()) = tokio::join!(
+            run_session(
+                &mut transport,
+                &mut session,
+                &receiver,
+                &events,
+                &mut current
+            ),
+            async {
+                for kind in ["status", "select"] {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+                        kind
+                    );
+                }
+                assert!(matches!(
+                    responses.try_recv().unwrap(),
+                    TarragonEvent::Connection {
+                        connected: true,
+                        ..
+                    }
+                ));
+
+                for _ in 0..4 {
+                    tokio::time::advance(IO_TIMEOUT / 5).await;
+                    commands.try_send(TarragonCommand::Status).unwrap();
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+                        "status"
+                    );
+                    write.write_all(b"{\"type\":\"status\"}\n").await.unwrap();
+                    assert!(matches!(
+                        responses.recv().await.unwrap(),
+                        TarragonEvent::Status(_)
+                    ));
+                }
+
+                tokio::time::advance(IO_TIMEOUT / 5).await;
+                write
+                    .write_all(b"{\"type\":\"select_response\",\"success\":true}\n")
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        session.disconnected(&events);
+        session.disconnected(&events);
+        assert!(matches!(
+            responses.try_recv().unwrap(),
+            TarragonEvent::Selection { owner: 11, success: false, message }
+                if message.contains("outcome is unknown")
+        ));
+        assert!(responses.try_recv().is_err());
+
+        transport.close().await;
+        let line = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+            "detach"
+        );
     }
 
     #[tokio::test]
@@ -1019,7 +1121,7 @@ mod tests {
         handle_message(message.as_bytes(), &mut session, None, &sender);
         assert!(receiver.try_recv().is_err());
 
-        session.pending_selection = Some(17);
+        session.pending_selection = Some((17, Instant::now() + IO_TIMEOUT));
         handle_message(message.as_bytes(), &mut session, None, &sender);
         let TarragonEvent::Selection {
             owner,
@@ -1041,6 +1143,28 @@ mod tests {
             &sender,
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn late_reply_leaves_expired_owner_for_disconnect() {
+        let (events, responses) = async_channel::unbounded();
+        let mut session = Session {
+            pending_selection: Some((18, Instant::now())),
+            ..Default::default()
+        };
+        handle_message(
+            br#"{"type":"select_response","success":true}"#,
+            &mut session,
+            None,
+            &events,
+        );
+        assert!(responses.try_recv().is_err());
+        session.disconnected(&events);
+        assert!(matches!(
+            responses.try_recv().unwrap(),
+            TarragonEvent::Selection { owner: 18, success: false, message }
+                if message.contains("outcome is unknown")
+        ));
     }
 
     #[test]

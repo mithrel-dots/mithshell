@@ -46,6 +46,9 @@ ureq = "3.3.0"
 wait-timeout = "0.2.1"
 zeroize = "1.9"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.release]
 # A long-lived shell daemon benefits more from a small resident image than
 # from aggressive inlining. LTO in particular lets the linker discard the
