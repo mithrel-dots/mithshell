@@ -43,18 +43,20 @@ pub fn install_tarragon(args: SetupTarragonArgs) -> Result<()> {
     let already_installed = command_exists("tarragon");
     let rebuilding = should_build(already_installed, args.force);
 
-    if !rebuilding {
+    let executable = if !rebuilding {
         println!("tarragon is already on PATH; skipping clone and build (pass --force to rebuild)");
+        PathBuf::from("tarragon")
     } else {
         fetch_source(&args.repo, &src_dir)?;
         println!("Building TarraGon...");
         let binary = build_tarragon(&src_dir)?;
         println!("Installing tarragon to ~/.local/bin...");
-        install_binary(&binary)?;
-    }
+        install_binary(&binary, &home_dir()?.join(".local/bin"))?
+    };
 
     println!("Checking for an existing TarraGon config...");
-    ensure_config_generated()?;
+    let config_dir = config::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("tarragon");
+    ensure_config_generated(&executable, &config_dir)?;
 
     if args.no_service {
         println!("Skipping systemd service installation (--no-service)");
@@ -191,9 +193,8 @@ fn find_built_binary(src_dir: &Path) -> Option<PathBuf> {
 /// Copies (not symlinks, since the source checkout may later be deleted or
 /// moved) the built binary to `~/.local/bin/tarragon` and marks it
 /// executable.
-fn install_binary(binary: &Path) -> Result<()> {
-    let bin_dir = home_dir()?.join(".local/bin");
-    fs::create_dir_all(&bin_dir)
+fn install_binary(binary: &Path, bin_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(bin_dir)
         .with_context(|| format!("failed to create {}", bin_dir.display()))?;
     let dest = bin_dir.join("tarragon");
     fs::copy(binary, &dest)
@@ -205,21 +206,20 @@ fn install_binary(binary: &Path) -> Result<()> {
     fs::set_permissions(&dest, permissions)
         .with_context(|| format!("failed to make {} executable", dest.display()))?;
     println!("Installed {}", dest.display());
-    Ok(())
+    Ok(dest)
 }
 
 /// Generates a default TarraGon config through its own binary, unless one
 /// already exists. Mithshell does not hand-write TarraGon's config format,
 /// since it changes independently of mithshell.
-fn ensure_config_generated() -> Result<()> {
-    let config_dir = config::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("tarragon");
-    if let Some(existing) = find_existing_config(&config_dir) {
+fn ensure_config_generated(executable: &Path, config_dir: &Path) -> Result<()> {
+    if let Some(existing) = find_existing_config(config_dir) {
         println!("Keeping existing config at {}", existing.display());
         return Ok(());
     }
     println!("Generating a default TarraGon config...");
     run_command(
-        Command::new("tarragon").args(["config", "generate"]),
+        Command::new(executable).args(["config", "generate"]),
         "tarragon config generate",
     )
 }
@@ -365,6 +365,26 @@ mod tests {
         fs::write(dir.join("tarragon.yaml"), "").unwrap();
         assert_eq!(find_existing_config(&dir), Some(dir.join("tarragon.yaml")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_config_with_the_installed_executable() {
+        let dir = temporary_dir("install-config");
+        fs::create_dir_all(dir.join("config")).unwrap();
+        let built = dir.join("built-tarragon");
+        fs::write(
+            &built,
+            "#!/bin/sh\n[ \"$*\" = 'config generate' ] || exit 1\nprintf installed > \"${0%/*}/../config/tarragon.toml\"\n",
+        )
+        .unwrap();
+        let executable = install_binary(&built, &dir.join("bin")).unwrap();
+        fs::remove_file(built).unwrap();
+        let config_dir = dir.join("config");
+        let result = ensure_config_generated(&executable, &config_dir);
+        let generated = fs::read_to_string(config_dir.join("tarragon.toml"));
+        fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+        assert_eq!(generated.unwrap(), "installed");
     }
 
     #[test]
