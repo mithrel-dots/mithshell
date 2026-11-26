@@ -105,6 +105,8 @@ fn run_daemon(
         .build();
     let controller_holder = Rc::new(RefCell::new(None::<Rc<Controller>>));
     let activate_holder = controller_holder.clone();
+    let startup_error = Rc::new(Cell::new(None));
+    let activate_error = startup_error.clone();
     application.connect_activate(move |application| {
         if activate_holder.borrow().is_some() {
             return;
@@ -127,7 +129,7 @@ fn run_daemon(
                 *activate_holder.borrow_mut() = Some(controller);
             }
             Err(error) => {
-                error!("failed to start mithshell: {error:#}");
+                activate_error.set(Some(error));
                 application.quit();
             }
         }
@@ -136,6 +138,9 @@ fn run_daemon(
     // Clap already consumed the process arguments; keep GTK from parsing daemon flags again.
     let status = application.run_with_args(&["mithshell"]);
     controller_holder.borrow_mut().take();
+    if let Some(error) = startup_error.take() {
+        return Err(error).context("failed to start mithshell");
+    }
     if status == glib::ExitCode::SUCCESS {
         Ok(())
     } else {
@@ -2108,6 +2113,41 @@ impl Drop for Controller {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    #[ignore = "requires isolated GTK and XDG state; run scripts/run-ui-regressions-gtk.py"]
+    fn daemon_activation_returns_malformed_theme_state_error() {
+        use std::{fs, io::Write};
+
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        let state = config::state_dir().unwrap();
+        assert_eq!(state, runtime.join("state/mithshell"));
+        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("broadway"));
+        assert_eq!(
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+            Ok("disabled:")
+        );
+        fs::create_dir_all(&state).unwrap();
+        let override_path = state.join("theme.toml");
+        fs::File::create_new(&override_path)
+            .unwrap()
+            .write_all(b"mode = [")
+            .unwrap();
+        let result = run_daemon(
+            runtime.join("startup-test/control.sock"),
+            Some(runtime.join("startup-test/config.toml")),
+            false,
+            None,
+            true,
+        );
+        fs::remove_file(&override_path).unwrap();
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("failed to start mithshell"), "{error}");
+        assert!(
+            error.contains(&format!("failed to parse {}", override_path.display())),
+            "{error}"
+        );
+    }
 
     static TRAY_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
     static TARRAGON_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
