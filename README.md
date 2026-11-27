@@ -283,8 +283,9 @@ compositor behavior still require a real compositor session.
 
 Run the Broadway suite with `just test-gtk` or `python3 scripts/run-ui-regressions-gtk.py`.
 To run selected regressions, pass their fully qualified Rust test names as
-arguments to the script. The runner uses a fresh Broadway display, headless
-Chromium renderer, and private D-Bus session for each regression.
+arguments to the script. Each regression gets a fresh Broadway display,
+headless Chromium renderer, and activation-free D-Bus session. The runner
+uses GTK's built-in Adwaita theme and enforces a 60-second deadline per test.
 
 ### Automatic OSD and media
 

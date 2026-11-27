@@ -6,6 +6,7 @@ GTK, Chromium, and Broadway a disposable runtime.  GtkWindow layer warnings
 are expected from ``new_for_test``; fatal GTK criticals are not.
 """
 
+from contextlib import suppress
 import json
 import os
 import pathlib
@@ -22,6 +23,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target" / "ui-regressions-cargo"
 NATIVE_TEST = "ui::island::tests::exclusive_outside_click_routes_through_native_input"
+TEST_TIMEOUT = 60
 missing = [tool for tool in ("cargo", "gtk4-broadwayd", "chromium", "dbus-run-session", "dbus-daemon")
            if shutil.which(tool) is None]
 if missing:
@@ -35,54 +37,63 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def stop(process, group=False):
-    if process is None or process.poll() is not None:
+def stop(process):
+    if process is None:
         return
-    if group:
-        os.killpg(process.pid, signal.SIGTERM)
-    else:
-        process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        if group:
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
-        process.wait()
+    # Children can outlive the group leader, even after a successful test.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
     runtime = pathlib.Path(name)
-    for directory in ("tmp", "cache", "config", "data", "state", "chromium"):
+    for directory in ("tmp", "cache", "config", "data", "state"):
         (runtime / directory).mkdir(mode=0o700)
-    gtk_css = pathlib.Path.home() / ".config" / "gtk-4.0" / "gtk.css"
-    if gtk_css.is_file():
-        gtk_config = runtime / "config" / "gtk-4.0"
-        gtk_config.mkdir(mode=0o700)
-        shutil.copyfile(gtk_css, gtk_config / "gtk.css")
+    bus_config = runtime / "session.conf"
+    # With no includes or service directories only clients can register services.
+    bus_config.write_text("""<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+""")
     env = os.environ.copy()
     env.update(
         CARGO_TARGET_DIR=str(TARGET),
         TMPDIR=str(runtime / "tmp"),
         XDG_CACHE_HOME=str(runtime / "cache"),
         XDG_CONFIG_HOME=str(runtime / "config"),
+        XDG_CONFIG_DIRS=str(runtime / "config"),
         XDG_DATA_HOME=str(runtime / "data"),
         XDG_STATE_HOME=str(runtime / "state"),
         XDG_RUNTIME_DIR=str(runtime),
-        # Prevent D-Bus autolaunch/fallback outside the per-test dbus-run-session.
-        DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime / 'no-session-bus'}",
+        # Nonempty, unusable addresses prevent fallback to either host bus.
+        DBUS_SESSION_BUS_ADDRESS="disabled:",
+        DBUS_SYSTEM_BUS_ADDRESS="disabled:",
         GDK_BACKEND="broadway",
         BROADWAY_DISPLAY=f":{os.getpid()}",
         GIO_USE_VFS="local",
         GTK_A11Y="none",
         GSETTINGS_BACKEND="memory",
+        GTK_THEME="Adwaita",
         GTK_USE_PORTAL="0",
         G_DEBUG="fatal-criticals",
     )
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE",
                 "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE",
-                "MITHSHELL_PRIVATE_NOTIFICATION_BUS", "GSK_RENDERER"):
+                "MITHSHELL_PRIVATE_NOTIFICATION_BUS", "GSK_RENDERER",
+                "GTK_PATH", "GTK_DATA_PREFIX", "GTK_EXE_PREFIX", "GTK_MODULES",
+                "XDG_DATA_DIRS"):
         env.pop(key, None)
     build = subprocess.run(
         ["cargo", "test", "--offline", "--no-run", "--message-format=json"],
@@ -102,6 +113,8 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
     frozen_binary = runtime / "gtk-tests"
     shutil.copy2(binary, frozen_binary)
     binary = str(frozen_binary)
+    # Cargo needs the caller's home for Rustup and the offline dependency cache.
+    env["HOME"] = str(runtime)
     listed = subprocess.run(
         [binary, "--list", "--ignored"],
         cwd=ROOT,
@@ -138,9 +151,12 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
     # Each Rust test is a new GTK client. Reusing the Broadway/WebGL session
     # across their disconnects can leave later clients waiting indefinitely
     # for frame acknowledgements, with every widget stuck at an old allocation.
+    signal.signal(signal.SIGTERM, terminate)
     for index, test in enumerate(tests):
+        deadline = time.monotonic() + TEST_TIMEOUT
         server = None
         browser = None
+        runner = None
         # Chromium's Unix sockets need short paths in deeply nested worktrees.
         with tempfile.TemporaryDirectory(prefix="ms-gtk-", ignore_cleanup_errors=True) as chrome_dir:
             try:
@@ -152,6 +168,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                     server = subprocess.Popen(
                         ["gtk4-broadwayd", "-a", "127.0.0.1", "-p", str(port), env["BROADWAY_DISPLAY"]],
                         cwd=ROOT, env=env, stdout=log, stderr=log,
+                        start_new_session=True,
                     )
                 time.sleep(0.3)
                 if server.poll() is not None:
@@ -162,6 +179,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                 with browser_log.open("w") as log:
                     browser = subprocess.Popen(
                         ["chromium", "--headless", "--no-sandbox", "--enable-webgl",
+                         "--disable-crashpad-for-testing",
                          "--use-gl=angle", "--use-angle=swiftshader", "--disable-dev-shm-usage",
                          "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
                          "--disable-backgrounding-occluded-windows",
@@ -176,25 +194,29 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                     raise RuntimeError("Broadway rendering client exited: " + browser_log.read_text())
                 test_env = env.copy()
                 test_env["MITHSHELL_PRIVATE_NOTIFICATION_BUS"] = "1"
-                theme_save_test = test == "app::tests::theme_override_is_replaced_atomically_and_survives_invalid_reset"
-                completed = subprocess.run(
-                    ["dbus-run-session", "--", binary, test,
-                     "--ignored", "--exact", "--test-threads=1", "--nocapture"],
-                    cwd=ROOT,
-                    env=test_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    umask=0o022 if theme_save_test else -1,
-                )
-                print(f"\n== {test} ==")
-                print(completed.stdout, end="")
-                if completed.returncode != 0:
-                    print(server_log.read_text(), file=sys.stderr)
-                    print(browser_log.read_text(), file=sys.stderr)
-                    raise SystemExit(completed.returncode)
+                print(f"\n== {test} ==", flush=True)
+                test_log = runtime / f"test-{index}.log"
+                # A descendant holding a file open cannot block wait() on EOF.
+                with test_log.open("w") as log:
+                    runner = subprocess.Popen(
+                        ["dbus-run-session", f"--config-file={bus_config}", "--", binary, test,
+                         "--ignored", "--exact", "--test-threads=1", "--nocapture"],
+                        cwd=ROOT, env=test_env, stdout=log, stderr=subprocess.STDOUT,
+                        start_new_session=True, umask=0o022,
+                    )
+                try:
+                    status = runner.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    print(f"{test} exceeded its {TEST_TIMEOUT}s deadline", file=sys.stderr)
+                    status = 124
             finally:
-                stop(browser, group=True)
+                stop(runner)
+                stop(browser)
                 stop(server)
+            print(test_log.read_text(), end="")
+            if status:
+                print(server_log.read_text(), file=sys.stderr)
+                print(browser_log.read_text(), file=sys.stderr)
+                raise SystemExit(status if status > 0 else 128 - status)
 
 raise SystemExit(0)
