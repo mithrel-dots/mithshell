@@ -2239,7 +2239,7 @@ mod tests {
             &application,
             config_path.clone(),
             AppConfig::load(&config_path).unwrap(),
-            directory.join("control.sock"),
+            ipc::bind_runtime_socket(&directory.join("control.sock")).unwrap(),
             false,
             None,
             true,
