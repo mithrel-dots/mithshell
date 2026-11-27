@@ -3,9 +3,9 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::OnceLock,
+    sync::{LazyLock, Mutex, OnceLock},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
@@ -312,26 +312,52 @@ pub fn query_system_info() -> Result<SystemInfoState> {
         hostname,
         os_name,
         uptime_seconds,
-        last_update_age_seconds: last_package_update_age_seconds(),
+        last_update_age_seconds: PACKAGE_UPDATES.lock().unwrap().age_seconds(
+            Instant::now(),
+            newest_package_timestamp,
+            SystemTime::now,
+        ),
     })
+}
+
+const PACKAGE_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+static PACKAGE_UPDATES: LazyLock<Mutex<PackageUpdateCache>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct PackageUpdateCache {
+    next_scan: Option<Instant>,
+    updated_at: Option<SystemTime>,
+}
+
+impl PackageUpdateCache {
+    fn age_seconds(
+        &mut self,
+        now: Instant,
+        scan: impl FnOnce() -> Option<SystemTime>,
+        wall_now: impl FnOnce() -> SystemTime,
+    ) -> Option<u64> {
+        if self.next_scan.is_none_or(|next| now >= next) {
+            self.updated_at = scan();
+            self.next_scan = Some(now + PACKAGE_SCAN_INTERVAL);
+        }
+        self.updated_at.map(|updated_at| {
+            wall_now()
+                .duration_since(updated_at)
+                .unwrap_or_default()
+                .as_secs()
+        })
+    }
 }
 
 /// The newest package record in libalpm's local database is shared by Arch
 /// and its derivatives, unlike distro-specific update commands or log paths.
-/// Its `desc` timestamp gives the age of the latest installed/upgraded package.
-fn last_package_update_age_seconds() -> Option<u64> {
-    let local_db = fs::read_dir("/var/lib/pacman/local").ok()?;
-    let updated_at = local_db
+fn newest_package_timestamp() -> Option<SystemTime> {
+    fs::read_dir("/var/lib/pacman/local")
+        .ok()?
         .filter_map(std::result::Result::ok)
         .filter_map(|entry| fs::metadata(entry.path().join("desc")).ok())
         .filter_map(|metadata| metadata.modified().ok())
-        .max()?;
-    Some(
-        SystemTime::now()
-            .duration_since(updated_at)
-            .unwrap_or_default()
-            .as_secs(),
-    )
+        .max()
 }
 
 pub fn request_power(action: PowerAction) -> Result<()> {
@@ -646,6 +672,57 @@ mod tests {
             Some("Example Linux 42".to_owned())
         );
         assert_eq!(parse_uptime("93784.42 100.00\n").unwrap(), 93_784);
+    }
+
+    #[test]
+    fn package_age_advances_between_scans_and_retries_missing_database() {
+        let mut cache = PackageUpdateCache::default();
+        let start = Instant::now();
+        let wall_start = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let interval = PACKAGE_SCAN_INTERVAL;
+        let poll = Duration::from_secs(10);
+
+        assert_eq!(cache.age_seconds(start, || None, || wall_start), None);
+        assert_eq!(
+            cache.age_seconds(start + poll, || panic!("rescanned"), || wall_start + poll),
+            None
+        );
+        assert_eq!(
+            cache.age_seconds(
+                start + interval,
+                || Some(wall_start),
+                || wall_start + interval
+            ),
+            Some(interval.as_secs())
+        );
+        assert_eq!(
+            cache.age_seconds(
+                start + interval + poll,
+                || panic!("rescanned"),
+                || wall_start + interval + poll
+            ),
+            Some((interval + poll).as_secs())
+        );
+        assert_eq!(
+            cache.age_seconds(
+                start + interval * 2,
+                || Some(wall_start + interval),
+                || wall_start + interval * 2
+            ),
+            Some(interval.as_secs())
+        );
+        assert_eq!(
+            cache.age_seconds(
+                start + interval * 2 + poll,
+                || panic!("rescanned"),
+                || wall_start
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            cache.age_seconds(start + interval * 3, || None, || wall_start),
+            None
+        );
     }
 
     #[test]
