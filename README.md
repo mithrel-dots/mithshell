@@ -769,7 +769,22 @@ overridable color names. Changes are picked up by `mithshell reload`.
 ## IPC CLI
 
 The daemon listens on a user-only Unix socket at
-`$XDG_RUNTIME_DIR/mithshell/ipc.sock`.
+`$XDG_RUNTIME_DIR/mithshell/ipc.sock`. To use a custom socket, set
+`MITHSHELL_SOCKET` or pass `--socket PATH` to both the daemon and the CLI.
+A relative path is resolved from each process's working directory; use an
+absolute path if they start in different directories. The daemon creates missing
+directories privately and leaves existing permissions alone. The socket's
+parent must be owned by the daemon user and not writable by group or others.
+Ancestor directories must be owned by that user or root; writable ancestors
+must be sticky (like `/tmp`). Directory symlinks are refused.
+
+IPC protocol version 1 uses one newline-terminated JSON request and response
+per connection. Both sides use fixed frame limits (including the newline):
+64 KiB per request and 1 MiB per response. An oversized CLI request fails
+locally. If daemon output would exceed the response limit, the daemon sends
+an explicit error and no partial data. The daemon handles up to 16 clients
+at once, each with five seconds from acceptance through the reply. The CLI
+has five seconds for the exchange, including connecting.
 
 ```sh
 mithshell toggle --monitor focused

@@ -873,9 +873,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn peer_verifier_accepts_our_uid_and_rejects_another_uid() {
-        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+    #[tokio::test]
+    async fn peer_verifier_accepts_our_uid_and_rejects_another_uid() {
+        let (client, _server) = tokio::net::UnixStream::pair().unwrap();
         let uid = unsafe { libc::geteuid() };
         assert!(verify_peer_uid(&client, uid).is_ok());
         assert!(verify_peer_uid(&client, uid.wrapping_add(1)).is_err());

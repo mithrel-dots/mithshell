@@ -1,12 +1,7 @@
 use std::{
-    fs, io,
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
-        },
-    },
+    fs,
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -14,6 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
+use gtk::gio::{
+    self,
+    prelude::{SocketExt, UnixSocketAddressExt},
+};
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -167,10 +166,14 @@ pub fn send(socket_path: &Path, request: &Request) -> Result<Response> {
         .build()?
         .block_on(async {
             timeout(IPC_TIMEOUT, async {
+                let data = encode_frame(request, MAX_REQUEST_BYTES)?.with_context(|| {
+                    format!("IPC request exceeds the {MAX_REQUEST_BYTES}-byte frame limit")
+                })?;
                 let mut stream = UnixStream::connect(socket_path)
                     .await
                     .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
-                write_frame(&mut stream, request, MAX_REQUEST_BYTES)
+                stream
+                    .write_all(&data)
                     .await
                     .context("failed to send IPC request")?;
                 let line = read_frame(&mut stream, MAX_RESPONSE_BYTES)
@@ -236,12 +239,47 @@ async fn read_frame(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-async fn write_frame(stream: &mut UnixStream, value: &impl Serialize, limit: usize) -> Result<()> {
-    let mut data = serde_json::to_vec(value)?;
-    ensure!(data.len() < limit, "IPC frame exceeds {limit} bytes");
-    data.push(b'\n');
-    stream.write_all(&data).await?;
-    Ok(())
+struct FrameBuffer {
+    data: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // Keep room for the newline, and cap growth as well as the byte count.
+        if bytes.len() >= self.limit - self.data.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        let needed = self.data.len() + bytes.len() + 1;
+        if needed > self.data.capacity() {
+            self.data
+                .reserve_exact(needed.next_power_of_two().min(self.limit) - self.data.len());
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_frame(
+    value: &impl Serialize,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    let mut buffer = FrameBuffer {
+        data: Vec::new(),
+        limit,
+    };
+    match serde_json::to_writer(&mut buffer, value) {
+        Ok(()) => {
+            buffer.data.push(b'\n');
+            Ok(Some(buffer.data))
+        }
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::WriteZero) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn handle_connection(
@@ -275,7 +313,18 @@ async fn handle_connection(
                 request.version
             ))
         };
-        write_frame(&mut stream, &response, MAX_RESPONSE_BYTES)
+        let data = match encode_frame(&response, MAX_RESPONSE_BYTES)? {
+            Some(data) => data,
+            None => {
+                let error = Response::error(format!(
+                    "IPC response exceeds the {MAX_RESPONSE_BYTES}-byte frame limit"
+                ));
+                encode_frame(&error, MAX_RESPONSE_BYTES)?
+                    .context("IPC error response exceeds the frame limit")?
+            }
+        };
+        stream
+            .write_all(&data)
             .await
             .context("failed to send IPC response")
     })
@@ -330,14 +379,11 @@ pub fn bind_runtime_socket(path: &Path) -> Result<std::os::unix::net::UnixListen
             if !metadata.file_type().is_socket() || metadata.uid() != uid {
                 bail!("refusing to replace IPC path {}", path.display());
             }
-            match probe_socket(path) {
-                Ok(_) => bail!("another mithshell daemon is already running"),
-                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to probe IPC socket {}", path.display()));
-                }
-            }
+            ensure!(
+                socket_is_stale(path)
+                    .with_context(|| format!("failed to probe IPC socket {}", path.display()))?,
+                "another mithshell daemon is already running"
+            );
             let current = fs::symlink_metadata(path)?;
             if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
                 bail!("IPC path changed while probing {}", path.display());
@@ -358,44 +404,26 @@ pub fn bind_runtime_socket(path: &Path) -> Result<std::os::unix::net::UnixListen
     Ok(listener)
 }
 
-fn probe_socket(path: &Path) -> io::Result<()> {
-    // A full accept queue must not block startup or be mistaken for a stale socket.
-    let address = std::os::unix::net::SocketAddr::from_pathname(path)?;
-    let mut raw: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    raw.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let bytes = address
-        .as_pathname()
-        .expect("pathname address")
-        .as_os_str()
-        .as_bytes();
-    for (byte, slot) in bytes.iter().zip(&mut raw.sun_path) {
-        *slot = *byte as libc::c_char;
+fn socket_is_stale(path: &Path) -> Result<bool> {
+    // GIO can truncate long paths; validate before constructing its address.
+    std::os::unix::net::SocketAddr::from_pathname(path)?;
+    let address = gio::UnixSocketAddress::new(path);
+    ensure!(
+        address.path_len() == path.as_os_str().len(),
+        "IPC socket path was truncated"
+    );
+    let socket = gio::Socket::new(
+        gio::SocketFamily::Unix,
+        gio::SocketType::Stream,
+        gio::SocketProtocol::Default,
+    )?;
+    socket.set_blocking(false);
+    // A pending connection (including a full accept queue) is never evidence of a stale socket.
+    match socket.connect(&address, gio::Cancellable::NONE) {
+        Ok(()) => Ok(false),
+        Err(error) if error.matches(gio::IOErrorEnum::ConnectionRefused) => Ok(true),
+        Err(error) => Err(error.into()),
     }
-    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
-    // SAFETY: socket has no pointer arguments; a nonnegative result owns a new fd.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: the address buffer is initialized and len includes its terminating NUL.
-    if unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            std::ptr::from_ref(&raw).cast(),
-            len as libc::socklen_t,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Rejects a connection that did not come from this process's own uid.
@@ -407,41 +435,20 @@ fn probe_socket(path: &Path) -> io::Result<()> {
 /// security boundary should have: a bug in one layer (a misconfigured
 /// runtime dir, an unexpected setuid path) should not by itself be enough
 /// to unlock the session.
-fn verify_peer_is_this_user(stream: &impl AsRawFd) -> Result<()> {
+fn verify_peer_is_this_user(stream: &UnixStream) -> Result<()> {
     // SAFETY: geteuid has no preconditions.
     verify_peer_uid(stream, unsafe { libc::geteuid() })
 }
 
-pub(crate) fn verify_peer_uid(stream: &impl AsRawFd, expected_uid: u32) -> Result<()> {
-    let mut credentials = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let expected_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let mut len = expected_len;
-    // SAFETY: the socket fd is live and both output buffers are writable.
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::from_mut(&mut credentials).cast(),
-            &mut len,
-        )
-    };
-    if result != 0 {
-        bail!("SO_PEERCRED failed: {}", std::io::Error::last_os_error());
-    }
-    if len != expected_len {
-        bail!("SO_PEERCRED returned {len} bytes; expected {expected_len}");
-    }
-    if credentials.uid != expected_uid {
-        bail!(
-            "peer uid {} does not match effective uid {expected_uid}",
-            credentials.uid
-        );
-    }
+pub(crate) fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<()> {
+    let uid = stream
+        .peer_cred()
+        .context("failed to read Unix peer credentials")?
+        .uid();
+    ensure!(
+        uid == expected_uid,
+        "peer uid {uid} does not match effective uid {expected_uid}"
+    );
     Ok(())
 }
 
@@ -451,6 +458,8 @@ pub fn socket_path(override_path: Option<PathBuf>) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
+
     use super::*;
 
     struct SocketFixture(PathBuf);
@@ -547,6 +556,44 @@ mod tests {
         assert!(listener.accept().is_ok());
     }
 
+    #[test]
+    fn a_full_accept_queue_does_not_make_an_active_socket_stale() {
+        let fixture = SocketFixture::new();
+        let path = fixture.0.join("ipc.sock");
+        let address = gio::UnixSocketAddress::new(&path);
+        let socket = || {
+            let socket = gio::Socket::new(
+                gio::SocketFamily::Unix,
+                gio::SocketType::Stream,
+                gio::SocketProtocol::Default,
+            )
+            .unwrap();
+            socket.set_blocking(false);
+            socket
+        };
+        let listener = socket();
+        listener.bind(&address, false).unwrap();
+        listener.set_listen_backlog(1);
+        listener.listen().unwrap();
+        let queued = [socket(), socket()];
+        for client in &queued {
+            client.connect(&address, gio::Cancellable::NONE).unwrap();
+        }
+
+        assert!(socket_is_stale(&path).is_err());
+        let before = fs::symlink_metadata(&path).unwrap();
+        assert!(bind_runtime_socket(&path).is_err());
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), before.ino());
+    }
+
+    #[test]
+    fn encoded_frame_limit_includes_json_escaping_and_newline() {
+        let encoded = encode_frame(&"x\n", 6).unwrap().unwrap();
+        assert_eq!(encoded, b"\"x\\n\"\n");
+        assert!(encoded.capacity() <= 6);
+        assert!(encode_frame(&"x\n", 5).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn requires_a_newline_within_the_frame_limit() {
         for (bytes, expected_error) in [
@@ -567,7 +614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_request_does_not_block_a_cli_exchange() {
+    async fn cli_status_survives_a_partial_client_and_reports_oversized_responses() {
         let fixture = SocketFixture::new();
         let path = fixture.0.join("ipc.sock");
         let listener = bind_runtime_socket(&path).unwrap();
@@ -578,8 +625,9 @@ mod tests {
         let mut slow = UnixStream::connect(&path).await.unwrap();
         slow.write_all(b"{").await.unwrap();
 
+        let cli_path = path.clone();
         let cli =
-            tokio::task::spawn_blocking(move || send(&path, &Request::new(IpcCommand::Status)));
+            tokio::task::spawn_blocking(move || send(&cli_path, &Request::new(IpcCommand::Status)));
         let incoming = timeout(Duration::from_secs(2), commands.recv())
             .await
             .unwrap()
@@ -590,6 +638,28 @@ mod tests {
             .try_send(Response::ok("running"))
             .unwrap();
         assert_eq!(cli.await.unwrap().unwrap(), Response::ok("running"));
+
+        let cli = tokio::task::spawn_blocking(move || {
+            crate::app::run(crate::cli::Cli {
+                socket: Some(path),
+                command: crate::cli::Command::Status { json: false },
+            })
+        });
+        let incoming = timeout(Duration::from_secs(2), commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        incoming
+            .respond_to
+            .try_send(Response::with_data(
+                "running",
+                serde_json::Value::String("x".repeat(MAX_RESPONSE_BYTES)),
+            ))
+            .unwrap();
+        assert_eq!(
+            cli.await.unwrap().unwrap_err().to_string(),
+            format!("IPC response exceeds the {MAX_RESPONSE_BYTES}-byte frame limit"),
+        );
         assert!(commands.is_empty());
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
@@ -615,13 +685,10 @@ mod tests {
         let (sender, commands) = async_channel::bounded(1);
         let deadline = Instant::now() + Duration::from_millis(250);
         let exchange = tokio::spawn(handle_connection(server, sender, deadline));
-        write_frame(
-            &mut client,
-            &Request::new(IpcCommand::Status),
-            MAX_REQUEST_BYTES,
-        )
-        .await
-        .unwrap();
+        let request = encode_frame(&Request::new(IpcCommand::Status), MAX_REQUEST_BYTES)
+            .unwrap()
+            .unwrap();
+        client.write_all(&request).await.unwrap();
         let incoming = timeout_at(deadline, commands.recv())
             .await
             .unwrap()
@@ -697,9 +764,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accepts_a_connection_from_its_own_uid() {
-        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    #[tokio::test]
+    async fn accepts_a_connection_from_its_own_uid() {
+        let (a, b) = UnixStream::pair().unwrap();
         drop(b);
         assert!(verify_peer_is_this_user(&a).is_ok());
     }
