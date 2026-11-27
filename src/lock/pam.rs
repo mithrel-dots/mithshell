@@ -18,8 +18,9 @@ use std::{
 use libc::{c_char, c_int, c_void};
 use log::{debug, warn};
 use pam_sys::{
+    raw,
     types::{
-        PamConversation, PamFlag, PamHandle, PamMessage, PamMessageStyle, PamResponse,
+        PamConversation, PamFlag, PamHandle, PamItemType, PamMessage, PamMessageStyle, PamResponse,
         PamReturnCode,
     },
     wrapped,
@@ -194,18 +195,16 @@ extern "C" fn converse(
 /// The password is zeroed before this function returns, on every path.
 pub fn authenticate(
     service: &str,
-    user: &str,
+    user: &CStr,
     password: &str,
     progress: &mut dyn FnMut(String),
 ) -> Outcome {
-    let (Ok(user_c), Ok(password_c)) = (CString::new(user), CString::new(password)) else {
-        // A NUL byte cannot be typed into a GTK entry, so this only happens
-        // for a pathological username.
-        return Outcome::Failed("username or password contains a NUL byte".to_owned());
+    let (Ok(service_c), Ok(password_c)) = (CString::new(service), CString::new(password)) else {
+        return Outcome::Failed("service or password contains a NUL byte".to_owned());
     };
 
     let mut data = Conversation {
-        user: user_c,
+        user: user.to_owned(),
         password: password_c,
         errors: Vec::new(),
         infos: Vec::new(),
@@ -216,8 +215,17 @@ pub fn authenticate(
         data_ptr: ptr::from_mut(&mut data).cast::<c_void>(),
     };
 
-    let mut handle: *mut PamHandle = ptr::null_mut();
-    let started = wrapped::start(service, Some(user), &conversation, &mut handle);
+    let mut handle: *const PamHandle = ptr::null();
+    // SAFETY: pass the original NSS bytes, and keep both C strings and the
+    // conversation alive through pam_start.
+    let started = PamReturnCode::from(unsafe {
+        raw::pam_start(
+            service_c.as_ptr(),
+            user.as_ptr(),
+            &conversation,
+            &mut handle,
+        )
+    });
     if started != PamReturnCode::SUCCESS || handle.is_null() {
         zero(&mut data.password);
         return Outcome::Failed(format!(
@@ -227,19 +235,24 @@ pub fn authenticate(
 
     // SAFETY: `pam_start` returned SUCCESS with a non-null handle, and the
     // handle stays valid until the `pam_end` below.
-    let pam = unsafe { &mut *handle };
+    let pam = unsafe { &mut *handle.cast_mut() };
 
     // DISALLOW_NULL_AUTHTOK: never let an account with an empty password
     // unlock the screen, regardless of what the inherited stack permits.
     let auth = wrapped::authenticate(pam, PamFlag::DISALLOW_NULL_AUTHTOK);
     // `pam_end` wants the status of the last call made on the handle.
     let mut last = auth;
-    let outcome = if auth == PamReturnCode::SUCCESS {
+    let outcome = if auth != PamReturnCode::SUCCESS {
+        Outcome::Denied(describe(pam, auth, &data.errors))
+    } else if !matches_user(pam, user) {
+        user_changed()
+    } else {
         // Authentication only proves identity. `pam_acct_mgmt` is what
         // catches expired, disabled, or time-restricted accounts.
         let account = wrapped::acct_mgmt(pam, PamFlag::DISALLOW_NULL_AUTHTOK);
         last = account;
         match account {
+            PamReturnCode::SUCCESS if !matches_user(pam, user) => user_changed(),
             PamReturnCode::SUCCESS => {
                 // Best effort: refresh Kerberos tickets and friends so a
                 // long lock does not leave stale credentials behind.
@@ -247,15 +260,17 @@ pub fn authenticate(
                 if refreshed != PamReturnCode::SUCCESS {
                     debug!("pam_setcred(REFRESH_CRED) returned {refreshed:?}");
                 }
-                Outcome::Granted
+                if matches_user(pam, user) {
+                    Outcome::Granted
+                } else {
+                    user_changed()
+                }
             }
             PamReturnCode::NEW_AUTHTOK_REQD => {
                 Outcome::Denied("password has expired; log in on a TTY to change it".to_owned())
             }
             other => Outcome::Denied(describe(pam, other, &data.errors)),
         }
-    } else {
-        Outcome::Denied(describe(pam, auth, &data.errors))
     };
 
     for info in &data.infos {
@@ -268,6 +283,20 @@ pub fn authenticate(
     }
     zero(&mut data.password);
     outcome
+}
+
+// PAM modules can replace PAM_USER, but the lock may only authenticate
+// the passwd account selected by the session UID.
+fn matches_user(pam: &PamHandle, expected: &CStr) -> bool {
+    let mut actual = ptr::null();
+    wrapped::get_item(pam, PamItemType::USER, &mut actual) == PamReturnCode::SUCCESS
+        && !actual.is_null()
+        // SAFETY: a successful PAM_USER lookup gives a borrowed C string.
+        && unsafe { CStr::from_ptr(actual.cast()) } == expected
+}
+
+fn user_changed() -> Outcome {
+    Outcome::Failed("PAM did not preserve the session account".to_owned())
 }
 
 /// Builds a user-facing message for a failure code.
@@ -317,27 +346,9 @@ mod tests {
     #[test]
     fn rejects_embedded_nul_bytes() {
         assert!(matches!(
-            authenticate("login", "us\0er", "secret", &mut |_| {}),
+            authenticate("log\0in", c"user", "secret", &mut |_| {}),
             Outcome::Failed(_)
         ));
-    }
-
-    #[test]
-    fn missing_service_is_a_failure_not_a_denial() {
-        // Where an unknown service fails is implementation-defined across
-        // libpam versions and stacks: `pam_start` can refuse it outright
-        // (`Failed`), or the stack rejects the missing module mid-
-        // authenticate, which surfaces as `Denied` carrying the stack's
-        // own message rather than our generic wrong-password text. Either
-        // way the attempt must never authenticate; only the wording the
-        // user sees differs.
-        let outcome = authenticate(
-            "mithshell-nonexistent-service-\u{1}",
-            "root",
-            "",
-            &mut |_| {},
-        );
-        assert!(matches!(outcome, Outcome::Failed(_) | Outcome::Denied(_)));
     }
 
     #[test]

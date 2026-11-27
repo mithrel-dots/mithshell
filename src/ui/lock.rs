@@ -190,7 +190,7 @@ impl LockWindow {
         clock.set_label(&time_text);
         date.set_label(&date_text);
 
-        let user = gtk::Label::new(Some(&crate::lock::current_user()));
+        let user = gtk::Label::new(Some(crate::lock::user_label()));
         user.add_css_class("lock-user");
         user.set_halign(Align::Center);
         user.set_ellipsize(gtk::pango::EllipsizeMode::End);

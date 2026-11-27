@@ -7,8 +7,10 @@ pub mod logind;
 mod pam;
 
 use std::{
-    ffi::CStr,
+    ffi::{CStr, CString},
+    mem::MaybeUninit,
     path::Path,
+    ptr,
     sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -17,7 +19,7 @@ use std::{
 };
 
 use async_channel::Sender;
-use log::{info, warn};
+use log::info;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use pam::Outcome;
@@ -111,36 +113,51 @@ pub fn service_name(configured: Option<&str>) -> &'static str {
     })
 }
 
-/// The name of the user who owns this session.
-///
-/// Read from the passwd database rather than `$USER`, which is inherited
-/// from the environment and therefore attacker-controllable in a way that
-/// would let someone point the lock screen at a different account.
-pub fn current_user() -> String {
-    static USER: OnceLock<String> = OnceLock::new();
+static USER_LABEL: OnceLock<String> = OnceLock::new();
 
-    USER.get_or_init(|| {
-        // SAFETY: `getuid` is always successful, and `getpwuid` returns
-        // either null or a pointer to a static entry valid until the next
-        // passwd call. We copy the name out immediately.
-        let name = unsafe {
-            let entry = libc::getpwuid(libc::getuid());
-            if entry.is_null() || (*entry).pw_name.is_null() {
-                None
-            } else {
-                Some(
-                    CStr::from_ptr((*entry).pw_name)
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            }
+/// Display only. NSS lookups can block, so the UI reads the worker's label.
+pub fn user_label() -> &'static str {
+    USER_LABEL.get().map_or("Session owner", String::as_str)
+}
+
+fn lookup_user() -> Option<CString> {
+    let uid = unsafe { libc::getuid() };
+    let mut buffer = vec![0; 1024];
+    loop {
+        let mut entry = MaybeUninit::<libc::passwd>::uninit();
+        let mut result = ptr::null_mut();
+        // SAFETY: getpwuid_r writes to our entry and buffer, which live
+        // through the copy of pw_name below. No shared passwd storage.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut result,
+            )
         };
-        name.unwrap_or_else(|| {
-            warn!("no passwd entry for the current uid; falling back to $USER");
-            std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned())
-        })
-    })
-    .clone()
+        if status == libc::ERANGE {
+            let size = buffer.len();
+            buffer.try_reserve_exact(size).ok()?;
+            buffer.resize(size.checked_mul(2)?, 0);
+            continue;
+        }
+        if status != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: success with a non-null result initialized the entry.
+        let entry = unsafe { entry.assume_init() };
+        if entry.pw_uid != uid || entry.pw_name.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr(entry.pw_name) };
+        if name.is_empty() {
+            return None;
+        }
+        USER_LABEL.get_or_init(|| name.to_string_lossy().into_owned());
+        return Some(name.to_owned());
+    }
 }
 
 /// Spawns the authentication worker.
@@ -156,16 +173,21 @@ pub fn start_authenticator(
 ) -> (Sender<AuthRequest>, JoinHandle<()>) {
     let (sender, receiver) = async_channel::unbounded::<AuthRequest>();
     let handle = thread::spawn(move || {
-        let user = current_user();
+        let _ = lookup_user();
         while let Ok(request) = receiver.recv_blocking() {
             let generation = request.generation;
-            let progress_events = events.clone();
-            let outcome = pam::authenticate(service, &user, &request.password, &mut |message| {
-                let _ = progress_events.send_blocking(AuthEvent::Progress {
-                    generation,
-                    message,
-                });
-            });
+            // Resolve the UID for every attempt so transient NSS failures
+            // recover and an old account name is never used for PAM.
+            let outcome = if let Some(user) = lookup_user() {
+                pam::authenticate(service, &user, &request.password, &mut |message| {
+                    let _ = events.send_blocking(AuthEvent::Progress {
+                        generation,
+                        message,
+                    });
+                })
+            } else {
+                Outcome::Failed("cannot resolve the account for the session UID".to_owned())
+            };
             // Wipe before publishing the verdict, not at the end of the loop.
             drop(request);
             if events
@@ -266,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn current_user_is_not_empty() {
-        assert!(!current_user().is_empty());
+    fn session_user_is_not_empty() {
+        assert!(!lookup_user().unwrap().is_empty());
     }
 }
