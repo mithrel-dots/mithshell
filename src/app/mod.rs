@@ -1033,16 +1033,21 @@ impl Controller {
 
     fn trim_notification_history(self: &Rc<Self>) {
         let capacity = self.config.borrow().notifications.max_history.max(1);
-        let evicted: Vec<_> = self
-            .notifications
-            .borrow()
-            .iter()
-            .skip(capacity)
-            .map(Notification::identity)
-            .collect();
-        for target in evicted {
-            self.dismiss_notification(target);
+        self.dismiss_notification_history_after(capacity);
+    }
+
+    fn dismiss_notification_history_after(self: &Rc<Self>, keep: usize) -> bool {
+        let removed = {
+            let mut history = self.notifications.borrow_mut();
+            if history.len() <= keep {
+                return false;
+            }
+            history.split_off(keep)
+        };
+        for notification in removed {
+            self.close_notification_delivery(notification.identity(), CloseReason::Dismissed);
         }
+        true
     }
 
     fn trim_transient_notifications(self: &Rc<Self>) {
@@ -1063,10 +1068,14 @@ impl Controller {
         }
     }
 
-    fn remove_notification_record(self: &Rc<Self>, id: u32) {
-        self.notifications
-            .borrow_mut()
-            .retain(|existing| existing.id != id);
+    fn remove_notification_record(self: &Rc<Self>, target: crate::state::NotificationIdentity) {
+        {
+            let mut history = self.notifications.borrow_mut();
+            let Some(index) = history.iter().position(|item| item.identity() == target) else {
+                return;
+            };
+            history.remove(index);
+        }
         self.refresh_notification_dashboard();
     }
 
@@ -1078,14 +1087,8 @@ impl Controller {
     }
 
     fn clear_notification_history(self: &Rc<Self>) {
-        let targets: Vec<_> = self
-            .notifications
-            .borrow()
-            .iter()
-            .map(Notification::identity)
-            .collect();
-        for target in targets {
-            self.dismiss_notification(target);
+        if self.dismiss_notification_history_after(0) {
+            self.refresh_notification_dashboard();
         }
     }
 
@@ -1172,9 +1175,20 @@ impl Controller {
         })
     }
 
+    fn forget_notification(self: &Rc<Self>, target: crate::state::NotificationIdentity) -> bool {
+        let forgotten = self.forget_notification_delivery(target);
+        if forgotten {
+            self.remove_notification_record(target);
+        }
+        forgotten
+    }
+
     /// Reconcile an exact delivery only. A late worker closure must never
     /// remove a newer Show with the same protocol ID.
-    fn forget_notification(self: &Rc<Self>, target: crate::state::NotificationIdentity) -> bool {
+    fn forget_notification_delivery(
+        self: &Rc<Self>,
+        target: crate::state::NotificationIdentity,
+    ) -> bool {
         if !self
             .notification_epochs
             .borrow()
@@ -1188,7 +1202,6 @@ impl Controller {
         for island in self.islands.borrow().values() {
             island.close_notification(target.id);
         }
-        self.remove_notification_record(target.id);
         true
     }
 
@@ -1197,11 +1210,23 @@ impl Controller {
         target: crate::state::NotificationIdentity,
         reason: CloseReason,
     ) {
-        if self.forget_notification(target) {
-            let _ = self
-                .notification_command_sender
-                .try_send(NotificationCommand::Close { target, reason });
+        if self.close_notification_delivery(target, reason) {
+            self.remove_notification_record(target);
         }
+    }
+
+    fn close_notification_delivery(
+        self: &Rc<Self>,
+        target: crate::state::NotificationIdentity,
+        reason: CloseReason,
+    ) -> bool {
+        if !self.forget_notification_delivery(target) {
+            return false;
+        }
+        let _ = self
+            .notification_command_sender
+            .try_send(NotificationCommand::Close { target, reason });
+        true
     }
 
     fn dismiss_notification(self: &Rc<Self>, target: crate::state::NotificationIdentity) {
@@ -2958,7 +2983,22 @@ mod tests {
                     .contains_key(&r2)
             );
             if matches!(scenario, NotificationRegression::PillBounds) {
+                let children = island.test_notification_history_children();
+                assert_eq!(children.n_items(), 2);
+                let additions = Rc::new(Cell::new(0));
+                let observed = additions.clone();
+                children.connect_items_changed(move |_, _, _, added| {
+                    observed.set(observed.get() + added);
+                });
                 controller.clear_notification_history(); // release the persistent current pill
+                assert_eq!(children.n_items(), 1);
+                assert_eq!(additions.get(), 1, "only add the empty-history placeholder");
+                assert!(
+                    island
+                        .test_notification_deliveries()
+                        .iter()
+                        .all(|(target, _)| target.id != r1 && target.id != r2)
+                );
             }
             drain_until(|| {
                 controller

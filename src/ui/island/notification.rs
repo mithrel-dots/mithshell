@@ -244,6 +244,11 @@ pub(super) fn build_notification_toasts(
 }
 
 impl IslandWindow {
+    #[cfg(test)]
+    pub(crate) fn test_notification_history_children(&self) -> gtk::gio::ListModel {
+        self.notification_list.observe_children()
+    }
+
     /// Exercise production notification rendering without a real compositor.
     #[cfg(test)]
     pub(crate) fn test_notification_window(
