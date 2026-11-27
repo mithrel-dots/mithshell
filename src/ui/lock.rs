@@ -31,7 +31,7 @@ use super::icon::Icon;
 use super::{automatic_scale, resolved_scale, scale_class, scaled};
 use crate::{
     config::IconStyle,
-    lock::{AuthAnswer, AuthPrompt, AuthRequest, Outcome},
+    lock::{AuthAnswer, AuthPrompt, AuthReply, AuthRequest, Outcome},
     state::{SystemInfoState, SystemSnapshot, WeatherState},
     system::PowerAction,
 };
@@ -440,7 +440,7 @@ pub struct LockSession {
 
 struct AuthAttempt {
     generation: u64,
-    answers: async_channel::Sender<AuthAnswer>,
+    answers: AuthReply,
     prompt: Option<AuthPrompt>,
 }
 
@@ -840,8 +840,8 @@ impl LockSession {
     }
 
     /// Retires this session's authentication before dropping/replacing it.
-    /// Only the session owns its reply sender; taking it releases PAM if it
-    /// is waiting for a prompt and invalidates all queued events for it.
+    /// Dropping the attempt releases PAM prompt waits, wipes unclaimed
+    /// answers, and invalidates queued events for this generation.
     pub(crate) fn cancel_auth(&self) {
         if !self.auth_retired.replace(true) {
             self.reset_auth_ui();

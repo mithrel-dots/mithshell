@@ -45,26 +45,61 @@ const MITHSHELL_SERVICE_FILE: &str = "/etc/pam.d/mithshell";
 
 pub type AuthAnswer = Zeroizing<String>;
 
-/// Owns the first answer and receives any later answers for this attempt.
+/// Work item for an attempt. The session can drain both answer slots even
+/// while the worker holds or has yet to dequeue the item.
 pub struct AuthRequest {
     generation: u64,
-    password: AuthAnswer,
+    initial: Receiver<AuthAnswer>,
     answers: Receiver<AuthAnswer>,
 }
 
 impl AuthRequest {
-    /// The session owns the only answer sender. Dropping it cancels the attempt
-    /// and releases a worker blocked on a prompt, even if GTK has stopped.
-    pub fn new(generation: u64, password: AuthAnswer) -> (Self, Sender<AuthAnswer>) {
-        let (reply, answers) = async_channel::bounded(1);
+    pub fn new(generation: u64, password: AuthAnswer) -> (Self, AuthReply) {
+        let (prefill, initial) = async_channel::bounded(1);
+        let _ = prefill.try_send(password);
+        let (sender, answers) = async_channel::bounded(1);
         (
             Self {
                 generation,
-                password,
-                answers,
+                initial: initial.clone(),
+                answers: answers.clone(),
             },
-            reply,
+            AuthReply {
+                sender,
+                initial,
+                pending: answers,
+            },
         )
+    }
+
+    fn take_initial(&self) -> Option<AuthAnswer> {
+        self.initial
+            .try_recv()
+            .ok()
+            .filter(|answer| !answer.is_empty())
+    }
+}
+
+/// The session owns this handle. Dropping it cancels prompt waits and
+/// wipes unclaimed answers without waiting for NSS or PAM.
+pub struct AuthReply {
+    sender: Sender<AuthAnswer>,
+    initial: Receiver<AuthAnswer>,
+    pending: Receiver<AuthAnswer>,
+}
+
+impl AuthReply {
+    pub fn try_send(&self, answer: AuthAnswer) -> bool {
+        self.sender.try_send(answer).is_ok()
+    }
+}
+
+impl Drop for AuthReply {
+    fn drop(&mut self) {
+        self.sender.close();
+        // Both slots have capacity one, and neither has a producer now.
+        drop(self.initial.try_recv());
+        drop(self.pending.try_recv());
     }
 }
 
@@ -206,7 +241,7 @@ pub fn start_authenticator(
     service: &'static str,
     events: Sender<AuthEvent>,
 ) -> Sender<AuthRequest> {
-    let (sender, receiver) = async_channel::unbounded::<AuthRequest>();
+    let (sender, receiver) = auth_request_queue();
     // A PAM module may block on hardware or policy even after cancellation.
     // Do not join it on the GTK thread during shutdown.
     thread::spawn(move || {
@@ -238,53 +273,87 @@ pub fn start_authenticator(
     sender
 }
 
+fn auth_request_queue() -> (Sender<AuthRequest>, Receiver<AuthRequest>) {
+    async_channel::bounded(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use zeroize::{Zeroize, ZeroizeOnDrop};
 
-    fn assert_password_wiped(mut request: AuthRequest) {
-        fn requires_wipe_on_drop<T: ZeroizeOnDrop>(_: &T) {}
-        requires_wipe_on_drop(&request.password);
-        let address = request.password.as_ptr().addr();
-        let length = request.password.len();
-        let capacity = request.password.capacity();
-        request.password.zeroize();
-        assert!(request.password.is_empty());
-        assert_eq!(request.password.capacity(), capacity);
-        assert_eq!(request.password.as_ptr().addr(), address);
-        // SAFETY: String::zeroize retains the allocation, overwriting all of
-        // its capacity before clearing its length. The original initialized
-        // bytes remain readable until request is dropped below.
-        let bytes = unsafe { std::slice::from_raw_parts(request.password.as_ptr(), length) };
-        assert!(bytes.iter().all(|byte| *byte == 0));
-    }
-
     #[test]
-    fn owned_request_wipes_the_original_password_allocation() {
+    fn owned_answer_wipes_the_original_allocation() {
+        fn requires_wipe_on_drop<T: ZeroizeOnDrop>(_: &T) {}
         let (request, _reply) = AuthRequest::new(
             next_auth_generation(),
             Zeroizing::new("test password".to_owned()),
         );
-        assert_password_wiped(request);
+        let mut answer = request.take_initial().unwrap();
+        requires_wipe_on_drop(&answer);
+        let address = answer.as_ptr().addr();
+        let length = answer.len();
+        let capacity = answer.capacity();
+        answer.zeroize();
+        assert!(answer.is_empty());
+        assert_eq!(answer.capacity(), capacity);
+        assert_eq!(answer.as_ptr().addr(), address);
+        // SAFETY: String::zeroize retains the allocation, overwriting all of
+        // its capacity before clearing its length. The original initialized
+        // bytes remain readable until answer is dropped below.
+        let bytes = unsafe { std::slice::from_raw_parts(answer.as_ptr(), length) };
+        assert!(bytes.iter().all(|byte| *byte == 0));
     }
 
     #[test]
-    fn rejected_and_queued_requests_retain_zeroizing_ownership() {
-        let (sender, receiver) = async_channel::unbounded();
-        let (queued, _queued_reply) = AuthRequest::new(
+    fn cancellation_clears_secrets_and_keeps_only_the_newest_pending_attempt() {
+        let (sender, receiver) = auth_request_queue();
+        let (first, first_reply) = AuthRequest::new(
+            next_auth_generation(),
+            Zeroizing::new("first password".to_owned()),
+        );
+        assert!(sender.force_send(first).unwrap().is_none());
+        // Model a worker that dequeued the request and then blocked in NSS.
+        let worker_held = receiver.try_recv().unwrap();
+        let (queued, queued_reply) = AuthRequest::new(
             next_auth_generation(),
             Zeroizing::new("queued password".to_owned()),
         );
-        let (rejected, _rejected_reply) = AuthRequest::new(
-            next_auth_generation(),
-            Zeroizing::new("rejected password".to_owned()),
+        let queued_id = queued.generation;
+        let queued_initial = queued.initial.clone();
+        let queued_answers = queued.answers.clone();
+        assert!(sender.force_send(queued).unwrap().is_none());
+        // Model an answer racing with cancellation before the worker reads it.
+        assert!(queued_reply.try_send(Zeroizing::new("queued follow-up".to_owned())));
+        drop(first_reply);
+        drop(queued_reply);
+        assert!(worker_held.answers.is_closed());
+        assert!(worker_held.initial.is_empty());
+        assert!(queued_initial.is_empty());
+        assert!(queued_answers.is_empty());
+        assert!(queued_answers.is_closed());
+        assert_eq!(receiver.len(), 1);
+
+        let new_id = next_auth_generation();
+        let (renewed, renewed_reply) =
+            AuthRequest::new(new_id, Zeroizing::new("renewed password".to_owned()));
+        let evicted = sender.force_send(renewed).unwrap().unwrap();
+        assert_eq!(evicted.generation, queued_id);
+        assert!(evicted.take_initial().is_none());
+        drop(worker_held);
+
+        let worker_resumed = receiver.try_recv().unwrap();
+        assert_eq!(worker_resumed.generation, new_id);
+        assert_eq!(
+            &**worker_resumed.take_initial().unwrap(),
+            "renewed password"
         );
-        sender.try_send(queued).unwrap();
-        receiver.close();
-        let rejected = sender.try_send(rejected).unwrap_err().into_inner();
-        assert_password_wiped(rejected);
-        assert_password_wiped(receiver.try_recv().unwrap());
+        assert!(renewed_reply.try_send(Zeroizing::new("new follow-up".to_owned())));
+        assert_eq!(
+            &**worker_resumed.answers.try_recv().unwrap(),
+            "new follow-up"
+        );
+        assert!(receiver.is_empty());
     }
 
     #[test]

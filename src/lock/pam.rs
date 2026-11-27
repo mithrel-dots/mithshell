@@ -64,8 +64,8 @@ impl Conversation<'_> {
         if self.stopped() {
             return None;
         }
-        if !echo && !self.request.password.is_empty() {
-            return Some(mem::take(&mut self.request.password));
+        if !echo && let Some(answer) = self.request.take_initial() {
+            return (!self.stopped()).then_some(answer);
         }
         // SAFETY: the pointer came from the current PAM message.
         let message = unsafe { read_c_string(text) };
@@ -308,7 +308,7 @@ pub fn authenticate(
     let auth = wrapped::authenticate(pam, PamFlag::DISALLOW_NULL_AUTHTOK);
     // If hardware authenticated without a prompt, don't reuse the original
     // entry for a new prompt during account management or credential refresh.
-    unsafe { (*data).request.password.zeroize() };
+    drop(unsafe { (*data).request.take_initial() });
     // `pam_end` wants the status of the last call made on the handle.
     let mut last = auth;
     let outcome = if stopped() {
@@ -516,12 +516,12 @@ mod tests {
         });
         expect_progress(&receive, 1, "Touch your token");
         expect_prompt(&receive, 1, "Token name:", true);
-        reply.try_send(secret("visible")).unwrap();
+        assert!(reply.try_send(secret("visible")));
         expect_progress(&receive, 1, "One attempt remaining");
         expect_prompt(&receive, 1, "One-time code:", false);
-        reply.try_send(secret("otp")).unwrap();
+        assert!(reply.try_send(secret("otp")));
         expect_prompt(&receive, 1, "Recovery code:", false);
-        reply.try_send(secret("recovery")).unwrap();
+        assert!(reply.try_send(secret("recovery")));
         worker.join().unwrap();
     }
 
@@ -547,7 +547,7 @@ mod tests {
         });
         expect_progress(&receive, 2, "Touch your token");
         expect_prompt(&receive, 2, "Password or TOTP:", false);
-        reply.try_send(secret("fallback")).unwrap();
+        assert!(reply.try_send(secret("fallback")));
         worker.join().unwrap();
     }
 

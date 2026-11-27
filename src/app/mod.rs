@@ -1620,8 +1620,10 @@ impl Controller {
         }
 
         let auth_sender = self.auth_sender.clone();
+        // Only this session can submit. A queued request from a retired
+        // session may still be waiting behind a blocked PAM module.
         let submit: LockSubmitAction =
-            Rc::new(move |request| auth_sender.try_send(request).is_ok());
+            Rc::new(move |request| auth_sender.force_send(request).is_ok());
 
         let power: LockPowerAction = Rc::new(move |action, respond_to| {
             thread::spawn(move || {
