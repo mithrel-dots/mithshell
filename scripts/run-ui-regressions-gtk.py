@@ -74,6 +74,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
         DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime / 'no-session-bus'}",
         GDK_BACKEND="broadway",
         BROADWAY_DISPLAY=f":{os.getpid()}",
+        GIO_USE_VFS="local",
         GTK_A11Y="none",
         GSETTINGS_BACKEND="memory",
         GTK_USE_PORTAL="0",
@@ -187,6 +188,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                 print(f"\n== {test} ==")
                 print(completed.stdout, end="")
                 if completed.returncode != 0:
+                    print(server_log.read_text(), file=sys.stderr)
                     print(browser_log.read_text(), file=sys.stderr)
                     raise SystemExit(completed.returncode)
             finally:

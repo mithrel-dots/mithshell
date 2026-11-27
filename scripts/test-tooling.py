@@ -108,6 +108,7 @@ class GtkIsolationTests(unittest.TestCase):
                     self.assertTrue(live_desktop.keys().isdisjoint(env))
                     self.assertNotEqual(env["DBUS_SESSION_BUS_ADDRESS"], live_bus)
                     self.assertEqual(env["GDK_BACKEND"], "broadway")
+                    self.assertEqual(env["GIO_USE_VFS"], "local")
 
 
 class NativeTempTests(unittest.TestCase):
