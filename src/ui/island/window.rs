@@ -548,6 +548,7 @@ impl IslandWindow {
             pill_animation_target: Cell::new(None),
             view_animation_target: Cell::new(None),
             view_transition_active: Cell::new(false),
+            view_completion_source: Cell::new(None),
             animation_ms: Cell::new(shell.animation_ms),
             motion: Cell::new(shell.motion),
             motion_style: gtk::CssProvider::new(),
@@ -820,6 +821,9 @@ impl IslandWindow {
     }
 
     pub fn destroy(&self) {
+        if let Some(source) = self.view_completion_source.take() {
+            source.remove();
+        }
         self.finish_search_session();
         self.clear_osd();
         self.cancel_notification_timeouts();

@@ -285,6 +285,7 @@ pub struct IslandWindow {
     view_animation_target: Cell<Option<Geometry>>,
     /// Gives page transitions exclusive ownership of shared surface geometry.
     view_transition_active: Cell<bool>,
+    view_completion_source: Cell<Option<glib::SourceId>>,
     animation_ms: Cell<u32>,
     motion: Cell<Option<crate::config::MotionConfig>>,
     motion_style: gtk::CssProvider,

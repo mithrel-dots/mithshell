@@ -333,13 +333,39 @@ impl IslandWindow {
             return;
         }
         let started = Instant::now();
+        // Compositors can suspend the frame clock before the last frame.
+        // Settle geometry and input ownership even if that frame never paints.
+        if let Some(source) = self.view_completion_source.take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let settle = move || {
+            if let Some(island) = weak.upgrade()
+                && island.view_animation_generation.get() == generation
+                && island.view_transition_active.get()
+            {
+                island.view_completion_source.take();
+                island.finish_view(view);
+            }
+        };
+        let millis = transition_duration.as_millis();
+        let source = if u32::try_from(millis).is_ok() {
+            glib::timeout_add_local_once(transition_duration, settle)
+        } else {
+            // The sum of two u32 millisecond fade profiles can exceed GLib's
+            // millisecond range. Round up past second-level coalescing.
+            glib::timeout_add_seconds_local_once(millis.div_ceil(1000) as u32 + 1, settle)
+        };
+        self.view_completion_source.set(Some(source));
         let start_opacities = self.view_widgets().map(|(widget, _)| widget.opacity());
         let weak = Rc::downgrade(self);
         self.fixed.add_tick_callback(move |_, _| {
             let Some(island) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if island.view_animation_generation.get() != generation {
+            if island.view_animation_generation.get() != generation
+                || !island.view_transition_active.get()
+            {
                 return glib::ControlFlow::Break;
             }
             let elapsed = started.elapsed();
@@ -540,6 +566,9 @@ impl IslandWindow {
     }
 
     pub(super) fn finish_view(self: &Rc<Self>, view: View) {
+        if let Some(source) = self.view_completion_source.take() {
+            source.remove();
+        }
         self.view_transition_active.set(false);
         self.view_animation_target.set(None);
         self.weather_body_active.set(view == View::Weather);
