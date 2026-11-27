@@ -78,6 +78,11 @@ impl AuthRequest {
             .ok()
             .filter(|answer| !answer.is_empty())
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_conversation(&self) -> (u64, &Receiver<AuthAnswer>, &Receiver<AuthAnswer>) {
+        (self.generation, &self.initial, &self.answers)
+    }
 }
 
 /// The session owns this handle. Dropping it cancels prompt waits and

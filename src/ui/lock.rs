@@ -735,6 +735,10 @@ impl LockSession {
         if self.auth_retired.get() || self.intent.get() != LockIntent::Hold || !self.is_acquired() {
             return;
         }
+        self.submit_acquired(entry);
+    }
+
+    fn submit_acquired(self: &Rc<Self>, entry: &gtk::PasswordEntry) {
         let mut auth = self.auth.borrow_mut();
         if let Some(active) = auth.as_mut() {
             if active.prompt.take().is_none() {
@@ -1216,7 +1220,150 @@ impl Drop for LockSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{LockAnimation, LockIntent, smoothstep};
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a private Broadway GTK display"]
+    fn lock_entries_follow_the_current_auth_conversation() {
+        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("broadway"));
+        gtk::init().expect("initialize private Broadway display");
+        let application = Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        application
+            .register(None::<&gtk::gio::Cancellable>)
+            .unwrap();
+        let system = SystemSnapshot::default();
+        let animation = LockAnimation {
+            enabled: false,
+            duration_ms: 0,
+        };
+        let (requests, submitted) = async_channel::unbounded();
+        let session = LockSession::new(
+            &application,
+            1.0,
+            &system,
+            None,
+            animation,
+            IconStyle::Symbolic,
+            LockActions {
+                submit: Rc::new(move |request| requests.try_send(request).is_ok()),
+                power: Rc::new(|_, _| panic!("unexpected power request")),
+                ended: Rc::new(|_, _| panic!("unexpected end of lock")),
+                state_changed: Rc::new(|_| panic!("unexpected native lock change")),
+            },
+        );
+        let make_output = |name: &str| {
+            let (output, window) = LockWindow::new(
+                &application,
+                1.0,
+                &system,
+                None,
+                animation,
+                IconStyle::Symbolic,
+            );
+            let output = Rc::new(output);
+            session.connect_window(&output);
+            session
+                .windows
+                .borrow_mut()
+                .insert(name.to_owned(), output.clone());
+            (
+                window,
+                output.entry.upgrade().unwrap(),
+                output.prompt.upgrade().unwrap(),
+            )
+        };
+        let (_first_window, first, first_label) = make_output("first");
+        let (_second_window, second, second_label) = make_output("second");
+        let text =
+            |entry: &gtk::PasswordEntry| entry.delegate().and_downcast::<gtk::Text>().unwrap();
+        let entries = [
+            (&first, &first_label, text(&first)),
+            (&second, &second_label, text(&second)),
+        ];
+        assert_eq!(entries[0].2.buffer(), entries[1].2.buffer());
+        let check_input = |enabled, message: Option<&str>, visible| {
+            for (entry, label, text) in &entries {
+                assert_eq!(entry.is_sensitive(), enabled);
+                assert_eq!(entry.shows_peek_icon(), message.is_none());
+                assert_eq!(text.is_visible(), visible);
+                assert_eq!(label.get_visible(), message.is_some());
+                assert!(label.label().as_str() == message.unwrap_or(""));
+                assert!(entry.text().is_empty());
+            }
+        };
+        let show_prompt = |generation, message: &str, echo| {
+            session.prompt(
+                generation,
+                AuthPrompt {
+                    message: message.to_owned(),
+                    echo,
+                },
+            );
+        };
+
+        check_input(true, None, false);
+        first.set_text("synthetic initial");
+        assert!(second.text().as_str() == "synthetic initial");
+        second.emit_by_name::<()>("activate", &[]);
+        assert!(submitted.is_empty());
+        // Broadway cannot acquire a lock. Exercise submission after the checked gate.
+        session.submit_acquired(&second);
+        let request = submitted.try_recv().expect("one initial request");
+        check_input(false, None, false);
+
+        let (generation, initial, answers) = request.test_conversation();
+        assert!(
+            initial
+                .try_recv()
+                .is_ok_and(|answer| answer.as_str() == "synthetic initial")
+        );
+        for (entry, message, echo, marker) in [
+            (&first, "Hidden follow-up", false, "synthetic hidden"),
+            (&second, "Visible follow-up", true, "synthetic visible"),
+        ] {
+            show_prompt(generation, message, echo);
+            check_input(true, Some(message), echo);
+            assert!(answers.is_empty());
+            entry.set_text(marker);
+            session.submit_acquired(entry);
+            assert!(
+                answers
+                    .try_recv()
+                    .is_ok_and(|answer| answer.as_str() == marker)
+            );
+            check_input(false, None, false);
+            assert!(submitted.is_empty());
+        }
+
+        show_prompt(generation, "Queued follow-up", true);
+        first.set_text("synthetic queued");
+        session.submit_acquired(&first);
+        assert_eq!(answers.len(), 1);
+        assert!(session.request_lock());
+        assert_eq!(
+            answers.try_recv().err(),
+            Some(async_channel::TryRecvError::Closed)
+        );
+        check_input(true, None, false);
+
+        session.submit_acquired(&second);
+        let next_request = submitted.try_recv().expect("one replacement request");
+        let (current, next_initial, _) = next_request.test_conversation();
+        assert_eq!(next_initial.len(), 1);
+        assert_ne!(current, generation);
+        show_prompt(generation, "Stale follow-up", true);
+        session.resolve(generation, &Outcome::Granted);
+        assert!(session.intent.get() == LockIntent::Hold);
+        assert!(session.auth_is_current(current));
+        check_input(false, None, false);
+
+        show_prompt(current, "Current follow-up", false);
+        check_input(true, Some("Current follow-up"), false);
+        second.set_text("synthetic unsubmitted");
+        assert!(session.request_lock());
+        assert!(next_initial.is_empty());
+        check_input(true, None, false);
+    }
 
     #[test]
     fn relock_cancels_an_exit_even_after_another_exit_starts() {
