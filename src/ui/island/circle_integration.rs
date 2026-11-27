@@ -281,6 +281,11 @@ impl CircleIntegration {
     }
 
     #[cfg(test)]
+    pub(super) fn animation_started(&self, index: usize) -> Option<Instant> {
+        self.animations.borrow()[index].as_ref().map(|a| a.started)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_click_media_play_pause(&self) {
         if let Some(media) = &self.media {
             media.test_click_play_pause();

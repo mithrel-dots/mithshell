@@ -2361,6 +2361,15 @@ fn circle_integration_real_widgets_and_callbacks() {
 
         host.dispatch(super::circle::Event::Pointer(true));
         fixture.relayout_circles();
+        let animation_started = || {
+            fixture
+                .circles
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .animation_started(side)
+        };
+        let started = animation_started().expect("tray expansion started");
         let mut previous = compact;
         let mut saw_intermediate = false;
         for _ in 0..14 {
@@ -2375,6 +2384,10 @@ fn circle_integration_real_widgets_and_callbacks() {
                 frame.rect.width > compact.rect.width && frame.rect.width < expanded.rect.width;
             previous = frame;
             fixture.update_tray(&items);
+            assert!(
+                animation_started().is_none_or(|current| current == started),
+                "tray snapshots must not restart the animation clock"
+            );
         }
         assert!(
             saw_intermediate,
@@ -2383,11 +2396,7 @@ fn circle_integration_real_widgets_and_callbacks() {
         wait_for_gtk("tray circle expansion", || {
             !fixture.circle_animation_active()
         });
-        assert_eq!(
-            host.frame(),
-            Some(expanded),
-            "snapshots must not restart the clock"
-        );
+        assert_eq!(host.frame(), Some(expanded));
 
         host.dispatch(super::circle::Event::Pointer(false));
         fixture.relayout_circles();
