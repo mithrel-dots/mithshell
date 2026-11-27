@@ -141,8 +141,9 @@ class GtkIsolationTests(unittest.TestCase):
 
 class NativeTempTests(unittest.TestCase):
     def test_both_entry_paths_honor_tmpdir_without_external_commands(self):
-        for variant in (False, True):
-            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as name:
+        for version in (None, "0.54.0", "0.57.2"):
+            variant = version is not None
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as name:
                 parent = Path(name) / "portable-tmp"
                 parent.mkdir()
                 runner = ROOT / "scripts/run-outside-dismiss-hyprland.py"
@@ -154,12 +155,16 @@ class NativeTempTests(unittest.TestCase):
                     self.assertEqual(len(directories), 1)
                     self.assertTrue(directories[0].name.startswith("od-"))
                     self.assertEqual(directories[0].stat().st_mode & 0o777, 0o700)
+                    if variant:
+                        config = directories[0] / ("hyprland.lua" if version == "0.57.2" else "hyprland.conf")
+                        self.assertIn("3840x2160@60", config.read_text())
                     raise BoundaryReached
 
                 with mock.patch.dict(os.environ, {"TMPDIR": str(parent),
                                                   "MITHSHELL_PRIVATE_NATIVE_BUS": "1"}), \
                         mock.patch("tempfile.tempdir", None), \
                         mock.patch("sys.argv", argv), \
+                        mock.patch("subprocess.check_output", return_value=json.dumps({"version": version})), \
                         mock.patch("subprocess.run", side_effect=inspect_boundary) as run:
                     with self.assertRaises(BoundaryReached):
                         runpy.run_path(str(runner), run_name="__main__")
