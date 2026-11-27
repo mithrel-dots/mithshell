@@ -179,6 +179,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                     "app::tests::notification_toast_overflow_retires_transients_revision_safely",
                     "app::tests::notification_pill_backlog_and_transient_lifetimes_are_bounded",
                     "app::tests::notification_unpresented_transients_have_an_independent_lifetime_bound",
+                    "app::tests::notification_inhibition_ticks_against_the_actual_deadline",
                 ):
                     # Notification-serving tests and the cross-page dismissal
                     # fixture must not share the real desktop's session bus.

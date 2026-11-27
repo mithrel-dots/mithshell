@@ -355,9 +355,16 @@ impl NotificationInhibition {
         }
     }
 
-    fn remaining(self) -> Option<Duration> {
+    fn at(self, now: SystemTime) -> Self {
         match self {
-            Self::Until(deadline) => deadline.duration_since(SystemTime::now()).ok(),
+            Self::Until(deadline) if deadline <= now => Self::Off,
+            _ => self,
+        }
+    }
+
+    fn remaining(self, now: SystemTime) -> Option<Duration> {
+        match self {
+            Self::Until(deadline) => deadline.duration_since(now).ok(),
             Self::Off | Self::Indefinite => None,
         }
     }
@@ -901,7 +908,10 @@ impl Controller {
                         }
                         controller.trim_transient_notifications();
                         controller.record_notification(notification.clone());
-                        if controller.notification_inhibition.get().active() {
+                        if controller
+                            .notification_inhibition_at(SystemTime::now())
+                            .active()
+                        {
                             if replacing {
                                 for island in controller.islands.borrow().values() {
                                     island.close_notification(notification.id);
@@ -1083,58 +1093,63 @@ impl Controller {
         self: &Rc<Self>,
         inhibition: NotificationInhibition,
     ) -> NotificationInhibition {
+        let now = SystemTime::now();
+        let inhibition = inhibition.at(now);
         let generation = self
             .notification_inhibition_generation
             .get()
             .wrapping_add(1);
         self.notification_inhibition_generation.set(generation);
-        self.notification_inhibition.set(inhibition);
-        self.sync_notification_inhibition();
+        self.apply_notification_inhibition(inhibition, now);
 
-        if let NotificationInhibition::Until(deadline) = inhibition {
-            let Ok(delay) = deadline.duration_since(SystemTime::now()) else {
-                self.notification_inhibition
-                    .set(NotificationInhibition::Off);
-                self.sync_notification_inhibition();
-                return NotificationInhibition::Off;
-            };
-            let weak = Rc::downgrade(self);
-            glib::timeout_add_local_once(delay, move || {
-                if let Some(controller) = weak.upgrade()
-                    && controller.notification_inhibition_generation.get() == generation
-                    && controller.notification_inhibition.get()
-                        == NotificationInhibition::Until(deadline)
-                {
-                    controller.set_notification_inhibition(NotificationInhibition::Off);
-                }
-            });
+        if matches!(inhibition, NotificationInhibition::Until(_)) {
+            // GLib timers use 32-bit millisecond intervals; sample the wall deadline on each tick.
             let weak = Rc::downgrade(self);
             glib::timeout_add_local(Duration::from_secs(1), move || {
                 let Some(controller) = weak.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                if controller.notification_inhibition_generation.get() != generation
-                    || controller.notification_inhibition.get()
-                        != NotificationInhibition::Until(deadline)
-                {
-                    return glib::ControlFlow::Break;
-                }
-                controller.sync_notification_inhibition();
-                glib::ControlFlow::Continue
+                controller.tick_notification_inhibition(generation, SystemTime::now())
             });
         }
         inhibition
     }
 
-    fn sync_notification_inhibition(&self) {
+    fn tick_notification_inhibition(&self, generation: u64, now: SystemTime) -> glib::ControlFlow {
         let inhibition = self.notification_inhibition.get();
+        if self.notification_inhibition_generation.get() != generation
+            || !matches!(inhibition, NotificationInhibition::Until(_))
+        {
+            return glib::ControlFlow::Break;
+        }
+        let inhibition = inhibition.at(now);
+        self.apply_notification_inhibition(inhibition, now);
+        if inhibition.active() {
+            glib::ControlFlow::Continue
+        } else {
+            glib::ControlFlow::Break
+        }
+    }
+
+    fn notification_inhibition_at(&self, now: SystemTime) -> NotificationInhibition {
+        let previous = self.notification_inhibition.get();
+        let inhibition = previous.at(now);
+        if inhibition != previous {
+            self.apply_notification_inhibition(inhibition, now);
+        }
+        inhibition
+    }
+
+    fn apply_notification_inhibition(&self, inhibition: NotificationInhibition, now: SystemTime) {
+        self.notification_inhibition.set(inhibition);
         for island in self.islands.borrow().values() {
-            island.update_notification_inhibition(inhibition.active(), inhibition.remaining());
+            island.update_notification_inhibition(inhibition.active(), inhibition.remaining(now));
         }
     }
 
     fn notification_inhibition_status(&self) -> serde_json::Value {
-        let inhibition = self.notification_inhibition.get();
+        let now = SystemTime::now();
+        let inhibition = self.notification_inhibition_at(now);
         let (mode, until, remaining) = match inhibition {
             NotificationInhibition::Off => ("off", None, None),
             NotificationInhibition::Indefinite => ("indefinite", None, None),
@@ -1144,7 +1159,7 @@ impl Controller {
                     .ok()
                     .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
                 let remaining = inhibition
-                    .remaining()
+                    .remaining(now)
                     .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
                 ("timed", until, remaining)
             }
@@ -1430,13 +1445,17 @@ impl Controller {
                     let deadline = SystemTime::now()
                         .checked_add(Duration::from_millis(duration_ms))
                         .context("notification inhibition duration is too large")?;
-                    self.set_notification_inhibition(NotificationInhibition::Until(deadline));
-                    return Ok(Response::ok(format!(
-                        "notifications inhibited for {}",
-                        format_inhibit_duration(duration_ms)
-                    )));
+                    let inhibition =
+                        self.set_notification_inhibition(NotificationInhibition::Until(deadline));
+                    if inhibition.active() {
+                        return Ok(Response::ok(format!(
+                            "notifications inhibited for {}",
+                            format_inhibit_duration(duration_ms)
+                        )));
+                    }
+                    inhibition
                 } else {
-                    let inhibition = self.notification_inhibition.get().toggled();
+                    let inhibition = self.notification_inhibition_at(SystemTime::now()).toggled();
                     self.set_notification_inhibition(inhibition)
                 };
                 Ok(Response::ok(if inhibition.active() {
@@ -2054,8 +2073,9 @@ impl Controller {
                 island.update_tarragon_status(status);
             }
             island.update_notification_history(self.notifications.borrow().as_slice());
-            let inhibition = self.notification_inhibition.get();
-            island.update_notification_inhibition(inhibition.active(), inhibition.remaining());
+            let now = SystemTime::now();
+            let inhibition = self.notification_inhibition_at(now);
+            island.update_notification_inhibition(inhibition.active(), inhibition.remaining(now));
             self.islands.borrow_mut().insert(connector, island);
         }
 
@@ -2593,6 +2613,12 @@ mod tests {
         run_notification_bus_regression(NotificationRegression::UnpresentedBounds);
     }
 
+    #[test]
+    #[ignore = "requires isolated GTK and D-Bus; run the GTK runner"]
+    fn notification_inhibition_ticks_against_the_actual_deadline() {
+        run_notification_bus_regression(NotificationRegression::Inhibition);
+    }
+
     enum NotificationRegression {
         Actions,
         Replacements,
@@ -2600,6 +2626,7 @@ mod tests {
         ToastBounds,
         PillBounds,
         UnpresentedBounds,
+        Inhibition,
     }
 
     #[allow(deprecated)]
@@ -2636,6 +2663,56 @@ mod tests {
             },
         )
         .unwrap();
+        if matches!(scenario, NotificationRegression::Inhibition) {
+            let duration_ms = 50 * 24 * 60 * 60 * 1000;
+            assert!(duration_ms > u64::from(u32::MAX));
+            assert!(
+                controller
+                    .handle_command(IpcCommand::Inhibit {
+                        duration_ms: Some(duration_ms)
+                    })
+                    .ok
+            );
+            let timed = controller.notification_inhibition.get();
+            let NotificationInhibition::Until(deadline) = timed else {
+                panic!("50-day inhibition should be active");
+            };
+            let generation = controller.notification_inhibition_generation.get();
+            let before = deadline - Duration::from_millis(1);
+            let earlier = deadline - Duration::from_millis(duration_ms);
+            for sample in [before, earlier] {
+                assert_eq!(
+                    controller.tick_notification_inhibition(generation, sample),
+                    glib::ControlFlow::Continue
+                );
+                assert_eq!(controller.notification_inhibition.get(), timed);
+            }
+
+            let toggle = || controller.handle_command(IpcCommand::Inhibit { duration_ms: None });
+            assert!(toggle().ok);
+            assert_eq!(controller.notification_inhibition_status()["mode"], "off");
+            controller.set_notification_inhibition(timed);
+            assert_eq!(
+                controller.tick_notification_inhibition(generation, deadline),
+                glib::ControlFlow::Break
+            );
+            assert_eq!(controller.notification_inhibition.get(), timed);
+            let current = controller.notification_inhibition_generation.get();
+            assert_eq!(
+                controller.tick_notification_inhibition(current, deadline),
+                glib::ControlFlow::Break
+            );
+            assert_eq!(
+                controller.notification_inhibition_at(earlier),
+                NotificationInhibition::Off
+            );
+            assert!(toggle().ok);
+            assert_eq!(
+                controller.notification_inhibition_status()["mode"],
+                "indefinite"
+            );
+            return;
+        }
         let connection =
             gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).unwrap();
         let signals = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -3465,7 +3542,8 @@ mod tests {
 
     #[test]
     fn notification_inhibition_toggle_enables_and_cancels_any_mode() {
-        let timed = NotificationInhibition::Until(UNIX_EPOCH + Duration::from_secs(60));
+        let deadline = UNIX_EPOCH + Duration::from_secs(60);
+        let timed = NotificationInhibition::Until(deadline);
         assert_eq!(
             NotificationInhibition::Off.toggled(),
             NotificationInhibition::Indefinite
@@ -3474,8 +3552,12 @@ mod tests {
             NotificationInhibition::Indefinite.toggled(),
             NotificationInhibition::Off
         );
-        assert!(timed.active());
-        assert_eq!(timed.toggled(), NotificationInhibition::Off);
+        assert_eq!(timed.at(UNIX_EPOCH).toggled(), NotificationInhibition::Off);
+        assert_eq!(timed.remaining(UNIX_EPOCH), Some(Duration::from_secs(60)));
+        assert_eq!(
+            timed.at(deadline).toggled(),
+            NotificationInhibition::Indefinite
+        );
     }
 
     #[test]
