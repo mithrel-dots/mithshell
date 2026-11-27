@@ -262,7 +262,6 @@ pub struct IslandWindow {
     search_focus_generation: Cell<u64>,
     search_focus_pending: Cell<bool>,
     preview_generation: Cell<u64>,
-    search_action_generation: Cell<u64>,
     search_selection: Cell<Option<search::PendingSelection>>,
     search_preview_key: RefCell<Option<String>>,
     /// Submission whose results may still be rendered on this monitor.

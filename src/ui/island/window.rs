@@ -519,7 +519,6 @@ impl IslandWindow {
             search_focus_generation: Cell::new(0),
             search_focus_pending: Cell::new(false),
             preview_generation: Cell::new(0),
-            search_action_generation: Cell::new(0),
             search_selection: Cell::new(None),
             search_preview_key: RefCell::new(None),
             search_dispatched: Cell::new(None),
@@ -738,8 +737,6 @@ impl IslandWindow {
         }
         self.dashboard_open.set(false);
         self.weather_open.set(false);
-        self.search_action_generation
-            .set(self.search_action_generation.get().wrapping_add(1));
         self.clear_osd();
         self.finish_search_session();
         self.reconcile_view();

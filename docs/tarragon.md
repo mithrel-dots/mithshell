@@ -202,6 +202,7 @@ a shell. Generated PNGs are cached at
 `$XDG_CACHE_HOME/mithshell/previews`, normally
 `~/.cache/mithshell/previews`. Cache keys include canonical path, file size,
 and modification time, so changed videos automatically receive new thumbnails.
+Mithshell limits finished thumbnails to 32 MiB and evicts the oldest first.
 
 Unsupported binary files retain their metadata and result icon. Preview paths
 are canonicalized and must resolve to regular files. TarraGon provides no MIME
@@ -221,8 +222,8 @@ TarraGon. Only one selection is accepted at a time because TarraGon's
 broadcast to every frontend. A successful normal selection closes the launcher;
 `keep_open` actions and failures remain open and display the daemon or plugin
 message. After five seconds without a response, Mithshell reports that the
-action is still pending but keeps later actions serialized; unlocking early
-could misattribute a delayed broadcast to a newer action.
+outcome is unknown and reconnects before accepting another action. It never
+replays the selection: the backend may already have carried it out.
 
 Result actions may provide a `type` field:
 

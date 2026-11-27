@@ -559,8 +559,6 @@ impl IslandWindow {
         } else {
             self.search_selection.set(None);
             self.clear_query_results();
-            self.search_action_generation
-                .set(self.search_action_generation.get().wrapping_add(1));
             self.search_status
                 .set_label(message.unwrap_or("TARRAGON OFFLINE"));
         }
@@ -1380,18 +1378,6 @@ impl IslandWindow {
             plugin: result.plugin.clone(),
             result_id: result.id.clone(),
             action: action.name.clone(),
-        });
-        let generation = self.search_action_generation.get().wrapping_add(1);
-        self.search_action_generation.set(generation);
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(Duration::from_secs(5), move || {
-            if let Some(island) = weak.upgrade()
-                && island.search_action_generation.get() == generation
-                && island.owns_tarragon_selection(owner)
-                && island.search_open.get()
-            {
-                island.search_status.set_label("ACTION STILL PENDING");
-            }
         });
     }
 }
