@@ -11,6 +11,7 @@ import runpy
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -80,9 +81,16 @@ class GtkIsolationTests(unittest.TestCase):
                         "HYPRLAND_INSTANCE_SIGNATURE": "live-hyprland", "DBUS_STARTER_ADDRESS": "live",
                         "DBUS_STARTER_BUS_TYPE": "session"}
         live_bus = "unix:path=/run/user/1000/bus"
-        for filters, expected, result in (([], [future, pinned], 17), ([future], [future], 124),
-                                          ([future], [], None)):
-            with self.subTest(filters=filters, result=result), tempfile.TemporaryDirectory() as name:
+        for filters, expected, result, renderer_loss in (
+            ([], [future, pinned], 17, "chromium"),
+            ([future], [future], 124, "gtk4-broadwayd"),
+            ([future], [], None, None),
+            ([future], [future], 0, None),
+            ([future], [future], 1, "chromium"),
+            ([future], [future], 1, "gtk4-broadwayd"),
+            ([future], [future], 1, "connection"),
+        ):
+            with self.subTest(result=result, renderer_loss=renderer_loss), tempfile.TemporaryDirectory() as name:
                 sandbox = Path(name)
                 (sandbox / "scripts").mkdir()
                 runner = sandbox / "scripts/run-ui-regressions-gtk.py"
@@ -97,20 +105,28 @@ class GtkIsolationTests(unittest.TestCase):
                              subprocess.CompletedProcess([], 0, f"{native}: test\n{future}: test\n{pinned}: test\n")]
                 selected = []
                 pids = []
+                processes = {}
+                port = None
 
                 def start(command, **kwargs):
+                    nonlocal port
                     self.assertTrue(kwargs["start_new_session"])
                     self.assertTrue(Path(kwargs["env"]["HOME"]).is_relative_to(sandbox / "target"))
                     process = mock.Mock(pid=1000 + len(pids))
                     pids.append(process.pid)
                     process.poll.return_value = None
+                    processes[command[0]] = process
+                    if command[0] == "gtk4-broadwayd":
+                        port = int(command[command.index("-p") + 1])
+                        kwargs["stderr"].write("server log\n")
                     if command[0] == "chromium":
+                        kwargs["stderr"].write("browser log\n")
                         self.assertNotIn("--disable-crashpad-for-testing", command)
                         url = command[-1]
                         self.assertTrue(url.startswith("http://127.0.0.1:"))
                         net_log = next(arg.split("=", 1)[1] for arg in command
                                        if arg.startswith("--log-net-log="))
-                        location = url.replace("http://", "ws://") if result else "ws://127.0.0.1:0"
+                        location = url.replace("http://", "ws://") if result is not None else "ws://127.0.0.1:0"
                         Path(net_log).write_text(json.dumps({"params": {"headers": [
                             "HTTP/1.1 101 Switching Protocols",
                             f"Sec-WebSocket-Location: {location}/socket",
@@ -125,11 +141,25 @@ class GtkIsolationTests(unittest.TestCase):
                         self.assertEqual([node.text for node in config.findall("auth")], ["EXTERNAL"])
                         self.assertEqual(kwargs["env"]["MITHSHELL_PRIVATE_NOTIFICATION_BUS"], "1")
                         self.assertIsNot(kwargs["stdout"], subprocess.PIPE)
-                        status = result if selected == expected else 0
+                        status = result if selected == expected and result != 1 else 0
+                        if selected == expected and renderer_loss in processes:
+                            processes[renderer_loss].poll.return_value = -signal.SIGKILL
+                        kwargs["stdout"].write("test log\n")
                         if status == 124:
                             status = subprocess.TimeoutExpired(command, 120)
                         process.wait.side_effect = [status, 0]
                     return process
+
+                real_open = open
+
+                def open_sockets(path, *args, **kwargs):
+                    if path != "/proc/net/tcp":
+                        return real_open(path, *args, **kwargs)
+                    loopback = int.from_bytes(b"\x7f\x00\x00\x01", sys.byteorder)
+                    established_port = port ^ 1 if renderer_loss == "connection" else port
+                    return io.StringIO(f"sl local_address rem_address st\n"
+                                       f"0: {loopback:08X}:{port:04X} 00000000:0000 0A\n"
+                                       f"1: {loopback:08X}:{established_port:04X} {loopback:08X}:E411 01\n")
 
                 with mock.patch.dict(os.environ, {**live_desktop, "DBUS_SESSION_BUS_ADDRESS": live_bus,
                                                    "DBUS_SYSTEM_BUS_ADDRESS": live_bus,
@@ -141,8 +171,10 @@ class GtkIsolationTests(unittest.TestCase):
                         mock.patch("socket.create_connection"), \
                         mock.patch("time.monotonic", side_effect=itertools.count()), \
                         mock.patch("time.sleep"), mock.patch("signal.signal"), \
+                        mock.patch("builtins.open", side_effect=open_sockets), \
                         mock.patch("os.killpg") as kill_group, \
-                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr:
                     if result is None:
                         with self.assertRaisesRegex(RuntimeError, "No Broadway WebSocket connection"):
                             runpy.run_path(str(runner), run_name="__main__")
@@ -151,6 +183,13 @@ class GtkIsolationTests(unittest.TestCase):
                             runpy.run_path(str(runner), run_name="__main__")
                         self.assertEqual(exit_info.exception.code, result)
                 self.assertEqual(selected, expected)
+                if result == 1:
+                    diagnostic = {"chromium": "Chromium exited", "gtk4-broadwayd": "Broadway exited",
+                                  "connection": "Broadway WebSocket disconnected"}[renderer_loss]
+                    self.assertIn(diagnostic, stderr.getvalue())
+                    self.assertIn("test log", stdout.getvalue())
+                    self.assertIn("server log", stderr.getvalue())
+                    self.assertIn("browser log", stderr.getvalue())
                 self.assertCountEqual(kill_group.call_args_list,
                                       [mock.call(pid, signal.SIGKILL) for pid in pids])
                 for call in run.call_args_list + popen.call_args_list:

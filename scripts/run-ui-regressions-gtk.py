@@ -66,6 +66,21 @@ def renderer_connected(net_log, port):
     return False
 
 
+def broadway_disconnected(port):
+    # A live Chromium wrapper can outlast the browser's private IPv4 connection.
+    loopback = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)
+    endpoint = f"{loopback:08X}:{port:04X}"
+    with suppress(OSError):
+        with open("/proc/net/tcp") as sockets:
+            next(sockets, None)
+            for row in sockets:
+                local, remote, state = row.split()[1:4]
+                if local == endpoint and remote.startswith(f"{loopback:08X}:") and state == "01":
+                    return False
+            return True
+    return False
+
+
 def stop(process):
     if process is None:
         return
@@ -227,6 +242,15 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                 except subprocess.TimeoutExpired:
                     print(f"{test} exceeded its {TEST_TIMEOUT}s deadline", file=sys.stderr)
                     status = 124
+                if status == 0:
+                    for name, process in (("Chromium", browser), ("Broadway", server)):
+                        exit_code = process.poll()
+                        if exit_code is not None:
+                            print(f"{name} exited during {test} (status {exit_code})", file=sys.stderr)
+                            status = 1
+                    if status == 0 and broadway_disconnected(port):
+                        print(f"Broadway WebSocket disconnected during {test}", file=sys.stderr)
+                        status = 1
             finally:
                 stop(runner)
                 stop(browser)

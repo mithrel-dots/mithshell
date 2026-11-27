@@ -288,6 +288,11 @@ headless Chromium renderer, and activation-free D-Bus session. The runner
 uses GTK's built-in Adwaita theme, waits for the Broadway WebSocket handshake,
 and enforces a 120-second deadline per test.
 
+Stock Broadway tests render the Canvas subtree through GSK to a texture to
+avoid GTK 4.24's node-reuse failure; Wayland rendering, layout, and input are
+unchanged. The release gate rejects tests if the Broadway server or Chromium
+exits before completion.
+
 ### Automatic OSD and media
 
 Volume and mute changes are detected through PipeWire's PulseAudio-compatible
