@@ -1,7 +1,8 @@
 use std::{
+    ffi::OsString,
     fs,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -368,11 +369,35 @@ pub fn bind_runtime_socket(path: &Path) -> Result<std::os::unix::net::UnixListen
         }
     }
 
-    // Serialize stale recovery and bind for cooperating starts without creating a lock file.
-    let directory = fs::File::open(parent)?;
-    directory
-        .try_lock()
-        .with_context(|| format!("failed to lock IPC directory {}", parent.display()))?;
+    let mut lock_name = OsString::from(".");
+    lock_name.push(
+        absolute
+            .file_name()
+            .context("IPC socket path has no file name")?,
+    );
+    lock_name.push(".mithshell-lock");
+    let lock_path = parent.join(lock_name);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open IPC startup lock {}", lock_path.display()))?;
+    let metadata = lock.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == uid
+            && metadata.mode() & 0o077 == 0
+            && metadata.nlink() == 1,
+        "unsafe IPC startup lock {}",
+        lock_path.display()
+    );
+    // Keep a stable lock inode across starts, including while no daemon is running.
+    lock.try_lock()
+        .with_context(|| format!("failed to lock IPC startup file {}", lock_path.display()))?;
 
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -554,6 +579,31 @@ mod tests {
         assert!(bind_runtime_socket(&path).is_err());
         let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
         assert!(listener.accept().is_ok());
+    }
+
+    #[test]
+    fn startup_lock_is_private_and_unsafe_lock_entries_are_preserved() {
+        let fixture = SocketFixture::new();
+        fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = fixture.0.join("ipc.sock");
+        let lock = fixture.0.join(".ipc.sock.mithshell-lock");
+        drop(bind_runtime_socket(&path).unwrap());
+        assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
+        let original = fs::symlink_metadata(&path).unwrap().ino();
+
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(bind_runtime_socket(&path).is_err());
+        assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o644);
+
+        let target = fixture.0.join("other");
+        fs::write(&target, b"keep me").unwrap();
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(bind_runtime_socket(&path).is_err());
+        assert_eq!(fs::read_link(&lock).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"keep me");
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), original);
+        assert_eq!(fs::metadata(&fixture.0).unwrap().mode() & 0o777, 0o755);
     }
 
     #[test]

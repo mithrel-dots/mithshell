@@ -777,6 +777,8 @@ directories privately and leaves existing permissions alone. The socket's
 parent must be owned by the daemon user and not writable by group or others.
 Ancestor directories must be owned by that user or root; writable ancestors
 must be sticky (like `/tmp`). Directory symlinks are refused.
+The daemon keeps a private `.<socket-name>.mithshell-lock` file in the socket
+directory to serialize startup.
 
 IPC protocol version 1 uses one newline-terminated JSON request and response
 per connection. Both sides use fixed frame limits (including the newline):
