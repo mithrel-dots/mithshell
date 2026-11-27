@@ -126,20 +126,55 @@ pub fn user_label() -> &'static str {
 
 fn lookup_user() -> Option<CString> {
     let uid = unsafe { libc::getuid() };
+    let name = resolve_user(uid, passwd_entry)?;
+    USER_LABEL.get_or_init(|| name.to_string_lossy().into_owned());
+    Some(name)
+}
+
+#[derive(Clone, Copy)]
+enum UserKey<'a> {
+    Uid(libc::uid_t),
+    Name(&'a CStr),
+}
+
+fn resolve_user(
+    uid: libc::uid_t,
+    mut lookup: impl FnMut(UserKey<'_>) -> Option<(libc::uid_t, CString)>,
+) -> Option<CString> {
+    let (found_uid, name) = lookup(UserKey::Uid(uid))?;
+    if found_uid != uid || name.is_empty() {
+        return None;
+    }
+    // NSS can serve the same name from two databases. PAM starts with a
+    // name, so reject collisions and aliases that wouldn't select this UID.
+    let (named_uid, named_user) = lookup(UserKey::Name(&name))?;
+    (named_uid == uid && named_user == name).then_some(name)
+}
+
+fn passwd_entry(key: UserKey<'_>) -> Option<(libc::uid_t, CString)> {
     let mut buffer = vec![0; 1024];
     loop {
         let mut entry = MaybeUninit::<libc::passwd>::uninit();
         let mut result = ptr::null_mut();
-        // SAFETY: getpwuid_r writes to our entry and buffer, which live
+        // SAFETY: the calls write to our entry and buffer, which live
         // through the copy of pw_name below. No shared passwd storage.
         let status = unsafe {
-            libc::getpwuid_r(
-                uid,
-                entry.as_mut_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &mut result,
-            )
+            match key {
+                UserKey::Uid(uid) => libc::getpwuid_r(
+                    uid,
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut result,
+                ),
+                UserKey::Name(name) => libc::getpwnam_r(
+                    name.as_ptr(),
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut result,
+                ),
+            }
         };
         if status == libc::ERANGE {
             let size = buffer.len();
@@ -152,15 +187,11 @@ fn lookup_user() -> Option<CString> {
         }
         // SAFETY: success with a non-null result initialized the entry.
         let entry = unsafe { entry.assume_init() };
-        if entry.pw_uid != uid || entry.pw_name.is_null() {
+        if entry.pw_name.is_null() {
             return None;
         }
         let name = unsafe { CStr::from_ptr(entry.pw_name) };
-        if name.is_empty() {
-            return None;
-        }
-        USER_LABEL.get_or_init(|| name.to_string_lossy().into_owned());
-        return Some(name.to_owned());
+        return Some((entry.pw_uid, name.to_owned()));
     }
 }
 
@@ -304,7 +335,37 @@ mod tests {
     }
 
     #[test]
-    fn session_user_is_not_empty() {
-        assert!(!lookup_user().unwrap().is_empty());
+    fn conflicting_nss_entries_and_canonicalized_names_fail_closed() {
+        for (reverse_uid, reverse_name) in [(1001, c"owner"), (1000, c"Owner")] {
+            let resolved = resolve_user(1000, |key| match key {
+                UserKey::Uid(1000) => Some((1000, c"owner".to_owned())),
+                UserKey::Name(name) => {
+                    assert_eq!(name, c"owner");
+                    Some((reverse_uid, reverse_name.to_owned()))
+                }
+                _ => panic!("unexpected UID query"),
+            });
+            assert!(resolved.is_none());
+        }
+    }
+
+    #[test]
+    fn transient_reverse_lookup_failure_is_retried_on_the_next_attempt() {
+        let mut reverse_calls = 0;
+        let mut lookup = |key: UserKey<'_>| match key {
+            UserKey::Uid(1000) => Some((1000, c"owner\xff".to_owned())),
+            UserKey::Name(name) => {
+                assert_eq!(name, c"owner\xff");
+                reverse_calls += 1;
+                (reverse_calls > 1).then(|| (1000, c"owner\xff".to_owned()))
+            }
+            _ => panic!("unexpected UID query"),
+        };
+        assert_eq!(resolve_user(1000, &mut lookup), None);
+        assert_eq!(
+            resolve_user(1000, &mut lookup),
+            Some(c"owner\xff".to_owned())
+        );
+        assert_eq!(reverse_calls, 2);
     }
 }
