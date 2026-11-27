@@ -214,7 +214,18 @@ struct Controller {
 struct ThemeResult {
     generation: u64,
     palette: Result<Palette>,
-    reset: Option<(ThemeConfig, Sender<Result<()>>)>,
+    config: ThemeConfig,
+    commit: Option<ThemeCommit>,
+}
+
+struct ThemeCommit {
+    action: ThemeCommitAction,
+    reply: Sender<Result<()>>,
+}
+
+enum ThemeCommitAction {
+    Save,
+    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1278,23 +1289,32 @@ impl Controller {
             while let Ok(ThemeResult {
                 generation,
                 palette,
-                reset,
+                config,
+                commit,
             }) = receiver.recv().await
             {
                 let Some(controller) = weak.upgrade() else {
                     break;
                 };
                 if !controller.theme_generation.accepts(generation) {
-                    if let Some((_, reply)) = reset {
-                        let _ = reply.try_send(Err(anyhow::anyhow!("theme reset superseded")));
+                    if let Some(commit) = commit {
+                        let _ = commit
+                            .reply
+                            .try_send(Err(anyhow::anyhow!("theme change superseded")));
                     }
                     continue;
                 }
                 controller.theme_pending.set(false);
                 let result = palette.and_then(|palette| {
-                    if let Some((base, _)) = &reset {
-                        theme::clear_override()?;
-                        *controller.theme_config.borrow_mut() = base.clone();
+                    if let Some(commit) = &commit {
+                        match commit.action {
+                            ThemeCommitAction::Save => theme::persist(&theme::ThemeOverride {
+                                source: config.source.clone(),
+                                mode: config.mode,
+                            })?,
+                            ThemeCommitAction::Reset => theme::clear_override()?,
+                        }
+                        *controller.theme_config.borrow_mut() = config;
                     }
                     // Publication is serialized with acceptance on the GTK
                     // thread; background workers must never export directly.
@@ -1314,8 +1334,8 @@ impl Controller {
                     warn!("theme update failed: {error:#}");
                     *controller.theme_last_error.borrow_mut() = Some(format!("{error:#}"));
                 }
-                if let Some((_, reply)) = reset {
-                    let _ = reply.try_send(result);
+                if let Some(commit) = commit {
+                    let _ = commit.reply.try_send(result);
                 }
             }
         });
@@ -1562,27 +1582,17 @@ impl Controller {
                 if let Some(mode) = mode {
                     theme_config.mode = mode;
                 }
-                if persist {
-                    theme::persist(&theme::ThemeOverride {
-                        source: theme_config.source.clone(),
-                        mode: theme_config.mode,
-                    })?;
-                }
-                *self.theme_config.borrow_mut() = theme_config.clone();
-                self.generate_theme(theme_config);
-                Ok(Response::ok("theme generation started"))
+                self.set_theme(theme_config, persist).await?;
+                Ok(Response::ok(if persist {
+                    "theme override saved"
+                } else {
+                    "theme generation started"
+                }))
             }
             IpcCommand::ThemeMode { mode, persist } => {
                 let mut theme_config = self.theme_config.borrow().clone();
                 theme_config.mode = mode;
-                if persist {
-                    theme::persist(&theme::ThemeOverride {
-                        source: theme_config.source.clone(),
-                        mode,
-                    })?;
-                }
-                *self.theme_config.borrow_mut() = theme_config.clone();
-                self.generate_theme(theme_config);
+                self.set_theme(theme_config, persist).await?;
                 Ok(Response::ok("theme mode updated"))
             }
             IpcCommand::ThemeCurrent => Ok(Response::with_data(
@@ -1591,9 +1601,7 @@ impl Controller {
             )),
             IpcCommand::ThemeReset => {
                 let base = AppConfig::load(&self.config_path)?.theme;
-                let (reply, result) = async_channel::bounded(1);
-                self.queue_theme(base, Some(reply));
-                result.recv().await??;
+                self.commit_theme(base, ThemeCommitAction::Reset).await?;
                 Ok(Response::ok("theme override reset"))
             }
         }
@@ -1829,11 +1837,27 @@ impl Controller {
         Ok(())
     }
 
+    async fn set_theme(&self, config: ThemeConfig, persist: bool) -> Result<()> {
+        if persist {
+            self.commit_theme(config, ThemeCommitAction::Save).await?;
+        } else {
+            *self.theme_config.borrow_mut() = config.clone();
+            self.generate_theme(config);
+        }
+        Ok(())
+    }
+
+    async fn commit_theme(&self, config: ThemeConfig, action: ThemeCommitAction) -> Result<()> {
+        let (reply, result) = async_channel::bounded(1);
+        self.queue_theme(config, Some(ThemeCommit { action, reply }));
+        result.recv().await?
+    }
+
     fn generate_theme(&self, config: ThemeConfig) {
         self.queue_theme(config, None);
     }
 
-    fn queue_theme(&self, config: ThemeConfig, reset: Option<Sender<Result<()>>>) {
+    fn queue_theme(&self, config: ThemeConfig, commit: Option<ThemeCommit>) {
         let requires_gtk_thread = matches!(config.engine, PaletteEngine::Gtk);
         let generation = self.theme_generation.next();
         self.theme_pending.set(true);
@@ -1844,7 +1868,8 @@ impl Controller {
             let _ = sender.send_blocking(ThemeResult {
                 generation,
                 palette,
-                reset: reset.map(|reply| (config, reply)),
+                config,
+                commit,
             });
         };
         if requires_gtk_thread {
@@ -2239,7 +2264,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated GTK and XDG state; run scripts/run-ui-regressions-gtk.py"]
-    fn theme_override_is_replaced_atomically_and_survives_invalid_reset() {
+    fn theme_override_save_and_reset_require_successful_generation() {
+        use crate::config::{ThemeMode, ThemeSource};
         use std::{fs, io::Read, os::unix::fs::PermissionsExt};
 
         let directory = isolated_theme_test_runtime().join("theme-reset-test");
@@ -2248,16 +2274,16 @@ mod tests {
         let override_path = config::state_dir().unwrap().join("theme.toml");
         assert!(!override_path.exists());
         let mut override_theme = theme::ThemeOverride {
-            source: crate::config::ThemeSource::Color {
+            source: ThemeSource::Color {
                 value: "#8aadf4".into(),
             },
-            mode: crate::config::ThemeMode::Dark,
+            mode: ThemeMode::Dark,
         };
         theme::persist(&override_theme).unwrap();
         fs::set_permissions(&override_path, fs::Permissions::from_mode(0o600)).unwrap();
         let original = fs::read_to_string(&override_path).unwrap();
         let mut reader = fs::File::open(&override_path).unwrap();
-        override_theme.mode = crate::config::ThemeMode::Light;
+        override_theme.mode = ThemeMode::Light;
         theme::persist(&override_theme).unwrap();
         let mode = fs::metadata(&override_path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -2308,6 +2334,28 @@ mod tests {
         }
         let active_palette = run(IpcCommand::ThemeCurrent);
         assert_eq!(active_palette.data.as_ref().unwrap()["source"], "#8aadf4");
+        let set_image = |source| IpcCommand::ThemeSet {
+            source,
+            mode: Some(ThemeMode::Light),
+            persist: true,
+        };
+        let save_mode = |mode| IpcCommand::ThemeMode {
+            mode,
+            persist: true,
+        };
+        let missing_image = ThemeSource::Image {
+            path: directory.join("missing.png"),
+        };
+        let response = run(set_image(missing_image.clone()));
+        assert!(!response.ok);
+        assert!(response.message.contains("failed to read theme image"));
+        assert_eq!(fs::read_to_string(&override_path).unwrap(), persisted);
+        assert_eq!(run(IpcCommand::ThemeCurrent), active_palette);
+        assert_eq!(
+            controller.theme_config.borrow().source,
+            override_theme.source
+        );
+
         fs::write(&config_path, "[theme\n").unwrap();
         let response = run(IpcCommand::ThemeReset);
         assert!(!response.ok);
@@ -2316,9 +2364,7 @@ mod tests {
         assert_eq!(run(IpcCommand::ThemeCurrent), active_palette);
 
         let mut base = AppConfig::default();
-        base.theme.source = crate::config::ThemeSource::Image {
-            path: directory.join("missing.png"),
-        };
+        base.theme.source = missing_image;
         fs::write(&config_path, toml::to_string(&base).unwrap()).unwrap();
         let response = run(IpcCommand::ThemeReset);
         assert!(!response.ok);
@@ -2333,26 +2379,63 @@ mod tests {
             assert!(futures_util::poll!(reset.as_mut()).is_pending());
             assert!(
                 controller
-                    .handle_command(IpcCommand::ThemeMode {
-                        mode: crate::config::ThemeMode::Dark,
-                        persist: true,
-                    })
+                    .handle_command(save_mode(ThemeMode::Dark))
                     .await
                     .ok
             );
             let response = reset.await;
-            assert_eq!(response, Response::error("theme reset superseded"));
+            assert_eq!(response, Response::error("theme change superseded"));
         });
         assert_eq!(
             theme::load_override().unwrap().unwrap().mode,
-            crate::config::ThemeMode::Dark
+            ThemeMode::Dark
         );
         assert!(run(IpcCommand::ThemeReset).ok);
         assert!(!override_path.exists());
+        let default_palette = run(IpcCommand::ThemeCurrent);
         assert_eq!(
-            run(IpcCommand::ThemeCurrent).data,
+            default_palette.data,
             Some(serde_json::to_value(palette).unwrap())
         );
+
+        fs::create_dir(&override_path).unwrap();
+        let response = run(save_mode(ThemeMode::Light));
+        assert!(!response.ok);
+        assert!(response.message.contains("failed to publish"));
+        assert_eq!(run(IpcCommand::ThemeCurrent), default_palette);
+        assert_eq!(controller.theme_config.borrow().mode, ThemeMode::Dark);
+        fs::remove_dir(&override_path).unwrap();
+
+        let wallpaper = directory.join("wallpaper.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([250, 35, 42]))
+            .save(&wallpaper)
+            .unwrap();
+        let image_source = ThemeSource::Image {
+            path: wallpaper.clone(),
+        };
+        assert!(run(set_image(image_source.clone())).ok);
+        assert_eq!(
+            theme::load_override().unwrap().unwrap().source,
+            image_source
+        );
+        assert_eq!(run(IpcCommand::ThemeCurrent).data.unwrap()["mode"], "light");
+        assert!(run(save_mode(ThemeMode::Dark)).ok);
+        let saved = fs::read_to_string(&override_path).unwrap();
+        let saved_palette = run(IpcCommand::ThemeCurrent);
+        assert_eq!(saved_palette.data.as_ref().unwrap()["mode"], "dark");
+        assert_eq!(
+            theme::load_override().unwrap().unwrap().mode,
+            ThemeMode::Dark
+        );
+
+        fs::remove_file(wallpaper).unwrap();
+        let response = run(save_mode(ThemeMode::Light));
+        assert!(!response.ok);
+        assert!(response.message.contains("failed to read theme image"));
+        assert_eq!(fs::read_to_string(&override_path).unwrap(), saved);
+        assert_eq!(run(IpcCommand::ThemeCurrent), saved_palette);
+        assert_eq!(controller.theme_config.borrow().mode, ThemeMode::Dark);
+        theme::clear_override().unwrap();
     }
 
     static TRAY_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
