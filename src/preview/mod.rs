@@ -21,6 +21,7 @@ use wait_timeout::ChildExt;
 
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_TEXT_LINES: usize = 5_000;
+const TEXT_PROBE_BYTES: usize = 8 * 1024;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const HIGHLIGHT_NAMES: &[&str] = &[
@@ -153,12 +154,18 @@ impl PreviewEngine {
             return self.load_text(&path, &file_metadata, Some(language));
         }
 
-        let mut probe = [0_u8; 8 * 1024];
-        let count = File::open(&path)
-            .and_then(|mut file| file.read(&mut probe))
+        // Look ahead just far enough to finish any code point split by the probe.
+        let mut probe = Vec::with_capacity(TEXT_PROBE_BYTES + 3);
+        File::open(&path)
+            .and_then(|file| {
+                file.take((TEXT_PROBE_BYTES + 3) as u64)
+                    .read_to_end(&mut probe)
+            })
             .map_err(|error| format!("cannot read preview: {error}"))?;
-        if count == 0
-            || (!probe[..count].contains(&0) && std::str::from_utf8(&probe[..count]).is_ok())
+        let probe_len = probe.len().min(TEXT_PROBE_BYTES);
+        if !probe[..probe_len].contains(&0)
+            && std::str::from_utf8(&probe)
+                .map_or_else(|error| error.valid_up_to() >= probe_len, |_| true)
         {
             return self.load_text(&path, &file_metadata, None);
         }
@@ -855,6 +862,29 @@ mod tests {
                 .contains(&("Language".into(), "Rust".into()))
         );
         assert!(preview.metadata.contains(&("Lines".into(), "3".into())));
+    }
+
+    #[test]
+    fn text_probe_accepts_only_valid_utf8_across_its_boundary() {
+        let path = temporary_path("unknown");
+        let mut engine = PreviewEngine::new();
+        for (suffix, is_text) in [
+            ("😀".as_bytes(), true),
+            (&[0xf0, 0x9f, 0x98][..], false),
+            (&[0xf0, b'a'][..], false),
+            (&[0xff, b'a'][..], false),
+            (b"\0a", false),
+        ] {
+            let mut bytes = vec![b'a'; TEXT_PROBE_BYTES - 1];
+            bytes.extend_from_slice(suffix);
+            fs::write(&path, bytes).unwrap();
+            let preview = engine.load(&path, (640, 480)).unwrap();
+            assert_eq!(
+                matches!(preview.content, PreviewContent::Text { .. }),
+                is_text
+            );
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
