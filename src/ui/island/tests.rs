@@ -13,6 +13,44 @@ use gtk::prelude::*;
 use gtk4_layer_shell::{Layer, LayerShell};
 use std::{cell::RefCell, rc::Rc};
 
+#[track_caller]
+fn wait_for_gtk(description: &str, ready: impl Fn() -> bool) {
+    if ready() {
+        return;
+    }
+    let context = gtk::glib::MainContext::default();
+    let timed_out = Rc::new(std::cell::Cell::new(false));
+    let flag = timed_out.clone();
+    let deadline =
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(4), move || {
+            flag.set(true)
+        });
+    while !ready() && !timed_out.get() {
+        context.iteration(true);
+    }
+    if !timed_out.get() {
+        deadline.remove();
+    }
+    assert!(ready(), "timed out waiting for {description}");
+}
+
+#[track_caller]
+fn wait_for_view(island: &IslandWindow) {
+    let view = island.current_view.get();
+    let generation = island.view_animation_generation.get();
+    wait_for_gtk(
+        &format!("{view:?} transition (generation {generation})"),
+        || !island.view_transition_active.get(),
+    );
+}
+
+fn wait_for_island_layout(island: &IslandWindow) {
+    let clock = island.fixed.frame_clock().expect("mapped island");
+    let frame = clock.frame_counter();
+    island.fixed.queue_draw();
+    wait_for_gtk("island paint", || clock.frame_counter() > frame);
+}
+
 fn assert_outside_dismiss_idle(island: &IslandWindow) {
     assert_eq!(island.current_view.get(), View::Compact);
     assert!(!island.search_open.get());
@@ -610,16 +648,16 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                             island.open();
                         }
                         island.set_pointer_in_hover_region(true);
-                        pump(600);
+                        wait_for_view(&island);
                         assert!(island.island_hovered.get());
                         island.open_search();
-                        pump(600);
+                        wait_for_view(&island);
                         assert_eq!(island.current_view.get(), View::Search);
                         assert!(island.island_hovered.get());
                         // Production catcher callback/lifecycle; native fixture
                         // separately validates real exclusive pointer delivery.
                         island.test_emit_dismiss_click();
-                        pump(600);
+                        wait_for_view(&island);
                         assert_outside_dismiss_idle(&island);
                     }
                 }
@@ -627,7 +665,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                 continue;
             }
             island.open();
-            pump(600);
+            wait_for_view(&island);
             let header = &island.dashboard_sections[0];
             let header_parent = header.content.parent();
             let assert_shared_chrome = |view| {
@@ -677,7 +715,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
             island.dashboard_tab.emit_clicked();
             assert_eq!(island.current_view.get(), View::Dashboard);
             island.open_search();
-            pump(600);
+            wait_for_view(&island);
             if presentation == LauncherPresentation::Integrated {
                 assert_eq!(island.current_view.get(), View::Search);
                 assert_eq!(island.compact.opacity(), 0.0);
@@ -689,7 +727,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
             }
             // Integrated launcher return restores its reparented pill on the
             // scheduler/frame clock, independently of page animation settings.
-            pump(600);
+            wait_for_view(&island);
             assert_shared_chrome(View::Dashboard);
             island.open_weather();
             assert!(island.weather_tab.is_active());
@@ -731,18 +769,18 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                     })
                     .collect(),
             }));
-            pump(600);
+            wait_for_view(&island);
             assert_shared_chrome(View::Weather);
             // Direct launcher -> Weather must restore the pill too, without
             // relying on Dashboard having restored it first.
             island.open_search();
-            pump(600);
+            wait_for_view(&island);
             island.open_weather();
             assert!(island.weather_tab.is_active());
             if !animated {
                 assert_shared_chrome(View::Weather);
             }
-            pump(600);
+            wait_for_view(&island);
             assert_shared_chrome(View::Weather);
             // Reverse both launcher and page transitions before they settle;
             // stale generations must not finalize an older page afterward.
@@ -756,7 +794,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
             pump(80);
             island.open_weather();
             assert!(island.weather_tab.is_active());
-            pump(600);
+            wait_for_view(&island);
             assert_shared_chrome(View::Weather);
             assert!(!island.view_transition_active.get());
             assert_eq!(header.content.parent(), header_parent);
@@ -820,7 +858,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                         island.open_weather();
                         assert!(island.weather_scroll.is_visible());
                         assert!(!island.hardware.root.is_visible());
-                        pump(600);
+                        wait_for_view(&island);
                         assert_eq!(island.weather.opacity(), 1.0);
                         assert!(island.weather.can_target());
                         island.set_pointer_in_hover_region(false);
@@ -828,7 +866,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                         pump(80);
                         assert_outgoing();
                     }
-                    pump(600);
+                    wait_for_view(&island);
                     assert!(!island.weather_body_active.get());
                     assert!(!island.weather_scroll.is_visible());
                     assert!(!island.weather_scroll.can_target());
@@ -841,7 +879,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                     );
                     island.open_weather();
                     assert!(island.weather_tab.is_active());
-                    pump(600);
+                    wait_for_view(&island);
                 }
                 // The Dashboard segment has the same outgoing-body ownership. A
                 // second logical target change must not discard that body.
@@ -854,13 +892,13 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                     island.close();
                     assert_outgoing();
                     island.open_weather();
-                    pump(600);
+                    wait_for_view(&island);
                     assert!(island.weather.can_target());
                     island.open();
                     pump(80);
                     assert_outgoing();
                 }
-                pump(600);
+                wait_for_view(&island);
                 assert!(island.hardware.root.is_visible());
                 assert!(!island.weather_scroll.is_visible());
                 assert!(!island.weather_scroll.can_target());
@@ -875,12 +913,15 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                 pump(20);
                 continue;
             }
+            wait_for_island_layout(&island);
             let header_bounds = header.content.compute_bounds(&island.fixed).unwrap();
             let forecast_bounds = island.weather_scroll.compute_bounds(&island.fixed).unwrap();
             let pill_bounds = island.compact.compute_bounds(&island.fixed).unwrap();
             assert!(
                 forecast_bounds.y() >= header_bounds.y() + header_bounds.height(),
-                "forecast overlaps dashboard actions at {scale}"
+                "forecast overlaps dashboard actions at {scale}: forecast={forecast_bounds:?} header={header_bounds:?} viewport={:?} geometry={:?}",
+                header.viewport.compute_bounds(&island.fixed),
+                island.geometry.get(),
             );
             assert!(
                 header_bounds.y() >= pill_bounds.y() + pill_bounds.height(),
@@ -899,11 +940,19 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                 .unwrap()
                 .set_height_request(island.metrics.monitor_height);
             island.reconcile_view();
-            pump(600);
+            wait_for_view(&island);
+            wait_for_island_layout(&island);
             let adjustment = island.weather_scroll.vadjustment();
-            assert!(adjustment.upper() > adjustment.page_size());
+            assert!(
+                adjustment.upper() > adjustment.page_size(),
+                "forecast scroll upper={} page={} geometry={:?} scroll={:?}",
+                adjustment.upper(),
+                adjustment.page_size(),
+                island.geometry.get(),
+                island.weather_scroll.compute_bounds(&island.fixed),
+            );
             adjustment.set_value(adjustment.upper() - adjustment.page_size());
-            pump(40);
+            wait_for_island_layout(&island);
             assert_eq!(
                 header.content.compute_bounds(&island.fixed).unwrap().y(),
                 header_bounds.y()
@@ -934,7 +983,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
                         ]
                     ))
             );
-            pump(600);
+            wait_for_view(&island);
             assert_eq!(island.current_view.get(), View::Dashboard);
             assert!(island.hardware.root.is_visible());
             assert!(!island.weather_scroll.is_visible());
@@ -942,7 +991,7 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
             pump(80);
             // The persistent pill still dismisses without a header Exit.
             island.toggle();
-            pump(600);
+            wait_for_view(&island);
             assert_eq!(island.current_view.get(), View::Compact);
             assert!(!island.weather_scroll.is_visible());
             island.destroy();
@@ -2213,7 +2262,13 @@ fn circle_integration_real_widgets_and_callbacks() {
     island.relayout_circles();
     assert_eq!(media_host.frame(), reversing_frame);
     assert_eq!(artwork.compute_bounds(media_host.widget()), reversing_art);
-    pump(std::time::Duration::from_millis(450));
+    wait_for_gtk("media circle reversal", || {
+        !island.circle_animation_active()
+    });
+    assert_eq!(
+        media_host.frame().unwrap().rect.width,
+        super::media_circle::EXPANDED_SIZE.width
+    );
     assert_eq!(
         artwork.compute_bounds(media_host.widget()),
         Some(expanded_art)
@@ -2339,7 +2394,9 @@ fn circle_integration_real_widgets_and_callbacks() {
         host.dispatch(super::circle::Event::Pointer(true));
         fixture.relayout_circles();
         assert_eq!(host.frame(), Some(reversing));
-        pump(std::time::Duration::from_millis(450));
+        wait_for_gtk("tray circle reversal", || {
+            !fixture.circle_animation_active()
+        });
         assert_eq!(host.frame(), Some(expanded));
         host.dispatch(super::circle::Event::Pointer(false));
         fixture.relayout_circles();
@@ -2850,7 +2907,7 @@ fn media_selection_promotes_requested_player_without_changing_status() {
 #[ignore = "requires the project-local Broadway GTK runner"]
 fn persistent_header_peek_open_geometry_input_and_reversal() {
     use crate::state::{HardwareSnapshot, SystemSnapshot};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     gtk::init().expect("Broadway GTK display");
     let _styles = crate::ui::install_styles(&crate::theme::generate_gtk());
@@ -2899,12 +2956,6 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
             gtk::glib::MainContext::default().iteration(false);
         }
     };
-    let await_allocation = |ready: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !ready() && Instant::now() < deadline {
-            pump(Duration::from_millis(16));
-        }
-    };
 
     // Disabled motion still resolves the date, hardware panel, and input
     // regions synchronously. Use the same scale as the user's live shell.
@@ -2924,7 +2975,7 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
             false,
         );
         app.activate();
-        pump(Duration::from_millis(40));
+        wait_for_island_layout(&island);
         island.update_system(&SystemSnapshot {
             battery: Some(crate::state::BatteryState {
                 percent: 63,
@@ -2967,7 +3018,7 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         };
         island.update_phones(&[phone.clone()]);
         assert!(island.geometry.get().height > empty_peek_height);
-        pump(Duration::from_millis(80));
+        wait_for_island_layout(&island);
         let phone_row = island.hardware.phones.root.first_child().unwrap();
         let ring = phone_row
             .last_child()
@@ -2990,7 +3041,13 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         let bounds = phone_row.compute_bounds(&island.panel_scroll).unwrap();
         assert!(
             bounds.y() + bounds.height() <= island.panel_scroll.height() as f32 + 2.0,
-            "phone row must fit inside the hover preview"
+            "phone row must fit inside the hover preview: scale={scale} bounds={bounds:?} panel={} shell={} geometry={:?} dashboard={:?} adjustment={}/{}",
+            island.panel_scroll.height(),
+            island.surface_shell.height(),
+            island.geometry.get(),
+            island.dashboard.compute_bounds(&island.panel_scroll),
+            island.panel_scroll.vadjustment().upper(),
+            island.panel_scroll.vadjustment().page_size(),
         );
         capture_island_fixture(&island, "phone-peek");
         phone.reachable = false;
@@ -3039,11 +3096,9 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         let circle_rest = island.central_circle_rect();
         assert_eq!(circle_rest.y, 0.0);
         assert_eq!(circle_rest.height, f64::from(island.metrics.compact_height));
-        pump(Duration::from_millis(40));
-
         island.open();
         assert_eq!(island.current_view.get(), View::Dashboard);
-        pump(Duration::from_millis(40));
+        wait_for_island_layout(&island);
         assert!(island.compact.is_visible() && island.compact.can_target());
         assert!(island.dashboard.is_visible() && island.dashboard.can_target());
         assert!(island.hardware.phones.root.is_drawable());
@@ -3120,7 +3175,7 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
             .downcast::<gtk::Window>()
             .unwrap();
         fixture_window.present();
-        await_allocation(&|| (f64::from(island.compact.width()) - open_width).abs() <= 4.0);
+        wait_for_island_layout(&island);
         assert_eq!(island.current_view.get(), View::Dashboard);
         assert!(
             (f64::from(island.compact.width()) - open_width).abs() <= 6.0,
@@ -3133,7 +3188,7 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         );
         let scroll = island.notification_scroll.vadjustment();
         scroll.set_value(scroll.upper());
-        pump(Duration::from_millis(40));
+        wait_for_island_layout(&island);
         let last = island
             .notification_list
             .last_child()
@@ -3143,7 +3198,8 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
             .expect("notification allocation");
         assert!(
             bounds.y() + bounds.height() <= island.notification_scroll.height() as f32 + 2.0,
-            "last notification must be reachable inside its own scroller"
+            "last notification must be reachable inside its own scroller: bounds={bounds:?}, height={}",
+            island.notification_scroll.height(),
         );
         let history: Vec<_> = (0..8).map(|id| crate::state::Notification {
             id,
@@ -3197,13 +3253,15 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
                 "notification lost {expected:?}"
             );
         }
-        pump(Duration::from_millis(150));
+        wait_for_island_layout(&island);
         capture_island_fixture(&island, "notifications");
 
         island.update_notification_history(&history);
         fixture_window.present();
         let scroll = island.notification_scroll.vadjustment();
-        await_allocation(&|| scroll.upper() > scroll.page_size());
+        wait_for_gtk("scrollable notification history", || {
+            scroll.upper() > scroll.page_size()
+        });
         assert!(
             scroll.upper() > scroll.page_size(),
             "long history must scroll locally: scale={scale} upper={} page={} geometry={:?} panel={} dashboard={} list={} visible={}",
@@ -3241,7 +3299,7 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         }
         scroll.set_value(scroll.upper());
         let last = island.notification_list.last_child().unwrap();
-        await_allocation(&|| {
+        wait_for_gtk("last notification allocation", || {
             last.compute_bounds(&island.notification_scroll)
                 .is_some_and(|bounds| {
                     bounds.y() + bounds.height() <= island.notification_scroll.height() as f32 + 4.0
@@ -3260,7 +3318,9 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         assert_eq!(header.compute_bounds(&island.fixed).unwrap(), header_before);
         let capped_height = island.geometry.get().height;
         island.update_notification_history(&[]);
-        await_allocation(&|| island.notification_scroll.vadjustment().value() == 0.0);
+        wait_for_gtk("empty notification scroll reset", || {
+            island.notification_scroll.vadjustment().value() == 0.0
+        });
         assert!(
             island.geometry.get().height < capped_height,
             "empty history should shrink the dashboard rather than reserve the cap"
@@ -3286,7 +3346,9 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         island.resize_compact();
         island.reconcile_pill_geometry();
         fixture_window.present();
-        await_allocation(&|| (island.compact.width() - island.compact_width.get()).abs() <= 4);
+        wait_for_gtk("idle compact header allocation", || {
+            (island.compact.width() - island.compact_width.get()).abs() <= 4
+        });
         let battery = island
             .compact_battery
             .compute_bounds(&island.compact)
@@ -3313,7 +3375,10 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         actions,
         true,
     );
-    pump(Duration::from_millis(520));
+    wait_for_gtk("resting pill transition", || {
+        animated.pill_animation_target.get().is_none()
+    });
+    wait_for_island_layout(&animated);
     let resting = animated.geometry.get();
     // The compositor may scale the entire layer surface while negotiating a
     // resize. GTK-only geometry checks miss that squash/stretch, so sample the
@@ -3338,7 +3403,9 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
     );
     assert!(animated.compact_date.is_visible());
     assert_eq!(animated.compact_date.opacity(), 0.0);
-    await_allocation(&|| animated.geometry.get().height > resting.height + 1.0);
+    wait_for_gtk("hover expansion", || {
+        animated.geometry.get().height > resting.height + 1.0
+    });
     pump(Duration::from_millis(150));
     let date_midway = animated.compact_date.opacity();
     assert!(
@@ -3546,6 +3613,16 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         sizes.iter().all(|size| *size == native_size),
         "native canvas resized during animation: resting={native_size:?}, frames={sizes:?}"
     );
+    // A compositor can stop ticking an unmapped island. Dismissal must still
+    // release its outgoing body and input ownership at the transition end.
+    animated.set_pointer_in_hover_region(false);
+    animated.open_weather();
+    animated.update_shell_config(&animated_config.shell, true);
+    animated.close();
+    assert!(animated.view_transition_active.get());
+    native.set_visible(false);
+    wait_for_view(&animated);
+    assert_outside_dismiss_idle(&animated);
     animated.destroy();
 }
 

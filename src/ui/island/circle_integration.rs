@@ -711,7 +711,7 @@ impl IslandWindow {
             .is_some()
     }
 
-    fn circle_animation_active(&self) -> bool {
+    pub(super) fn circle_animation_active(&self) -> bool {
         self.circles
             .borrow()
             .as_ref()
