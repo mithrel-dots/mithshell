@@ -785,8 +785,17 @@ per connection. Both sides use fixed frame limits (including the newline):
 64 KiB per request and 1 MiB per response. An oversized CLI request fails
 locally. If daemon output would exceed the response limit, the daemon sends
 an explicit error and no partial data. The daemon handles up to 16 clients
-at once, each with five seconds from acceptance through the reply. The CLI
-has five seconds for the exchange, including connecting.
+at once. The CLI and daemon verify that the other endpoint has their same
+effective user ID before exchanging messages.
+
+The CLI's five-second deadline starts before connecting. On the same host,
+the daemon honors that deadline or its own five-second limit from accepting
+the connection, whichever comes first. Before dispatching any command, the
+daemon drops expired requests and requests whose peer has already disconnected.
+A timeout does not cancel a command that has started. Older clients omit the
+deadline, so the daemon uses its acceptance deadline and still checks for
+disconnects. Older daemons ignore the additional deadline field and do not
+provide the same protection against dispatch after a client timeout.
 
 ```sh
 mithshell toggle --monitor focused

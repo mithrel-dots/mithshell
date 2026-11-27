@@ -658,19 +658,15 @@ impl Controller {
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             while let Ok(incoming) = receiver.recv().await {
-                // A reset waiting for palette generation must not block newer requests.
+                // Waiting for a palette must not block other requests.
                 let weak = weak.clone();
                 glib::MainContext::default().spawn_local(async move {
-                    if incoming.respond_to.is_closed() {
-                        return;
-                    }
-                    let response = match weak.upgrade() {
-                        Some(controller) => {
-                            controller.handle_command(incoming.request.command).await
-                        }
-                        None => Response::error("daemon is shutting down"),
-                    };
-                    let _ = incoming.respond_to.try_send(response);
+                    incoming
+                        .dispatch(async |command| match weak.upgrade() {
+                            Some(controller) => controller.handle_command(command).await,
+                            None => Response::error("daemon is shutting down"),
+                        })
+                        .await;
                 });
             }
         });

@@ -2,17 +2,24 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
     thread,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
-use gtk::gio::{
-    self,
-    prelude::{SocketExt, UnixSocketAddressExt},
+use gtk::{
+    gio::{
+        self,
+        prelude::{SocketExt, UnixSocketAddressExt},
+    },
+    glib,
 };
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
@@ -21,7 +28,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     runtime::Builder,
     task::JoinSet,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{Instant, sleep, timeout_at},
 };
 
 use crate::config::{ThemeMode, ThemeSource};
@@ -36,6 +43,14 @@ const IPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Request {
     pub version: u8,
     pub command: IpcCommand,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireRequest<T> {
+    #[serde(flatten)]
+    request: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_monotonic_us: Option<i64>,
 }
 
 impl Request {
@@ -131,8 +146,40 @@ pub struct Response {
 
 #[derive(Debug)]
 pub struct IncomingRequest {
-    pub request: Request,
-    pub respond_to: Sender<Response>,
+    request: Request,
+    respond_to: Sender<Response>,
+    deadline: Instant,
+    client_deadline_us: Option<i64>,
+    peer: Weak<OwnedFd>,
+}
+
+impl IncomingRequest {
+    pub(crate) async fn dispatch(self, handle: impl AsyncFnOnce(IpcCommand) -> Response) {
+        if self.respond_to.is_closed()
+            || !self
+                .peer
+                .upgrade()
+                .is_some_and(|peer| peer_is_connected(&peer))
+            || Instant::now() >= self.deadline
+            || self
+                .client_deadline_us
+                .is_some_and(|deadline| glib::monotonic_time() >= deadline)
+        {
+            return;
+        }
+        let _ = self.respond_to.try_send(handle(self.request.command).await);
+    }
+}
+
+fn peer_is_connected(peer: &OwnedFd) -> bool {
+    let mut status = libc::pollfd {
+        fd: peer.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // A full close reports HUP even without requested events; a write half-close does not.
+    // SAFETY: status is a single writable pollfd holding a live fd, and poll never waits.
+    (unsafe { libc::poll(&mut status, 1, 0) }) == 0
 }
 
 impl Response {
@@ -162,17 +209,23 @@ impl Response {
 }
 
 pub fn send(socket_path: &Path, request: &Request) -> Result<Response> {
+    let request = WireRequest {
+        request,
+        deadline_monotonic_us: Some(glib::monotonic_time() + IPC_TIMEOUT.as_micros() as i64),
+    };
+    let deadline = Instant::now() + IPC_TIMEOUT;
     Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            timeout(IPC_TIMEOUT, async {
-                let data = encode_frame(request, MAX_REQUEST_BYTES)?.with_context(|| {
+            timeout_at(deadline, async {
+                let data = encode_frame(&request, MAX_REQUEST_BYTES)?.with_context(|| {
                     format!("IPC request exceeds the {MAX_REQUEST_BYTES}-byte frame limit")
                 })?;
                 let mut stream = UnixStream::connect(socket_path)
                     .await
                     .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
+                verify_peer_is_this_user(&stream).context("rejected IPC server")?;
                 stream
                     .write_all(&data)
                     .await
@@ -288,19 +341,36 @@ async fn handle_connection(
     sender: Sender<IncomingRequest>,
     deadline: Instant,
 ) -> Result<()> {
+    verify_peer_is_this_user(&stream).context("rejected IPC connection")?;
+    let line = timeout_at(deadline, read_frame(&mut stream, MAX_REQUEST_BYTES))
+        .await
+        .context("IPC exchange timed out")?
+        .context("failed to read IPC request")?;
+    let WireRequest {
+        request,
+        deadline_monotonic_us,
+    } = serde_json::from_slice::<WireRequest<Request>>(&line)
+        .context("failed to decode IPC request")?;
+    let now = Instant::now();
+    let deadline = deadline_monotonic_us.map_or(deadline, |client_deadline| {
+        let remaining = client_deadline
+            .saturating_sub(glib::monotonic_time())
+            .max(0) as u64;
+        deadline.min(now + Duration::from_micros(remaining).min(IPC_TIMEOUT))
+    });
+    ensure!(now < deadline, "IPC exchange timed out");
+
     timeout_at(deadline, async {
-        verify_peer_is_this_user(&stream).context("rejected IPC connection")?;
-        let line = read_frame(&mut stream, MAX_REQUEST_BYTES)
-            .await
-            .context("failed to read IPC request")?;
-        let request: Request =
-            serde_json::from_slice(&line).context("failed to decode IPC request")?;
         let response = if request.version == PROTOCOL_VERSION {
             let (respond_to, responses) = async_channel::bounded(1);
+            let peer = Arc::new(stream.as_fd().try_clone_to_owned()?);
             sender
                 .send(IncomingRequest {
                     request,
                     respond_to,
+                    deadline,
+                    client_deadline_us: deadline_monotonic_us,
+                    peer: Arc::downgrade(&peer),
                 })
                 .await
                 .context("GTK command loop is not running")?;
@@ -483,7 +553,7 @@ pub fn socket_path(override_path: Option<PathBuf>) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -644,6 +714,31 @@ mod tests {
         assert!(encode_frame(&"x\n", 5).unwrap().is_none());
     }
 
+    #[test]
+    fn request_deadline_is_compatible_with_legacy_json() {
+        let request = Request::new(IpcCommand::Unlock);
+        let legacy = serde_json::to_vec(&request).unwrap();
+        let decoded = serde_json::from_slice::<WireRequest<Request>>(&legacy).unwrap();
+        assert_eq!(decoded.request, request);
+        assert_eq!(decoded.deadline_monotonic_us, None);
+
+        let wire = WireRequest {
+            request: &request,
+            deadline_monotonic_us: Some(123),
+        };
+        let encoded = serde_json::to_vec(&wire).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Request>(&encoded).unwrap(),
+            request
+        );
+        assert_eq!(
+            serde_json::from_slice::<WireRequest<Request>>(&encoded)
+                .unwrap()
+                .deadline_monotonic_us,
+            Some(123)
+        );
+    }
+
     #[tokio::test]
     async fn requires_a_newline_within_the_frame_limit() {
         for (bytes, expected_error) in [
@@ -682,11 +777,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(incoming.request, Request::new(IpcCommand::Status));
         incoming
-            .respond_to
-            .try_send(Response::ok("running"))
-            .unwrap();
+            .dispatch(async |command| {
+                assert_eq!(command, IpcCommand::Status);
+                Response::ok("running")
+            })
+            .await;
         assert_eq!(cli.await.unwrap().unwrap(), Response::ok("running"));
 
         let cli = tokio::task::spawn_blocking(move || {
@@ -700,12 +796,13 @@ mod tests {
             .unwrap()
             .unwrap();
         incoming
-            .respond_to
-            .try_send(Response::with_data(
-                "running",
-                serde_json::Value::String("x".repeat(MAX_RESPONSE_BYTES)),
-            ))
-            .unwrap();
+            .dispatch(async |_| {
+                Response::with_data(
+                    "running",
+                    serde_json::Value::String("x".repeat(MAX_RESPONSE_BYTES)),
+                )
+            })
+            .await;
         assert_eq!(
             cli.await.unwrap().unwrap_err().to_string(),
             format!("IPC response exceeds the {MAX_RESPONSE_BYTES}-byte frame limit"),
@@ -713,6 +810,93 @@ mod tests {
         assert!(commands.is_empty());
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_expired_unlock_even_with_a_live_peer_and_response_channel() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        let peer = Arc::new(server.as_fd().try_clone_to_owned().unwrap());
+        for (deadline, client_deadline_us) in [
+            (Instant::now(), None),
+            (Instant::now() + IPC_TIMEOUT, Some(glib::monotonic_time())),
+        ] {
+            let (respond_to, response) = async_channel::bounded(1);
+            let incoming = IncomingRequest {
+                request: Request::new(IpcCommand::Unlock),
+                respond_to,
+                deadline,
+                client_deadline_us,
+                peer: Arc::downgrade(&peer),
+            };
+            assert!(!incoming.respond_to.is_closed() && peer_is_connected(&peer));
+            incoming
+                .dispatch(async |_| panic!("expired request reached the command handler"))
+                .await;
+            assert!(response.recv().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn client_deadline_can_expire_before_server_acceptance() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (sender, commands) = async_channel::bounded(1);
+        let wire = WireRequest {
+            request: Request::new(IpcCommand::Unlock),
+            deadline_monotonic_us: Some(glib::monotonic_time()),
+        };
+        let request = encode_frame(&wire, MAX_REQUEST_BYTES).unwrap().unwrap();
+        client.write_all(&request).await.unwrap();
+        let err = handle_connection(server, sender, Instant::now() + IPC_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "IPC exchange timed out");
+        assert!(commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_unlock_dispatch_checks_whether_the_queued_peer_is_still_connected() {
+        for abandoned in [true, false] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (sender, commands) = async_channel::bounded(1);
+            let request = encode_frame(&Request::new(IpcCommand::Unlock), MAX_REQUEST_BYTES)
+                .unwrap()
+                .unwrap();
+            client.write_all(&request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let deadline = Instant::now() + IPC_TIMEOUT;
+            let exchange = tokio::spawn(handle_connection(server, sender, deadline));
+            let incoming = timeout_at(deadline, commands.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let client = if abandoned {
+                drop(client);
+                None
+            } else {
+                Some(client)
+            };
+
+            assert!(!incoming.respond_to.is_closed());
+            let mut dispatched = false;
+            incoming
+                .dispatch(async |command| {
+                    assert_eq!(command, IpcCommand::Unlock);
+                    dispatched = true;
+                    Response::ok("fake handler")
+                })
+                .await;
+            assert_eq!(dispatched, !abandoned);
+            if let Some(mut client) = client {
+                let reply = read_frame(&mut client, MAX_RESPONSE_BYTES).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Response>(&reply).unwrap(),
+                    Response::ok("fake handler")
+                );
+                assert!(exchange.await.unwrap().is_ok());
+            } else {
+                assert!(exchange.await.unwrap().is_err());
+            }
+        }
     }
 
     #[tokio::test]
