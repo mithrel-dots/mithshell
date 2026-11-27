@@ -865,7 +865,8 @@ runner, and builds the release binary. A failing GTK regression fails the check.
 
 In addition to the Rust build tools and `just`, the release check requires
 Python 3.10+, `gtk4-broadwayd`, `chromium`, `dbus-run-session`, and `dbus-daemon`
-on `PATH`. On Arch Linux, these come from `python`, `gtk4`, `chromium`, and
+on `PATH`, plus a readable `/proc/net/tcp` to verify the Broadway renderer
+connection. On Arch Linux, the tools come from `python`, `gtk4`, `chromium`, and
 `dbus`. Cargo dependencies must already be cached for the Broadway runner's
 offline build. The native Wayland regression has its own runner,
 `scripts/run-outside-dismiss-hyprland.py`.
