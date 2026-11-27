@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
     thread,
@@ -57,60 +57,110 @@ fn monitor_has_fullscreen_client(monitor: &HyprlandMonitor, clients: &[HyprlandC
 
 pub fn start_listener(sender: Sender<HyprlandUpdate>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        loop {
-            match snapshot() {
-                Ok(snapshot) => {
-                    let _ = sender.send_blocking(HyprlandUpdate::Snapshot(snapshot));
+        while !sender.is_closed() {
+            let result = connect_events().and_then(|stream| {
+                run_events(
+                    stream,
+                    || {
+                        let snapshot = snapshot().context("failed to refresh Hyprland snapshot")?;
+                        let _ = sender.send_blocking(HyprlandUpdate::Snapshot(snapshot));
+                        Ok(())
+                    },
+                    || sender.is_closed(),
+                )
+            });
+            if sender.is_closed() {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    warn!("Hyprland event socket disconnected; reconnecting");
+                    thread::sleep(Duration::from_secs(1));
                 }
                 Err(error) => {
-                    let _ = sender.send_blocking(HyprlandUpdate::Unavailable(error.to_string()));
+                    if sender
+                        .send_blocking(HyprlandUpdate::Unavailable(format!("{error:#}")))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(2));
                 }
             }
-
-            let event_path = match socket_path(".socket2.sock") {
-                Ok(path) => path,
-                Err(error) => {
-                    let _ = sender.send_blocking(HyprlandUpdate::Unavailable(error.to_string()));
-                    thread::sleep(Duration::from_secs(2));
-                    continue;
-                }
-            };
-
-            let stream = match UnixStream::connect(&event_path) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    warn!("failed to connect to {}: {error}", event_path.display());
-                    thread::sleep(Duration::from_secs(2));
-                    continue;
-                }
-            };
-
-            debug!("listening for Hyprland events on {}", event_path.display());
-            let mut lines = BufReader::new(stream).lines();
-            while let Some(Ok(line)) = lines.next() {
-                if !refreshing_event(&line) {
-                    continue;
-                }
-                match snapshot() {
-                    Ok(snapshot) => {
-                        if sender
-                            .send_blocking(HyprlandUpdate::Snapshot(snapshot))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        let _ =
-                            sender.send_blocking(HyprlandUpdate::Unavailable(error.to_string()));
-                    }
-                }
-            }
-
-            warn!("Hyprland event socket disconnected; reconnecting");
-            thread::sleep(Duration::from_secs(1));
         }
     })
+}
+
+fn connect_events() -> Result<UnixStream> {
+    let path = socket_path(".socket2.sock")?;
+    let stream = UnixStream::connect(&path)
+        .with_context(|| format!("failed to connect to {}", path.display()))?;
+    debug!("listening for Hyprland events on {}", path.display());
+    Ok(stream)
+}
+
+const MAX_BURST_EVENTS: usize = 256;
+
+fn run_events(
+    stream: UnixStream,
+    mut refresh: impl FnMut() -> Result<()>,
+    closed: impl Fn() -> bool,
+) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut events = BufReader::new(stream);
+    let mut line = Vec::new();
+    // Subscribe first so changes during the initial snapshot remain queued.
+    if closed() {
+        return Ok(());
+    }
+    refresh()?;
+    while !closed() {
+        match events.read_until(b'\n', &mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error).context("failed to read Hyprland events"),
+        }
+        if !line.ends_with(b"\n") || !refreshing_event(&line) {
+            line.clear();
+            continue;
+        }
+        line.clear();
+
+        events.get_ref().set_nonblocking(true)?;
+        let pending = drain_pending_events(&mut events, &mut line);
+        // Publish even if the drain hit EOF. Events arriving during refresh stay queued.
+        refresh()?;
+        if !pending.context("failed to drain Hyprland events")? {
+            return Ok(());
+        }
+        events.get_ref().set_nonblocking(false)?;
+    }
+    Ok(())
+}
+
+fn drain_pending_events(
+    events: &mut BufReader<UnixStream>,
+    line: &mut Vec<u8>,
+) -> io::Result<bool> {
+    // Bound each drain so even a continuously busy socket gets regular snapshots.
+    for _ in 1..MAX_BURST_EVENTS {
+        match events.read_until(b'\n', line) {
+            Ok(0) => return Ok(false),
+            Ok(_) => line.clear(),
+            // read_until retains any partial event for the next blocking read.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 pub fn switch_workspace(monitor: &str, workspace: i64) -> Result<()> {
@@ -173,23 +223,26 @@ fn socket_path(socket_name: &str) -> Result<PathBuf> {
         .join(socket_name))
 }
 
-fn refreshing_event(line: &str) -> bool {
-    const EVENTS: &[&str] = &[
-        "workspace>>",
-        "workspacev2>>",
-        "focusedmon>>",
-        "focusedmonv2>>",
-        "activespecial>>",
-        "activewindow>>",
-        "activewindowv2>>",
-        "openwindow>>",
-        "closewindow>>",
-        "movewindow>>",
-        "movewindowv2>>",
-        "fullscreen>>",
-        "createworkspace>>",
-        "destroyworkspace>>",
-        "configreloaded>>",
+fn refreshing_event(line: &[u8]) -> bool {
+    const EVENTS: &[&[u8]] = &[
+        b"workspace>>",
+        b"workspacev2>>",
+        b"focusedmon>>",
+        b"focusedmonv2>>",
+        b"activespecial>>",
+        b"activespecialv2>>",
+        b"activewindow>>",
+        b"activewindowv2>>",
+        b"openwindow>>",
+        b"closewindow>>",
+        b"movewindow>>",
+        b"movewindowv2>>",
+        b"fullscreen>>",
+        b"createworkspace>>",
+        b"createworkspacev2>>",
+        b"destroyworkspace>>",
+        b"destroyworkspacev2>>",
+        b"configreloaded>>",
     ];
     EVENTS.iter().any(|event| line.starts_with(event))
 }
@@ -197,14 +250,71 @@ fn refreshing_event(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn ignores_pointer_and_layout_events() {
-        assert!(refreshing_event("workspacev2>>3,3"));
-        assert!(refreshing_event("activewindow>>kitty,shell"));
-        assert!(refreshing_event("activespecial>>special:magic,DP-1"));
-        assert!(refreshing_event("fullscreen>>1"));
-        assert!(!refreshing_event("mousemove>>300,200"));
+        assert!(refreshing_event(b"workspacev2>>3,3"));
+        assert!(refreshing_event(b"activewindow>>kitty,shell"));
+        assert!(refreshing_event(b"activespecial>>special:magic,DP-1"));
+        assert!(refreshing_event(b"activespecialv2>>-99,special:magic,DP-1"));
+        assert!(refreshing_event(b"createworkspacev2>>3,3"));
+        assert!(refreshing_event(b"fullscreen>>1"));
+        assert!(!refreshing_event(b"mousemove>>300,200"));
+    }
+
+    #[test]
+    fn coalesces_queued_events_and_preserves_new_events_through_disconnect() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let mut peer = Some(peer);
+        let mut snapshots = 0;
+        let reads = Cell::new(0);
+        run_events(
+            stream,
+            || {
+                snapshots += 1;
+                match snapshots {
+                    1 => peer
+                        .as_mut()
+                        .unwrap()
+                        .write_all(b"workspace>>3\nworkspacev2>>3,3\nmousemove>>1,2\ndestroywork")
+                        .unwrap(),
+                    2 => peer
+                        .take()
+                        .unwrap()
+                        .write_all(b"spacev2>>3,3\nmousemove>>2,3\n")
+                        .unwrap(),
+                    3 => {}
+                    _ => panic!("extra snapshot"),
+                }
+                Ok(())
+            },
+            || {
+                reads.set(reads.get() + 1);
+                reads.get() > 6
+            },
+        )
+        .unwrap();
+        assert_eq!(snapshots, 3);
+    }
+
+    #[test]
+    fn refreshes_before_draining_an_entire_backlog() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&b"workspace>>3\n".repeat(MAX_BURST_EVENTS + 1))
+            .unwrap();
+        drop(peer);
+        let mut snapshots = 0;
+        run_events(
+            stream,
+            || {
+                snapshots += 1;
+                Ok(())
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(snapshots, 3);
     }
 
     #[test]
