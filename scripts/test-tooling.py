@@ -89,6 +89,7 @@ class GtkIsolationTests(unittest.TestCase):
             ([future], [future], 1, "chromium"),
             ([future], [future], 1, "gtk4-broadwayd"),
             ([future], [future], 1, "connection"),
+            ([future], [future], 1, "proc-permission"),
         ):
             with self.subTest(result=result, renderer_loss=renderer_loss), tempfile.TemporaryDirectory() as name:
                 sandbox = Path(name)
@@ -155,6 +156,8 @@ class GtkIsolationTests(unittest.TestCase):
                 def open_sockets(path, *args, **kwargs):
                     if path != "/proc/net/tcp":
                         return real_open(path, *args, **kwargs)
+                    if renderer_loss == "proc-permission":
+                        raise PermissionError("permission denied")
                     loopback = int.from_bytes(b"\x7f\x00\x00\x01", sys.byteorder)
                     established_port = port ^ 1 if renderer_loss == "connection" else port
                     return io.StringIO(f"sl local_address rem_address st\n"
@@ -185,7 +188,8 @@ class GtkIsolationTests(unittest.TestCase):
                 self.assertEqual(selected, expected)
                 if result == 1:
                     diagnostic = {"chromium": "Chromium exited", "gtk4-broadwayd": "Broadway exited",
-                                  "connection": "Broadway WebSocket disconnected"}[renderer_loss]
+                                  "connection": "Broadway WebSocket disconnected",
+                                  "proc-permission": "via /proc/net/tcp: permission denied"}[renderer_loss]
                     self.assertIn(diagnostic, stderr.getvalue())
                     self.assertIn("test log", stdout.getvalue())
                     self.assertIn("server log", stderr.getvalue())

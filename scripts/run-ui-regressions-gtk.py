@@ -70,15 +70,13 @@ def broadway_disconnected(port):
     # A live Chromium wrapper can outlast the browser's private IPv4 connection.
     loopback = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)
     endpoint = f"{loopback:08X}:{port:04X}"
-    with suppress(OSError):
-        with open("/proc/net/tcp") as sockets:
-            next(sockets, None)
-            for row in sockets:
-                local, remote, state = row.split()[1:4]
-                if local == endpoint and remote.startswith(f"{loopback:08X}:") and state == "01":
-                    return False
-            return True
-    return False
+    with open("/proc/net/tcp") as sockets:
+        next(sockets, None)
+        for row in sockets:
+            local, remote, state = row.split()[1:4]
+            if local == endpoint and remote.startswith(f"{loopback:08X}:") and state == "01":
+                return False
+    return True
 
 
 def stop(process):
@@ -248,9 +246,15 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                         if exit_code is not None:
                             print(f"{name} exited during {test} (status {exit_code})", file=sys.stderr)
                             status = 1
-                    if status == 0 and broadway_disconnected(port):
-                        print(f"Broadway WebSocket disconnected during {test}", file=sys.stderr)
-                        status = 1
+                    if status == 0:
+                        try:
+                            if broadway_disconnected(port):
+                                print(f"Broadway WebSocket disconnected during {test}", file=sys.stderr)
+                                status = 1
+                        except OSError as error:
+                            print(f"Could not verify Broadway WebSocket for {test} via /proc/net/tcp: {error}",
+                                  file=sys.stderr)
+                            status = 1
             finally:
                 stop(runner)
                 stop(browser)
