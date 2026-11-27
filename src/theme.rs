@@ -315,19 +315,32 @@ pub fn load_override() -> Result<Option<ThemeOverride>> {
 }
 
 pub fn persist(theme: &ThemeOverride) -> Result<()> {
-    publish_state_file(
-        &state_dir()?,
-        OVERRIDE_FILE,
-        toml::to_string_pretty(theme)?.as_bytes(),
-    )?;
-    Ok(())
+    commit_override(Some(theme), || Ok(()))
 }
 
 pub fn clear_override() -> Result<()> {
-    let path = state_dir()?.join(OVERRIDE_FILE);
+    commit_override(None, || Ok(()))
+}
+
+pub(crate) fn commit_override(
+    theme: Option<&ThemeOverride>,
+    before_commit: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let directory = state_dir()?;
+    if let Some(theme) = theme {
+        publish_state_file(
+            &directory,
+            OVERRIDE_FILE,
+            toml::to_string_pretty(theme)?.as_bytes(),
+            before_commit,
+        )?;
+        return Ok(());
+    }
+    let path = directory.join(OVERRIDE_FILE);
+    before_commit()?;
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => before_commit(),
         Err(error) => Err(error).with_context(|| format!("failed to remove {}", path.display())),
     }
 }
@@ -337,10 +350,16 @@ pub fn export_palette(palette: &Palette) -> Result<PathBuf> {
         &state_dir()?,
         PALETTE_FILE,
         &serde_json::to_vec_pretty(palette)?,
+        || Ok(()),
     )
 }
 
-fn publish_state_file(directory: &Path, name: &str, contents: &[u8]) -> Result<PathBuf> {
+fn publish_state_file(
+    directory: &Path,
+    name: &str,
+    contents: &[u8],
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<PathBuf> {
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     let destination = directory.join(name);
@@ -371,6 +390,8 @@ fn publish_state_file(directory: &Path, name: &str, contents: &[u8]) -> Result<P
             file.sync_all()
                 .with_context(|| format!("failed to sync {}", temporary.display()))?;
         }
+        // Staging may have used up the request's time budget.
+        before_commit()?;
         fs::rename(&temporary, &destination)
             .with_context(|| format!("failed to publish {}", destination.display()))?;
         Ok(())

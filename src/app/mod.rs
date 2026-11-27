@@ -22,7 +22,7 @@ use crate::{
     cli::{Cli, Command, SetupCommand},
     config::{self, AppConfig, PaletteEngine, ThemeConfig},
     hyprland,
-    ipc::{self, IncomingRequest, IpcCommand, MonitorTarget, OsdKind, Response},
+    ipc::{self, IncomingRequest, IpcCommand, MonitorTarget, OsdKind, RequestLifetime, Response},
     latency,
     lock::{
         self, AuthEvent, AuthRequest,
@@ -182,6 +182,8 @@ struct Controller {
     theme_sender: Sender<ThemeResult>,
     theme_generation: theme::Generation,
     theme_pending: Cell<bool>,
+    theme_commit_pending: Cell<bool>,
+    gtk_refresh_deferred: Cell<bool>,
     theme_last_error: RefCell<Option<String>>,
     weather_generation: theme::Generation,
     auth_sender: Sender<AuthRequest>,
@@ -221,6 +223,7 @@ struct ThemeResult {
 struct ThemeCommit {
     action: ThemeCommitAction,
     reply: Sender<Result<()>>,
+    lifetime: Option<RequestLifetime>,
 }
 
 enum ThemeCommitAction {
@@ -573,6 +576,8 @@ impl Controller {
             theme_sender,
             theme_generation: theme::Generation::default(),
             theme_pending: Cell::new(false),
+            theme_commit_pending: Cell::new(false),
+            gtk_refresh_deferred: Cell::new(false),
             theme_last_error: RefCell::new(None),
             weather_generation,
             auth_sender,
@@ -673,8 +678,10 @@ impl Controller {
                 let weak = weak.clone();
                 glib::MainContext::default().spawn_local(async move {
                     incoming
-                        .dispatch(async |command| match weak.upgrade() {
-                            Some(controller) => controller.handle_command(command).await,
+                        .dispatch(async |command, lifetime| match weak.upgrade() {
+                            Some(controller) => {
+                                controller.handle_command(command, Some(lifetime)).await
+                            }
                             None => Response::error("daemon is shutting down"),
                         })
                         .await;
@@ -1307,13 +1314,23 @@ impl Controller {
                 controller.theme_pending.set(false);
                 let result = palette.and_then(|palette| {
                     if let Some(commit) = &commit {
-                        match commit.action {
-                            ThemeCommitAction::Save => theme::persist(&theme::ThemeOverride {
+                        let override_theme = match commit.action {
+                            ThemeCommitAction::Save => Some(theme::ThemeOverride {
                                 source: config.source.clone(),
                                 mode: config.mode,
-                            })?,
-                            ThemeCommitAction::Reset => theme::clear_override()?,
-                        }
+                            }),
+                            ThemeCommitAction::Reset => None,
+                        };
+                        theme::commit_override(override_theme.as_ref(), || {
+                            if commit
+                                .lifetime
+                                .as_ref()
+                                .is_some_and(|request| !request.is_valid())
+                            {
+                                bail!("theme request expired or disconnected before commit");
+                            }
+                            Ok(())
+                        })?;
                         *controller.theme_config.borrow_mut() = config;
                     }
                     // Publication is serialized with acceptance on the GTK
@@ -1336,6 +1353,10 @@ impl Controller {
                 }
                 if let Some(commit) = commit {
                     let _ = commit.reply.try_send(result);
+                }
+                controller.theme_commit_pending.set(false);
+                if controller.gtk_refresh_deferred.get() {
+                    controller.regenerate_gtk_palette();
                 }
             }
         });
@@ -1368,6 +1389,11 @@ impl Controller {
     }
 
     fn regenerate_gtk_palette(self: &Rc<Self>) {
+        if self.theme_commit_pending.get() {
+            self.gtk_refresh_deferred.set(true);
+            return;
+        }
+        self.gtk_refresh_deferred.set(false);
         let config = self.theme_config.borrow().clone();
         if matches!(config.engine, PaletteEngine::Gtk) {
             self.generate_theme(config);
@@ -1396,14 +1422,22 @@ impl Controller {
         });
     }
 
-    async fn handle_command(self: &Rc<Self>, command: IpcCommand) -> Response {
-        match self.try_handle_command(command).await {
+    async fn handle_command(
+        self: &Rc<Self>,
+        command: IpcCommand,
+        lifetime: Option<&RequestLifetime>,
+    ) -> Response {
+        match self.try_handle_command(command, lifetime).await {
             Ok(response) => response,
             Err(error) => Response::error(format!("{error:#}")),
         }
     }
 
-    async fn try_handle_command(self: &Rc<Self>, command: IpcCommand) -> Result<Response> {
+    async fn try_handle_command(
+        self: &Rc<Self>,
+        command: IpcCommand,
+        lifetime: Option<&RequestLifetime>,
+    ) -> Result<Response> {
         // Hidden launchers can still start applications, so reject them while locked.
         if self.lock.borrow().is_some()
             && matches!(
@@ -1582,7 +1616,7 @@ impl Controller {
                 if let Some(mode) = mode {
                     theme_config.mode = mode;
                 }
-                self.set_theme(theme_config, persist).await?;
+                self.set_theme(theme_config, persist, lifetime).await?;
                 Ok(Response::ok(if persist {
                     "theme override saved"
                 } else {
@@ -1592,7 +1626,7 @@ impl Controller {
             IpcCommand::ThemeMode { mode, persist } => {
                 let mut theme_config = self.theme_config.borrow().clone();
                 theme_config.mode = mode;
-                self.set_theme(theme_config, persist).await?;
+                self.set_theme(theme_config, persist, lifetime).await?;
                 Ok(Response::ok("theme mode updated"))
             }
             IpcCommand::ThemeCurrent => Ok(Response::with_data(
@@ -1601,7 +1635,8 @@ impl Controller {
             )),
             IpcCommand::ThemeReset => {
                 let base = AppConfig::load(&self.config_path)?.theme;
-                self.commit_theme(base, ThemeCommitAction::Reset).await?;
+                self.commit_theme(base, ThemeCommitAction::Reset, lifetime)
+                    .await?;
                 Ok(Response::ok("theme override reset"))
             }
         }
@@ -1837,9 +1872,15 @@ impl Controller {
         Ok(())
     }
 
-    async fn set_theme(&self, config: ThemeConfig, persist: bool) -> Result<()> {
+    async fn set_theme(
+        &self,
+        config: ThemeConfig,
+        persist: bool,
+        lifetime: Option<&RequestLifetime>,
+    ) -> Result<()> {
         if persist {
-            self.commit_theme(config, ThemeCommitAction::Save).await?;
+            self.commit_theme(config, ThemeCommitAction::Save, lifetime)
+                .await?;
         } else {
             *self.theme_config.borrow_mut() = config.clone();
             self.generate_theme(config);
@@ -1847,9 +1888,21 @@ impl Controller {
         Ok(())
     }
 
-    async fn commit_theme(&self, config: ThemeConfig, action: ThemeCommitAction) -> Result<()> {
+    async fn commit_theme(
+        &self,
+        config: ThemeConfig,
+        action: ThemeCommitAction,
+        lifetime: Option<&RequestLifetime>,
+    ) -> Result<()> {
         let (reply, result) = async_channel::bounded(1);
-        self.queue_theme(config, Some(ThemeCommit { action, reply }));
+        self.queue_theme(
+            config,
+            Some(ThemeCommit {
+                action,
+                reply,
+                lifetime: lifetime.cloned(),
+            }),
+        );
         result.recv().await?
     }
 
@@ -1861,6 +1914,7 @@ impl Controller {
         let requires_gtk_thread = matches!(config.engine, PaletteEngine::Gtk);
         let generation = self.theme_generation.next();
         self.theme_pending.set(true);
+        self.theme_commit_pending.set(commit.is_some());
         self.theme_last_error.borrow_mut().take();
         let sender = self.theme_sender.clone();
         let generate_result = move || {
@@ -2266,7 +2320,11 @@ mod tests {
     #[ignore = "requires isolated GTK and XDG state; run scripts/run-ui-regressions-gtk.py"]
     fn theme_override_save_and_reset_require_successful_generation() {
         use crate::config::{ThemeMode, ThemeSource};
-        use std::{fs, io::Read, os::unix::fs::PermissionsExt};
+        use std::{
+            fs,
+            io::{Read, Write},
+            os::unix::{fs::PermissionsExt, net::UnixStream},
+        };
 
         let directory = isolated_theme_test_runtime().join("theme-reset-test");
         fs::create_dir(&directory).unwrap();
@@ -2374,12 +2432,55 @@ mod tests {
         assert_eq!(controller.theme_config.borrow().mode, override_theme.mode);
 
         fs::write(&config_path, "").unwrap();
+        let lifetime_socket = directory.join("lifetime.sock");
+        let (send_request, requests) = async_channel::bounded(1);
+        ipc::start_server(
+            ipc::bind_runtime_socket(&lifetime_socket).unwrap(),
+            send_request,
+        )
+        .unwrap();
+        for (command, expire) in [
+            (save_mode(ThemeMode::Dark), true),
+            (IpcCommand::ThemeReset, false),
+        ] {
+            let mut client = UnixStream::connect(&lifetime_socket).unwrap();
+            let mut wire = serde_json::to_value(ipc::Request::new(command)).unwrap();
+            let deadline = expire.then(|| glib::monotonic_time() + 1_000_000);
+            if let Some(deadline) = deadline {
+                wire["deadline_monotonic_us"] = deadline.into();
+            }
+            writeln!(client, "{wire}").unwrap();
+            context.block_on(async {
+                let incoming = requests.recv().await.unwrap();
+                let mut dispatch = std::pin::pin!(incoming.dispatch(async |command, lifetime| {
+                    let response = controller.handle_command(command, Some(lifetime)).await;
+                    assert_eq!(
+                        response,
+                        Response::error("theme request expired or disconnected before commit")
+                    );
+                    response
+                }));
+                assert!(futures_util::poll!(dispatch.as_mut()).is_pending());
+                // Ensure generation completes on GTK only after the request is invalid.
+                if let Some(deadline) = deadline {
+                    let remaining = (deadline - glib::monotonic_time()).max(0) as u64;
+                    thread::sleep(Duration::from_micros(remaining));
+                } else {
+                    drop(client);
+                }
+                dispatch.await;
+            });
+            assert_eq!(fs::read_to_string(&override_path).unwrap(), persisted);
+            assert_eq!(run(IpcCommand::ThemeCurrent), active_palette);
+            assert_eq!(controller.theme_config.borrow().mode, override_theme.mode);
+        }
+
         context.block_on(async {
-            let mut reset = std::pin::pin!(controller.handle_command(IpcCommand::ThemeReset));
+            let mut reset = std::pin::pin!(controller.handle_command(IpcCommand::ThemeReset, None));
             assert!(futures_util::poll!(reset.as_mut()).is_pending());
             assert!(
                 controller
-                    .handle_command(save_mode(ThemeMode::Dark))
+                    .handle_command(save_mode(ThemeMode::Dark), None)
                     .await
                     .ok
             );
@@ -2435,6 +2536,22 @@ mod tests {
         assert_eq!(fs::read_to_string(&override_path).unwrap(), saved);
         assert_eq!(run(IpcCommand::ThemeCurrent), saved_palette);
         assert_eq!(controller.theme_config.borrow().mode, ThemeMode::Dark);
+
+        fs::write(&config_path, "[theme]\nengine = 'gtk'\n").unwrap();
+        assert!(run(IpcCommand::ThemeReset).ok);
+        context.block_on(async {
+            let mut save =
+                std::pin::pin!(controller.handle_command(save_mode(ThemeMode::Light), None));
+            assert!(futures_util::poll!(save.as_mut()).is_pending());
+            controller.regenerate_gtk_palette();
+            assert!(controller.gtk_refresh_deferred.get());
+            assert!(save.await.ok);
+        });
+        assert!(!controller.gtk_refresh_deferred.get());
+        assert_eq!(
+            theme::load_override().unwrap().unwrap().mode,
+            ThemeMode::Light
+        );
         theme::clear_override().unwrap();
     }
 
@@ -2603,7 +2720,7 @@ mod tests {
         assert!(controller.logind_sender.is_closed());
 
         let response = controller
-            .handle_command(IpcCommand::Lock)
+            .handle_command(IpcCommand::Lock, None)
             .now_or_never()
             .unwrap();
         assert!(!response.ok);
@@ -2709,9 +2826,12 @@ mod tests {
         let close = || {
             assert!(
                 controller
-                    .handle_command(IpcCommand::Close {
-                        monitor: MonitorTarget::All,
-                    })
+                    .handle_command(
+                        IpcCommand::Close {
+                            monitor: MonitorTarget::All
+                        },
+                        None
+                    )
                     .now_or_never()
                     .unwrap()
                     .ok
@@ -2719,12 +2839,15 @@ mod tests {
         };
         let show = |kind, monitor| {
             controller
-                .handle_command(IpcCommand::Osd {
-                    monitor,
-                    kind,
-                    value: Some(43),
-                    timeout_ms: 60_000,
-                })
+                .handle_command(
+                    IpcCommand::Osd {
+                        monitor,
+                        kind,
+                        value: Some(43),
+                        timeout_ms: 60_000,
+                    },
+                    None,
+                )
                 .now_or_never()
                 .unwrap()
         };
@@ -2886,7 +3009,7 @@ mod tests {
             assert!(duration_ms > u64::from(u32::MAX));
             let inhibit = |duration_ms| {
                 controller
-                    .handle_command(IpcCommand::Inhibit { duration_ms })
+                    .handle_command(IpcCommand::Inhibit { duration_ms }, None)
                     .now_or_never()
                     .unwrap()
                     .ok

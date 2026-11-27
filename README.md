@@ -792,10 +792,14 @@ The CLI's five-second deadline starts before connecting. On the same host,
 the daemon honors that deadline or its own five-second limit from accepting
 the connection, whichever comes first. Before dispatching any command, the
 daemon drops expired requests and requests whose peer has already disconnected.
-A timeout does not cancel a command that has started. Older clients omit the
-deadline, so the daemon uses its acceptance deadline and still checks for
-disconnects. Older daemons ignore the additional deadline field and do not
-provide the same protection against dispatch after a client timeout.
+Asynchronous theme saves and resets check the deadline and connection again
+just before replacing or removing `theme.toml`. If the request is no longer
+valid at that check, the override and active palette are left intact. A timeout
+does not undo a committed change or interrupt other commands already in progress.
+Automatic GTK/CSS refreshes wait for a pending theme save or reset to finish.
+Older clients omit the deadline, so the daemon uses its acceptance deadline and
+still checks for disconnects. Older daemons ignore the additional deadline field
+and do not provide the same protection against dispatch after a client timeout.
 
 ```sh
 mithshell toggle --monitor focused

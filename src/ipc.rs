@@ -147,6 +147,11 @@ pub struct Response {
 #[derive(Debug)]
 pub struct IncomingRequest {
     request: Request,
+    lifetime: RequestLifetime,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RequestLifetime {
     respond_to: Sender<Response>,
     deadline: Instant,
     client_deadline_us: Option<i64>,
@@ -154,20 +159,28 @@ pub struct IncomingRequest {
 }
 
 impl IncomingRequest {
-    pub(crate) async fn dispatch(self, handle: impl AsyncFnOnce(IpcCommand) -> Response) {
-        if self.respond_to.is_closed()
-            || !self
+    pub(crate) async fn dispatch(
+        self,
+        handle: impl AsyncFnOnce(IpcCommand, &RequestLifetime) -> Response,
+    ) {
+        if self.lifetime.is_valid() {
+            let response = handle(self.request.command, &self.lifetime).await;
+            let _ = self.lifetime.respond_to.try_send(response);
+        }
+    }
+}
+
+impl RequestLifetime {
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.respond_to.is_closed()
+            && self
                 .peer
                 .upgrade()
                 .is_some_and(|peer| peer_is_connected(&peer))
-            || Instant::now() >= self.deadline
-            || self
+            && Instant::now() < self.deadline
+            && self
                 .client_deadline_us
-                .is_some_and(|deadline| glib::monotonic_time() >= deadline)
-        {
-            return;
-        }
-        let _ = self.respond_to.try_send(handle(self.request.command).await);
+                .is_none_or(|deadline| glib::monotonic_time() < deadline)
     }
 }
 
@@ -367,10 +380,12 @@ async fn handle_connection(
             sender
                 .send(IncomingRequest {
                     request,
-                    respond_to,
-                    deadline,
-                    client_deadline_us: deadline_monotonic_us,
-                    peer: Arc::downgrade(&peer),
+                    lifetime: RequestLifetime {
+                        respond_to,
+                        deadline,
+                        client_deadline_us: deadline_monotonic_us,
+                        peer: Arc::downgrade(&peer),
+                    },
                 })
                 .await
                 .context("GTK command loop is not running")?;
@@ -778,7 +793,7 @@ mod tests {
             .unwrap()
             .unwrap();
         incoming
-            .dispatch(async |command| {
+            .dispatch(async |command, _| {
                 assert_eq!(command, IpcCommand::Status);
                 Response::ok("running")
             })
@@ -796,7 +811,7 @@ mod tests {
             .unwrap()
             .unwrap();
         incoming
-            .dispatch(async |_| {
+            .dispatch(async |_, _| {
                 Response::with_data(
                     "running",
                     serde_json::Value::String("x".repeat(MAX_RESPONSE_BYTES)),
@@ -823,14 +838,16 @@ mod tests {
             let (respond_to, response) = async_channel::bounded(1);
             let incoming = IncomingRequest {
                 request: Request::new(IpcCommand::Unlock),
-                respond_to,
-                deadline,
-                client_deadline_us,
-                peer: Arc::downgrade(&peer),
+                lifetime: RequestLifetime {
+                    respond_to,
+                    deadline,
+                    client_deadline_us,
+                    peer: Arc::downgrade(&peer),
+                },
             };
-            assert!(!incoming.respond_to.is_closed() && peer_is_connected(&peer));
+            assert!(!incoming.lifetime.respond_to.is_closed() && peer_is_connected(&peer));
             incoming
-                .dispatch(async |_| panic!("expired request reached the command handler"))
+                .dispatch(async |_, _| panic!("expired request reached the command handler"))
                 .await;
             assert!(response.recv().await.is_err());
         }
@@ -876,10 +893,10 @@ mod tests {
                 Some(client)
             };
 
-            assert!(!incoming.respond_to.is_closed());
+            assert!(!incoming.lifetime.respond_to.is_closed());
             let mut dispatched = false;
             incoming
-                .dispatch(async |command| {
+                .dispatch(async |command, _| {
                     assert_eq!(command, IpcCommand::Unlock);
                     dispatched = true;
                     Response::ok("fake handler")
@@ -928,6 +945,7 @@ mod tests {
             .unwrap()
             .unwrap();
         incoming
+            .lifetime
             .respond_to
             .try_send(Response::ok("x".repeat(64 * 1024)))
             .unwrap();
