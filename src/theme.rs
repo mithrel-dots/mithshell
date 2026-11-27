@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
     thread,
@@ -314,12 +314,12 @@ pub fn load_override() -> Result<Option<ThemeOverride>> {
 }
 
 pub fn persist(theme: &ThemeOverride) -> Result<()> {
-    let directory = state_dir()?;
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("failed to create {}", directory.display()))?;
-    let path = directory.join(OVERRIDE_FILE);
-    fs::write(&path, toml::to_string_pretty(theme)?)
-        .with_context(|| format!("failed to write {}", path.display()))
+    publish_state_file(
+        &state_dir()?,
+        OVERRIDE_FILE,
+        toml::to_string_pretty(theme)?.as_bytes(),
+    )?;
+    Ok(())
 }
 
 pub fn clear_override() -> Result<()> {
@@ -332,18 +332,22 @@ pub fn clear_override() -> Result<()> {
 }
 
 pub fn export_palette(palette: &Palette) -> Result<PathBuf> {
-    let directory = state_dir()?;
-    fs::create_dir_all(&directory)
+    publish_state_file(
+        &state_dir()?,
+        PALETTE_FILE,
+        &serde_json::to_vec_pretty(palette)?,
+    )
+}
+
+fn publish_state_file(directory: &Path, name: &str, contents: &[u8]) -> Result<PathBuf> {
+    fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
-    let destination = directory.join(PALETTE_FILE);
-    // CLI exports can overlap the daemon, so never share palette.json.tmp.
-    static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
+    let destination = directory.join(name);
+    // CLI and daemon writes can overlap, so each publish needs its own temporary file.
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let (temporary, mut file) = loop {
-        let sequence = NEXT_EXPORT.fetch_add(1, Ordering::Relaxed);
-        let temporary = directory.join(format!(
-            ".{PALETTE_FILE}.{}.{sequence}.tmp",
-            std::process::id()
-        ));
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(".{name}.{}.{sequence}.tmp", std::process::id()));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -351,11 +355,14 @@ pub fn export_palette(palette: &Palette) -> Result<PathBuf> {
         {
             Ok(file) => break (temporary, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("failed to create temporary palette"),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to create {}", temporary.display()));
+            }
         }
     };
     let result = (|| -> Result<()> {
-        file.write_all(&serde_json::to_vec_pretty(palette)?)
+        file.write_all(contents)
             .with_context(|| format!("failed to write {}", temporary.display()))?;
         fs::rename(&temporary, &destination)
             .with_context(|| format!("failed to publish {}", destination.display()))?;

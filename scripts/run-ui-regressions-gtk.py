@@ -166,7 +166,10 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                     raise RuntimeError("Broadway rendering client exited: " + browser_log.read_text())
                 command = [binary, test, "--ignored", "--exact", "--test-threads=1", "--nocapture"]
                 test_env = env.copy()
-                if test == "app::tests::daemon_activation_returns_malformed_theme_state_error":
+                if test in (
+                    "app::tests::daemon_activation_returns_malformed_theme_state_error",
+                    "app::tests::theme_override_is_replaced_atomically_and_survives_invalid_reset",
+                ):
                     test_env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
                 if test in (
                     "ui::island::tests::dashboard_and_weather_search_outside_dismiss_returns_to_idle",

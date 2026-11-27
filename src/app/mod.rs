@@ -1532,8 +1532,8 @@ impl Controller {
                 serde_json::to_value(&*self.palette.borrow())?,
             )),
             IpcCommand::ThemeReset => {
-                theme::clear_override()?;
                 let base = AppConfig::load(&self.config_path)?.theme;
+                theme::clear_override()?;
                 *self.theme_config.borrow_mut() = base.clone();
                 self.generate_theme(base);
                 Ok(Response::ok("theme override reset"))
@@ -2114,19 +2114,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    #[ignore = "requires isolated GTK and XDG state; run scripts/run-ui-regressions-gtk.py"]
-    fn daemon_activation_returns_malformed_theme_state_error() {
-        use std::{fs, io::Write};
-
+    fn isolated_theme_test_runtime() -> PathBuf {
         let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-        let state = config::state_dir().unwrap();
-        assert_eq!(state, runtime.join("state/mithshell"));
+        assert_eq!(
+            config::state_dir().unwrap(),
+            runtime.join("state/mithshell")
+        );
         assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("broadway"));
         assert_eq!(
             std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref(),
             Ok("disabled:")
         );
+        runtime
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK and XDG state; run scripts/run-ui-regressions-gtk.py"]
+    fn daemon_activation_returns_malformed_theme_state_error() {
+        use std::{fs, io::Write};
+
+        let runtime = isolated_theme_test_runtime();
+        let state = config::state_dir().unwrap();
         fs::create_dir_all(&state).unwrap();
         let override_path = state.join("theme.toml");
         fs::File::create_new(&override_path)
@@ -2147,6 +2155,57 @@ mod tests {
             error.contains(&format!("failed to parse {}", override_path.display())),
             "{error}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK and XDG state; run scripts/run-ui-regressions-gtk.py"]
+    fn theme_override_is_replaced_atomically_and_survives_invalid_reset() {
+        use std::{fs, io::Read};
+
+        let directory = isolated_theme_test_runtime().join("theme-reset-test");
+        fs::create_dir(&directory).unwrap();
+        let config_path = directory.join("config.toml");
+        let override_path = config::state_dir().unwrap().join("theme.toml");
+        assert!(!override_path.exists());
+        let mut override_theme = theme::ThemeOverride {
+            source: crate::config::ThemeSource::Color {
+                value: "#8aadf4".into(),
+            },
+            mode: crate::config::ThemeMode::Dark,
+        };
+        theme::persist(&override_theme).unwrap();
+        let original = fs::read_to_string(&override_path).unwrap();
+        let mut reader = fs::File::open(&override_path).unwrap();
+        override_theme.mode = crate::config::ThemeMode::Light;
+        theme::persist(&override_theme).unwrap();
+        let persisted = fs::read_to_string(&override_path).unwrap();
+        let mut previous = String::new();
+        reader.read_to_string(&mut previous).unwrap();
+        assert_eq!(previous, original);
+        assert_ne!(persisted, original);
+
+        gtk::init().unwrap();
+        let application = Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+        let controller = Controller::new(
+            &application,
+            config_path.clone(),
+            AppConfig::load(&config_path).unwrap(),
+            directory.join("control.sock"),
+            false,
+            None,
+            true,
+            isolated_startup_hooks(),
+        )
+        .unwrap();
+
+        fs::write(&config_path, "[theme\n").unwrap();
+        let response = controller.handle_command(IpcCommand::ThemeReset);
+        let after_failed_reset = fs::read_to_string(&override_path);
+        theme::clear_override().unwrap();
+        assert!(!response.ok);
+        assert!(response.message.contains("failed to parse"));
+        assert_eq!(after_failed_reset.unwrap(), persisted);
+        assert_eq!(controller.theme_config.borrow().mode, override_theme.mode);
     }
 
     static TRAY_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
