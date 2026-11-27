@@ -141,7 +141,6 @@ struct LockWindow {
     weather: glib::WeakRef<gtk::Label>,
     power_buttons: Vec<(PowerAction, glib::WeakRef<gtk::Button>)>,
     content_animation: Rc<Cell<u64>>,
-    connector: String,
 }
 
 impl LockWindow {
@@ -150,7 +149,6 @@ impl LockWindow {
     fn new(
         application: &Application,
         scale: f64,
-        connector: String,
         system: &SystemSnapshot,
         weather_state: Option<&WeatherState>,
         animation: LockAnimation,
@@ -293,7 +291,6 @@ impl LockWindow {
             weather: weather.downgrade(),
             power_buttons,
             content_animation: Rc::new(Cell::new(0)),
-            connector,
         };
         lock_window.update_system(system);
         lock_window.update_weather(weather_state);
@@ -534,7 +531,12 @@ impl LockSession {
     }
 
     pub fn start(self: &Rc<Self>) -> bool {
-        if !self.instance.lock() || matches!(self.intent.get(), LockIntent::Ending { .. }) {
+        let requested = self.instance.lock();
+        if matches!(self.intent.get(), LockIntent::Ending { .. }) {
+            return false;
+        }
+        if !requested {
+            self.end();
             return false;
         }
         self.start_clock();
@@ -592,7 +594,6 @@ impl LockSession {
         let (window, gtk_window) = LockWindow::new(
             &self.application,
             scale,
-            connector.clone(),
             &system,
             weather.as_ref(),
             self.animation,
@@ -626,9 +627,7 @@ impl LockSession {
         // `assign_window_to_monitor` may round-trip Wayland, so publish the
         // entry first; an output disappearing during that round-trip must not
         // be reinserted after the invalidation handler removes it.
-        self.windows
-            .borrow_mut()
-            .insert(connector.clone(), window.clone());
+        self.windows.borrow_mut().insert(connector, window.clone());
         instance.assign_window_to_monitor(&gtk_window, monitor);
         if let Some(entry) = window.entry.upgrade() {
             entry.grab_focus();
