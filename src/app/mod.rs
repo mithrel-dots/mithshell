@@ -6,6 +6,7 @@ mod routing;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    os::unix::net::UnixListener,
     path::PathBuf,
     rc::Rc,
     thread,
@@ -94,7 +95,7 @@ fn run_daemon(
     memory::configure_allocator();
     let config_path = config::config_path(config_override)?;
     let config = AppConfig::load(&config_path)?;
-    ipc::prepare_runtime_socket(&socket_path)?;
+    let listener = RefCell::new(Some(ipc::bind_runtime_socket(&socket_path)?));
     if latency::init() {
         info!("latency tracing enabled; read it with `mithshell latency`");
     }
@@ -108,14 +109,14 @@ fn run_daemon(
     let startup_error = Rc::new(Cell::new(None));
     let activate_error = startup_error.clone();
     application.connect_activate(move |application| {
-        if activate_holder.borrow().is_some() {
+        let Some(listener) = listener.borrow_mut().take() else {
             return;
-        }
+        };
         match Controller::new(
             application,
             config_path.clone(),
             config.clone(),
-            socket_path.clone(),
+            listener,
             animations,
             test_battery,
             no_global_services,
@@ -414,7 +415,7 @@ impl Controller {
         application: &Application,
         config_path: PathBuf,
         config: AppConfig,
-        socket_path: PathBuf,
+        listener: UnixListener,
         animations: bool,
         test_battery: Option<u8>,
         no_global_services: bool,
@@ -584,7 +585,7 @@ impl Controller {
         });
 
         let (ipc_sender, ipc_receiver) = async_channel::unbounded();
-        ipc::start_server(socket_path, ipc_sender)?;
+        ipc::start_server(listener, ipc_sender);
         controller.attach_ipc(ipc_receiver);
 
         let (hypr_sender, hypr_receiver) = async_channel::unbounded();
@@ -2401,7 +2402,7 @@ mod tests {
             &application,
             config_path,
             AppConfig::default(),
-            socket.clone(),
+            ipc::bind_runtime_socket(&socket).unwrap(),
             false,
             None,
             true,
@@ -2463,7 +2464,7 @@ mod tests {
             &application,
             directory.join("config.toml"),
             config.clone(),
-            directory.join("control.sock"),
+            ipc::bind_runtime_socket(&directory.join("control.sock")).unwrap(),
             false,
             None,
             true,
@@ -2678,7 +2679,7 @@ mod tests {
             &application,
             directory.join("config.toml"),
             config,
-            directory.join("control.sock"),
+            ipc::bind_runtime_socket(&directory.join("control.sock")).unwrap(),
             false,
             None,
             false,
