@@ -207,7 +207,6 @@ struct Controller {
     _notification_listener: Option<thread::JoinHandle<()>>,
     tarragon_listener: Option<thread::JoinHandle<()>>,
     preview_listener: Option<thread::JoinHandle<()>>,
-    auth_listener: Option<thread::JoinHandle<()>>,
     logind_listener: Option<thread::JoinHandle<()>>,
     _gtk_css_watcher: Option<thread::JoinHandle<()>>,
 }
@@ -514,8 +513,8 @@ impl Controller {
         // still do something about it.
         let pam_service = lock::service_name(config.lock.pam_service.as_deref());
         let (auth_event_sender, auth_event_receiver) = async_channel::unbounded();
-        let (auth_sender, auth_listener) = if hooks.skip_passive_workers {
-            (closed_sender(), idle_worker())
+        let auth_sender = if hooks.skip_passive_workers {
+            closed_sender()
         } else {
             lock::start_authenticator(pam_service, auth_event_sender)
         };
@@ -579,7 +578,6 @@ impl Controller {
             _notification_listener: notification_listener,
             tarragon_listener,
             preview_listener: Some(preview_listener),
-            auth_listener: Some(auth_listener),
             logind_listener,
             _gtk_css_watcher: gtk_css_watcher,
         });
@@ -787,6 +785,9 @@ impl Controller {
                         message,
                     } => {
                         session.progress(generation, &message);
+                    }
+                    AuthEvent::Prompt { generation, prompt } => {
+                        session.prompt(generation, prompt);
                     }
                     AuthEvent::Result {
                         generation,
@@ -1597,17 +1598,8 @@ impl Controller {
         }
 
         let auth_sender = self.auth_sender.clone();
-        let submit: LockSubmitAction = Rc::new(move |generation: u64, password: String| {
-            if auth_sender
-                .try_send(AuthRequest {
-                    generation,
-                    password,
-                })
-                .is_err()
-            {
-                error!("the authentication worker is gone; cannot verify the password");
-            }
-        });
+        let submit: LockSubmitAction =
+            Rc::new(move |request| auth_sender.try_send(request).is_ok());
 
         let power: LockPowerAction = Rc::new(move |action, respond_to| {
             thread::spawn(move || {
@@ -2145,6 +2137,9 @@ impl Drop for Controller {
     fn drop(&mut self) {
         self.notification_epochs.get_mut().clear_presentations();
         // Never unlock on teardown: ext-session-lock-v1 must remain fail-locked.
+        if let Some(session) = self.lock.get_mut().as_ref() {
+            session.cancel_auth();
+        }
         self.tarragon_sender.close();
         self.preview_sender.close();
         self.auth_sender.close();
@@ -2153,9 +2148,6 @@ impl Drop for Controller {
             let _ = listener.join();
         }
         if let Some(listener) = self.preview_listener.take() {
-            let _ = listener.join();
-        }
-        if let Some(listener) = self.auth_listener.take() {
             let _ = listener.join();
         }
         if let Some(listener) = self.logind_listener.take() {

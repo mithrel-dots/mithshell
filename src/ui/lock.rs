@@ -19,18 +19,19 @@ use std::{
 use gtk::{
     Align, Application, ApplicationWindow, Orientation, Overflow,
     gdk::{self, prelude::*},
-    glib,
+    glib::{self, translate::ToGlibPtr},
     prelude::*,
 };
 use gtk4_session_lock::Instance as SessionLockInstance;
 use log::{debug, info, warn};
+use zeroize::Zeroizing;
 
 use super::format::format_uptime;
 use super::icon::Icon;
 use super::{automatic_scale, resolved_scale, scale_class, scaled};
 use crate::{
     config::IconStyle,
-    lock::Outcome,
+    lock::{AuthAnswer, AuthPrompt, AuthRequest, Outcome},
     state::{SystemInfoState, SystemSnapshot, WeatherState},
     system::PowerAction,
 };
@@ -38,10 +39,10 @@ use crate::{
 const CARD_WIDTH: i32 = 430;
 /// Design-time gap between the card's rows.
 const CARD_SPACING: i32 = 12;
+const INITIAL_PROMPT: &str = "Password or TOTP; Enter for YubiKey";
 
-/// Invoked when the user submits a password. Arguments are the attempt
-/// generation and the secret; the caller forwards both to the PAM worker.
-pub type LockSubmitAction = Rc<dyn Fn(u64, String)>;
+/// Queues a new attempt. Subsequent answers go directly to its conversation.
+pub type LockSubmitAction = Rc<dyn Fn(AuthRequest) -> bool>;
 /// Invoked once the [`LockSession`] is no longer authoritative -- either the
 /// compositor refused the lock, or the session has been unlocked. The
 /// receiver should drop its `Rc<LockSession>`.
@@ -130,6 +131,7 @@ struct LockWindow {
     window: glib::WeakRef<ApplicationWindow>,
     content: glib::WeakRef<gtk::Box>,
     entry: glib::WeakRef<gtk::PasswordEntry>,
+    prompt: glib::WeakRef<gtk::Label>,
     status: glib::WeakRef<gtk::Label>,
     clock: glib::WeakRef<gtk::Label>,
     date: glib::WeakRef<gtk::Label>,
@@ -219,8 +221,15 @@ impl LockWindow {
         entry.add_css_class("lock-entry");
         entry.set_show_peek_icon(true);
         entry.set_activates_default(false);
-        entry.set_placeholder_text(Some("Password or TOTP; Enter for YubiKey"));
+        entry.set_placeholder_text(Some(INITIAL_PROMPT));
         entry.set_hexpand(true);
+
+        let prompt = gtk::Label::new(None);
+        prompt.add_css_class("lock-status");
+        prompt.set_wrap(true);
+        prompt.set_justify(gtk::Justification::Center);
+        prompt.set_mnemonic_widget(Some(&entry));
+        prompt.set_visible(false);
 
         let caps = gtk::Label::new(Some("CAPS LOCK"));
         caps.add_css_class("lock-caps");
@@ -260,6 +269,7 @@ impl LockWindow {
             user.upcast_ref(),
             system_info.upcast_ref(),
             context.upcast_ref(),
+            prompt.upcast_ref(),
             entry.upcast_ref(),
             caps.upcast_ref(),
             status.upcast_ref(),
@@ -273,6 +283,7 @@ impl LockWindow {
             window: window.downgrade(),
             content: card.downgrade(),
             entry: entry.downgrade(),
+            prompt: prompt.downgrade(),
             status: status.downgrade(),
             clock: clock.downgrade(),
             date: date.downgrade(),
@@ -314,6 +325,32 @@ impl LockWindow {
                 duration_ms,
                 &self.content_animation,
             );
+        }
+    }
+
+    fn set_auth_input(&self, enabled: bool, prompt: Option<&AuthPrompt>) {
+        if let Some(entry) = self.entry.upgrade() {
+            entry.set_show_peek_icon(prompt.is_none());
+            // GtkPasswordEntry delegates its editable to GtkText.
+            if let Some(text) = entry.delegate().and_downcast::<gtk::Text>() {
+                text.set_visibility(prompt.is_some_and(|prompt| prompt.echo));
+            }
+            entry.set_placeholder_text(Some(if prompt.is_some() {
+                "Answer"
+            } else {
+                INITIAL_PROMPT
+            }));
+            entry.set_sensitive(enabled);
+        }
+        if let Some(label) = self.prompt.upgrade() {
+            label.set_label(prompt.map_or("", |prompt| {
+                if prompt.message.is_empty() {
+                    "Additional authentication required"
+                } else {
+                    &prompt.message
+                }
+            }));
+            label.set_visible(prompt.is_some());
         }
     }
 
@@ -393,20 +430,21 @@ pub struct LockSession {
     power: LockPowerAction,
     on_ended: LockEndedAction,
     state_changed: LockStateAction,
-    /// Process-wide attempt ID; zero means this session has not submitted.
-    generation: Cell<u64>,
-    /// Set while PAM is deliberating; blocks further submissions.
-    busy: Cell<bool>,
+    auth: RefCell<Option<AuthAttempt>>,
+    auth_retired: Cell<bool>,
     power_pending: Cell<bool>,
     attempts: Cell<u32>,
-    /// Guards the entry mirroring so propagating text to the other outputs
-    /// does not re-enter through their `changed` handlers.
-    syncing: Cell<bool>,
     intent: Cell<LockIntent>,
     exit_ticket: Cell<u64>,
     exit_source: RefCell<Option<glib::SourceId>>,
     clock_source: RefCell<Option<glib::SourceId>>,
     caps_handler: RefCell<Option<(gdk::Device, glib::SignalHandlerId)>>,
+}
+
+struct AuthAttempt {
+    generation: u64,
+    answers: async_channel::Sender<AuthAnswer>,
+    prompt: Option<AuthPrompt>,
 }
 
 impl LockSession {
@@ -433,11 +471,10 @@ impl LockSession {
             power: actions.power,
             on_ended: actions.ended,
             state_changed: actions.state_changed,
-            generation: Cell::new(0),
-            busy: Cell::new(false),
+            auth: RefCell::new(None),
+            auth_retired: Cell::new(false),
             power_pending: Cell::new(false),
             attempts: Cell::new(0),
-            syncing: Cell::new(false),
             intent: Cell::new(LockIntent::Hold),
             exit_ticket: Cell::new(0),
             exit_source: RefCell::new(None),
@@ -519,7 +556,7 @@ impl LockSession {
         if matches!(previous, LockIntent::Ending { .. }) {
             return true;
         }
-        if previous == LockIntent::Hold && !self.busy.get() {
+        if previous == LockIntent::Hold && self.auth.borrow().is_none() {
             return false;
         }
         self.cancel_exit_timer();
@@ -611,18 +648,26 @@ impl LockSession {
             return;
         };
 
+        // Keep all outputs on the same GTK password buffer; mirroring
+        // changed signals would make extra copies of each answer.
+        let existing_entry = self
+            .windows
+            .borrow()
+            .values()
+            .find_map(|window| window.entry.upgrade());
+        if let Some(existing_text) = existing_entry
+            .and_then(|entry| entry.delegate())
+            .and_downcast::<gtk::Text>()
+            && let Some(text) = entry.delegate().and_downcast::<gtk::Text>()
+        {
+            text.set_buffer(&existing_text.buffer());
+        }
+        self.configure_auth_input(window);
+
         let weak = Rc::downgrade(self);
         entry.connect_activate(move |entry| {
             if let Some(session) = weak.upgrade() {
-                session.submit(&entry.text());
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        let connector = window.connector.clone();
-        entry.connect_changed(move |entry| {
-            if let Some(session) = weak.upgrade() {
-                session.mirror(&connector, &entry.text());
+                session.submit(entry);
             }
         });
 
@@ -664,67 +709,99 @@ impl LockSession {
         });
     }
 
-    /// Copies the password buffer to every output except the one it came from.
-    fn mirror(&self, source: &str, text: &str) {
-        if self.syncing.get() {
-            return;
-        }
-        self.syncing.set(true);
-        for window in self.windows.borrow().values() {
-            if window.connector != source
-                && let Some(entry) = window.entry.upgrade()
-                && entry.text() != text
-            {
-                entry.set_text(text);
-            }
-        }
-        self.syncing.set(false);
-    }
-
     fn clear(&self) {
-        self.syncing.set(true);
         for window in self.windows.borrow().values() {
             if let Some(entry) = window.entry.upgrade() {
                 entry.set_text("");
             }
         }
-        self.syncing.set(false);
     }
 
-    fn submit(&self, password: &str) {
-        if self.busy.get() || self.intent.get() != LockIntent::Hold {
+    fn configure_auth_input(&self, window: &LockWindow) {
+        let auth = self.auth.borrow();
+        let prompt = auth.as_ref().and_then(|active| active.prompt.as_ref());
+        let enabled = !self.auth_retired.get()
+            && self.intent.get() == LockIntent::Hold
+            && (auth.is_none() || prompt.is_some());
+        window.set_auth_input(enabled, prompt);
+    }
+
+    fn refresh_auth_input(&self) {
+        for window in self.windows.borrow().values() {
+            self.configure_auth_input(window);
+        }
+    }
+
+    fn submit(self: &Rc<Self>, entry: &gtk::PasswordEntry) {
+        if self.auth_retired.get() || self.intent.get() != LockIntent::Hold || !self.is_acquired() {
+            return;
+        }
+        let mut auth = self.auth.borrow_mut();
+        if let Some(active) = auth.as_mut() {
+            if active.prompt.take().is_none() {
+                return;
+            }
+            let _ = active.answers.try_send(copy_auth_answer(entry));
+            drop(auth);
+            self.clear();
+            self.refresh_auth_input();
+            self.broadcast_status("Authenticating…", false);
             return;
         }
         let generation = crate::lock::next_auth_generation();
-        self.generation.set(generation);
-        self.busy.set(true);
-        // Disabling the entry is not just cosmetic: PAM sleeps for seconds
-        // after a bad password, and letting the user queue more attempts in
-        // the meantime would make the UI feel broken.
-        for window in self.windows.borrow().values() {
-            if let Some(entry) = window.entry.upgrade() {
-                entry.set_sensitive(false);
-            }
-        }
-        let status = if password.is_empty() {
+        let answer = copy_auth_answer(entry);
+        let status = if answer.is_empty() {
             "Checking YubiKey…"
         } else {
             "Authenticating…"
         };
+        let (request, answers) = AuthRequest::new(generation, answer);
+        *auth = Some(AuthAttempt {
+            generation,
+            answers,
+            prompt: None,
+        });
+        drop(auth);
+        self.clear();
+        self.refresh_auth_input();
         self.broadcast_status(status, false);
-        (self.submit)(generation, password.to_owned());
+        if !(self.submit)(request) {
+            self.resolve(
+                generation,
+                &Outcome::Failed("the authentication worker is gone".to_owned()),
+            );
+        }
+    }
+
+    fn auth_is_current(&self, generation: u64) -> bool {
+        !self.auth_retired.get()
+            && self.auth.borrow().as_ref().is_some_and(|active| {
+                self.intent
+                    .get()
+                    .accepts_auth(active.generation, true, generation)
+            })
+    }
+
+    pub fn prompt(&self, generation: u64, prompt: AuthPrompt) {
+        if !self.auth_is_current(generation) {
+            return;
+        }
+        let mut auth = self.auth.borrow_mut();
+        if let Some(active) = auth.as_mut()
+            && active.prompt.is_none()
+        {
+            active.prompt = Some(prompt);
+            drop(auth);
+            self.refresh_auth_input();
+            self.focus_active_entry();
+        }
     }
 
     /// Applies a live progress message from the PAM worker (for example
     /// `pam_u2f`'s "Please touch the device"). Ignored if it belongs to an
     /// attempt the user has already abandoned.
     pub fn progress(&self, generation: u64, message: &str) {
-        if !self
-            .intent
-            .get()
-            .accepts_auth(self.generation.get(), self.busy.get(), generation)
-            || message.is_empty()
-        {
+        if !self.auth_is_current(generation) || message.is_empty() {
             return;
         }
         self.broadcast_status(message, false);
@@ -735,46 +812,48 @@ impl LockSession {
     /// [`Instance::unlock`][gtk4_session_lock::Instance::unlock], which is
     /// what actually ends the compositor-enforced lock.
     pub fn resolve(self: &Rc<Self>, generation: u64, outcome: &Outcome) {
-        if !self
-            .intent
-            .get()
-            .accepts_auth(self.generation.get(), self.busy.get(), generation)
-        {
+        if !self.auth_is_current(generation) {
             debug!("ignoring a stale authentication result");
             return;
         }
-        self.busy.set(false);
-        for window in self.windows.borrow().values() {
-            if let Some(entry) = window.entry.upgrade() {
-                entry.set_sensitive(true);
-            }
-        }
-        match outcome {
+        let message = match outcome {
             Outcome::Granted => {
                 self.begin_unlock();
+                return;
             }
             Outcome::Denied(message) => {
                 let attempts = self.attempts.get().saturating_add(1);
                 self.attempts.set(attempts);
-                self.clear();
-                let message = if attempts > 1 {
+                if attempts > 1 {
                     format!("{message} ({attempts} failed attempts)")
                 } else {
                     message.clone()
-                };
-                self.broadcast_status(&message, true);
-                self.focus_active_entry();
+                }
             }
             Outcome::Failed(message) => {
-                warn!("lock screen authentication is broken: {message}");
-                self.clear();
-                self.broadcast_status(
-                    "Authentication is unavailable; check the PAM configuration",
-                    true,
-                );
-                self.focus_active_entry();
+                warn!("lock screen authentication failed: {message}");
+                "Authentication unavailable; try again or use session recovery".to_owned()
             }
+        };
+        self.reset_auth_ui();
+        self.broadcast_status(&message, true);
+        self.focus_active_entry();
+    }
+
+    /// Retires this session's authentication before dropping/replacing it.
+    /// Only the session owns its reply sender; taking it releases PAM if it
+    /// is waiting for a prompt and invalidates all queued events for it.
+    pub(crate) fn cancel_auth(&self) {
+        if !self.auth_retired.replace(true) {
+            self.reset_auth_ui();
         }
+    }
+
+    fn reset_auth_ui(&self) {
+        self.auth.borrow_mut().take();
+        self.clear();
+        self.refresh_auth_input();
+        self.broadcast_status("", false);
     }
 
     /// Unlocks without authenticating. `mithshell unlock` is a same-user,
@@ -887,18 +966,6 @@ impl LockSession {
         }
     }
 
-    fn reset_auth_ui(&self) {
-        self.generation.set(0);
-        self.busy.set(false);
-        self.clear();
-        self.broadcast_status("", false);
-        for window in self.windows.borrow().values() {
-            if let Some(entry) = window.entry.upgrade() {
-                entry.set_sensitive(true);
-            }
-        }
-    }
-
     fn finish_exit(&self, ticket: u64) {
         let mut intent = self.intent.get();
         let release = intent.finish_exit(ticket, self.is_acquired());
@@ -911,6 +978,7 @@ impl LockSession {
 
     fn end(self: &Rc<Self>) {
         self.cancel_exit_timer();
+        self.cancel_auth();
         if !matches!(self.intent.get(), LockIntent::Ending { .. }) {
             self.intent.set(LockIntent::Ending { relock: false });
             self.detach_windows();
@@ -1023,7 +1091,7 @@ impl LockSession {
                 .cloned()
                 .collect::<Vec<_>>(),
             "attempts": self.attempts.get(),
-            "authenticating": self.busy.get(),
+            "authenticating": self.auth.borrow().is_some(),
             "compositor_locked": self.instance.is_locked(),
         })
     }
@@ -1032,6 +1100,7 @@ impl LockSession {
     /// the lock surfaces itself. Idempotent (`failed`/`unlocked` + `Drop`).
     fn teardown(&self) {
         self.cancel_exit_timer();
+        self.cancel_auth();
         if let Some((keyboard, handler)) = self.caps_handler.borrow_mut().take() {
             keyboard.disconnect(handler);
         }
@@ -1040,6 +1109,16 @@ impl LockSession {
         }
         self.windows.borrow_mut().clear();
     }
+}
+
+fn copy_auth_answer(entry: &gtk::PasswordEntry) -> AuthAnswer {
+    // SAFETY: GtkEditable returns borrowed, NUL-terminated UTF-8. Copy once
+    // into a zeroizing String before GTK can replace its entry buffer.
+    let answer = unsafe {
+        let editable = entry.upcast_ref::<gtk::Editable>();
+        glib::GStr::from_ptr(gtk::ffi::gtk_editable_get_text(editable.to_glib_none().0))
+    };
+    Zeroizing::new(answer.as_str().to_owned())
 }
 
 fn clock_text() -> (String, String) {

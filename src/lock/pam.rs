@@ -6,15 +6,15 @@
 //!
 //! The release profile builds with `panic = "abort"`, so a panic inside the
 //! `extern "C"` conversation callback would take the whole shell down and
-//! leave the user staring at a locked screen they cannot dismiss. Nothing in
-//! `converse` is allowed to panic: no indexing, no `unwrap`, no allocation
-//! that is not checked.
+//! leave the user staring at a locked screen they cannot dismiss. Keep
+//! fallible C allocations and malformed messages out of panic paths.
 
 use std::{
     ffi::{CStr, CString},
     mem, ptr,
 };
 
+use async_channel::Sender;
 use libc::{c_char, c_int, c_void};
 use log::{debug, warn};
 use pam_sys::{
@@ -25,6 +25,9 @@ use pam_sys::{
     },
     wrapped,
 };
+use zeroize::Zeroize;
+
+use super::{AuthAnswer, AuthEvent, AuthPrompt, AuthRequest};
 
 /// A module asking more questions than this in a single conversation turn is
 /// a bug (or an attack); refuse rather than allocate an unbounded array.
@@ -43,24 +46,53 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// Application data handed to the conversation callback through
-/// `PamConversation::data_ptr`.
-///
-/// The `CString`s are owned here so the callback never has to allocate a
-/// prompt answer from scratch; it only `strdup`s them into memory PAM will
-/// `free()`.
+/// Application data handed to the conversation callback through `data_ptr`.
 struct Conversation<'a> {
-    user: CString,
-    password: CString,
+    request: AuthRequest,
+    events: &'a Sender<AuthEvent>,
     /// `PAM_ERROR_MSG` text, shown to the user verbatim when the attempt fails.
     errors: Vec<String>,
-    /// `PAM_TEXT_INFO` text, only logged.
-    infos: Vec<String>,
-    /// Called immediately for every `PAM_TEXT_INFO`/`PAM_ERROR_MSG` message,
-    /// so the lock screen can show "Please touch the device" while
-    /// `pam_u2f` blocks waiting for a hardware touch, instead of sitting on
-    /// a static "Authenticating..." for however long the module takes.
-    progress: &'a mut dyn FnMut(String),
+    failed: bool,
+}
+
+impl Conversation<'_> {
+    fn stopped(&self) -> bool {
+        self.failed || self.request.answers.is_closed() || self.events.is_closed()
+    }
+
+    fn answer(&mut self, echo: bool, text: *const c_char) -> Option<AuthAnswer> {
+        if self.stopped() {
+            return None;
+        }
+        if !echo && !self.request.password.is_empty() {
+            return Some(mem::take(&mut self.request.password));
+        }
+        // SAFETY: the pointer came from the current PAM message.
+        let message = unsafe { read_c_string(text) };
+        self.events
+            .send_blocking(AuthEvent::Prompt {
+                generation: self.request.generation,
+                prompt: AuthPrompt { message, echo },
+            })
+            .ok()?;
+        let answer = self.request.answers.recv_blocking().ok()?;
+        // Closing an async-channel does not discard a queued answer.
+        (!self.stopped()).then_some(answer)
+    }
+
+    fn progress(&mut self, text: *const c_char, error: bool) {
+        // SAFETY: the pointer came from the current PAM message.
+        let message = unsafe { read_c_string(text) };
+        if !message.is_empty() {
+            if error {
+                self.errors.push(message.clone());
+            }
+            let _ = self.events.send_blocking(AuthEvent::Progress {
+                generation: self.request.generation,
+                message,
+            });
+        }
+    }
 }
 
 /// Copies a NUL-terminated PAM string into an owned `String`, lossily.
@@ -84,14 +116,19 @@ unsafe fn read_c_string(ptr: *const c_char) -> String {
 /// # Safety
 ///
 /// `responses` must come from `libc::calloc` with room for `count` entries,
-/// and every non-null `resp` field must come from `libc::strdup`.
+/// and every non-null `resp` field must come from `libc::strndup`.
 unsafe fn free_responses(responses: *mut PamResponse, count: usize) {
     for index in 0..count {
         // SAFETY: `index < count` and the array was calloc'd with `count` slots.
         let slot = unsafe { &mut *responses.add(index) };
         if !slot.resp.is_null() {
-            unsafe { libc::free(slot.resp.cast::<c_void>()) };
-            slot.resp = ptr::null_mut();
+            // SAFETY: strndup allocated these initialized, writable bytes.
+            // On success PAM owns this memory; on failure it remains ours.
+            unsafe {
+                std::slice::from_raw_parts_mut(slot.resp.cast::<u8>(), libc::strlen(slot.resp))
+                    .zeroize();
+                libc::free(slot.resp.cast::<c_void>());
+            }
         }
     }
     unsafe { libc::free(responses.cast::<c_void>()) };
@@ -99,10 +136,7 @@ unsafe fn free_responses(responses: *mut PamResponse, count: usize) {
 
 /// The PAM conversation function.
 ///
-/// Answers `PROMPT_ECHO_OFF` with the password the user typed and
-/// `PROMPT_ECHO_ON` with their username, and records informational and error
-/// text for the caller. Because this is a non-interactive conversation, it
-/// can never block.
+/// May block the worker waiting for a single reply, never the GTK thread.
 ///
 /// # Safety
 ///
@@ -113,18 +147,12 @@ extern "C" fn converse(
     out: *mut *mut PamResponse,
     appdata: *mut c_void,
 ) -> c_int {
-    if out.is_null() {
-        return PamReturnCode::CONV_ERR as c_int;
-    }
     // Leave the caller's out-parameter in a defined state before any early
     // return; libpam does not promise to have zeroed it.
-    unsafe { *out = ptr::null_mut() };
-
-    if msg.is_null() || appdata.is_null() || num_msg <= 0 {
-        return PamReturnCode::CONV_ERR as c_int;
+    if !out.is_null() {
+        unsafe { *out = ptr::null_mut() };
     }
-    let count = num_msg as usize;
-    if count > MAX_MESSAGES {
+    if appdata.is_null() {
         return PamReturnCode::CONV_ERR as c_int;
     }
 
@@ -132,87 +160,126 @@ extern "C" fn converse(
     // outlives the `pam_start`/`pam_end` pair, and libpam only calls the
     // conversation function from within those calls, on this same thread.
     let data = unsafe { &mut *appdata.cast::<Conversation<'_>>() };
+    if out.is_null() || msg.is_null() || num_msg <= 0 || num_msg as usize > MAX_MESSAGES {
+        data.failed = true;
+        return PamReturnCode::CONV_ERR as c_int;
+    }
+    if data.stopped() {
+        return PamReturnCode::CONV_ERR as c_int;
+    }
 
+    let count = num_msg as usize;
     // PAM frees this array with `free()`, so it must come from the C allocator.
     let responses =
         unsafe { libc::calloc(count, mem::size_of::<PamResponse>()) }.cast::<PamResponse>();
     if responses.is_null() {
+        data.failed = true;
         return PamReturnCode::BUF_ERR as c_int;
     }
 
+    match unsafe { fill_responses(data, msg, responses, count) } {
+        Ok(()) => {
+            unsafe { *out = responses };
+            PamReturnCode::SUCCESS as c_int
+        }
+        Err(code) => {
+            data.failed = true;
+            unsafe { free_responses(responses, count) };
+            code as c_int
+        }
+    }
+}
+
+/// # Safety
+///
+/// `msg` and `responses` are Linux-PAM's message and response arrays, with
+/// `count` entries. Callers must free partially filled responses on error.
+unsafe fn fill_responses(
+    data: &mut Conversation<'_>,
+    msg: *mut *mut PamMessage,
+    responses: *mut PamResponse,
+    count: usize,
+) -> Result<(), PamReturnCode> {
     for index in 0..count {
         // SAFETY: Linux-PAM passes an array of `count` message pointers.
         let message = unsafe { *msg.add(index) };
         if message.is_null() {
-            continue;
+            return Err(PamReturnCode::CONV_ERR);
         }
         // SAFETY: non-null message pointers reference a valid `pam_message`.
-        let (style, text) = unsafe { ((*message).msg_style, read_c_string((*message).msg)) };
+        let message = unsafe { &*message };
 
-        let answer = match PamMessageStyle::from(style) {
-            PamMessageStyle::PROMPT_ECHO_OFF => Some(data.password.as_ptr()),
-            PamMessageStyle::PROMPT_ECHO_ON => Some(data.user.as_ptr()),
-            PamMessageStyle::ERROR_MSG => {
-                if !text.is_empty() {
-                    (data.progress)(text.clone());
-                    data.errors.push(text);
-                }
-                None
+        let echo = match message.msg_style {
+            style if style == PamMessageStyle::PROMPT_ECHO_OFF as c_int => false,
+            style if style == PamMessageStyle::PROMPT_ECHO_ON as c_int => true,
+            style
+                if style == PamMessageStyle::TEXT_INFO as c_int
+                    || style == PamMessageStyle::ERROR_MSG as c_int =>
+            {
+                data.progress(message.msg, style == PamMessageStyle::ERROR_MSG as c_int);
+                // A zeroed response is correct for informational messages.
+                continue;
             }
-            PamMessageStyle::TEXT_INFO => {
-                if !text.is_empty() {
-                    (data.progress)(text.clone());
-                    data.infos.push(text);
-                }
-                None
-            }
+            _ => return Err(PamReturnCode::CONV_ERR),
         };
 
-        let Some(answer) = answer else {
-            // A zeroed `resp` is the correct reply to a non-prompt message.
-            continue;
+        let answer = data
+            .answer(echo, message.msg)
+            .ok_or(PamReturnCode::CONV_ERR)?;
+        if answer.as_bytes().contains(&0) {
+            return Err(PamReturnCode::CONV_ERR);
+        }
+        // strndup reads at most len bytes, adds a NUL and uses PAM's C
+        // allocator. This avoids a second Rust-owned secret in a CString.
+        let source = if answer.is_empty() {
+            c"".as_ptr()
+        } else {
+            answer.as_ptr().cast()
         };
-        let copy = unsafe { libc::strdup(answer) };
+        let copy = unsafe { libc::strndup(source, answer.len()) };
         if copy.is_null() {
-            unsafe { free_responses(responses, count) };
-            return PamReturnCode::BUF_ERR as c_int;
+            return Err(PamReturnCode::BUF_ERR);
         }
         // SAFETY: `index < count`, so this slot is inside the calloc'd array.
         unsafe { (*responses.add(index)).resp = copy };
     }
 
-    unsafe { *out = responses };
-    PamReturnCode::SUCCESS as c_int
+    if data.stopped() {
+        return Err(PamReturnCode::CONV_ERR);
+    }
+    Ok(())
 }
 
 /// Runs one authentication attempt against `service` for `user`.
 ///
-/// Blocking: PAM deliberately delays failed attempts. Call this from a
-/// worker thread. `progress` is invoked synchronously, on this thread, for
-/// every informational or error message the stack produces mid-attempt
-/// (for example `pam_u2f`'s "Please touch the device").
-///
-/// The password is zeroed before this function returns, on every path.
+/// Blocking: PAM can delay failed attempts or wait for input or hardware.
 pub fn authenticate(
     service: &str,
     user: &CStr,
-    password: &str,
-    progress: &mut dyn FnMut(String),
+    request: AuthRequest,
+    events: &Sender<AuthEvent>,
 ) -> Outcome {
-    let (Ok(service_c), Ok(password_c)) = (CString::new(service), CString::new(password)) else {
-        return Outcome::Failed("service or password contains a NUL byte".to_owned());
+    let Ok(service_c) = CString::new(service) else {
+        return Outcome::Failed("PAM service contains a NUL byte".to_owned());
     };
 
     let mut data = Conversation {
-        user: user.to_owned(),
-        password: password_c,
+        request,
+        events,
         errors: Vec::new(),
-        infos: Vec::new(),
-        progress,
+        failed: false,
     };
+    if data.stopped() {
+        return conversation_failed();
+    }
+    // Access the context through this pointer between calls: PAM may
+    // mutably borrow it in the callback during any call on the handle.
+    let data = &raw mut data;
+    let stopped = || unsafe { (*data).stopped() };
+    let failure_text = |pam, status| unsafe { describe(pam, status, &(*data).errors) };
     let conversation = PamConversation {
         conv: Some(converse),
-        data_ptr: ptr::from_mut(&mut data).cast::<c_void>(),
+        data_ptr: data.cast::<c_void>(),
     };
 
     let mut handle: *const PamHandle = ptr::null();
@@ -227,7 +294,6 @@ pub fn authenticate(
         )
     });
     if started != PamReturnCode::SUCCESS || handle.is_null() {
-        zero(&mut data.password);
         return Outcome::Failed(format!(
             "pam_start for service `{service}` failed: {started:?}"
         ));
@@ -240,10 +306,15 @@ pub fn authenticate(
     // DISALLOW_NULL_AUTHTOK: never let an account with an empty password
     // unlock the screen, regardless of what the inherited stack permits.
     let auth = wrapped::authenticate(pam, PamFlag::DISALLOW_NULL_AUTHTOK);
+    // If hardware authenticated without a prompt, don't reuse the original
+    // entry for a new prompt during account management or credential refresh.
+    unsafe { (*data).request.password.zeroize() };
     // `pam_end` wants the status of the last call made on the handle.
     let mut last = auth;
-    let outcome = if auth != PamReturnCode::SUCCESS {
-        Outcome::Denied(describe(pam, auth, &data.errors))
+    let outcome = if stopped() {
+        conversation_failed()
+    } else if auth != PamReturnCode::SUCCESS {
+        Outcome::Denied(failure_text(&mut *pam, auth))
     } else if !matches_user(pam, user) {
         user_changed()
     } else {
@@ -252,11 +323,13 @@ pub fn authenticate(
         let account = wrapped::acct_mgmt(pam, PamFlag::DISALLOW_NULL_AUTHTOK);
         last = account;
         match account {
+            PamReturnCode::SUCCESS if stopped() => conversation_failed(),
             PamReturnCode::SUCCESS if !matches_user(pam, user) => user_changed(),
             PamReturnCode::SUCCESS => {
                 // Best effort: refresh Kerberos tickets and friends so a
                 // long lock does not leave stale credentials behind.
                 let refreshed = wrapped::setcred(pam, PamFlag::REFRESH_CRED);
+                last = refreshed;
                 if refreshed != PamReturnCode::SUCCESS {
                     debug!("pam_setcred(REFRESH_CRED) returned {refreshed:?}");
                 }
@@ -269,20 +342,23 @@ pub fn authenticate(
             PamReturnCode::NEW_AUTHTOK_REQD => {
                 Outcome::Denied("password has expired; log in on a TTY to change it".to_owned())
             }
-            other => Outcome::Denied(describe(pam, other, &data.errors)),
+            other => Outcome::Denied(failure_text(&mut *pam, other)),
         }
     };
-
-    for info in &data.infos {
-        debug!("pam: {info}");
-    }
 
     let ended = wrapped::end(pam, last);
     if ended != PamReturnCode::SUCCESS {
         warn!("pam_end returned {ended:?}");
     }
-    zero(&mut data.password);
-    outcome
+    if stopped() {
+        conversation_failed()
+    } else {
+        outcome
+    }
+}
+
+fn conversation_failed() -> Outcome {
+    Outcome::Failed("PAM conversation ended before authentication completed".to_owned())
 }
 
 // PAM modules can replace PAM_USER, but the lock may only authenticate
@@ -321,40 +397,202 @@ fn describe(pam: &mut PamHandle, code: PamReturnCode, errors: &[String]) -> Stri
     }
 }
 
-/// Overwrites a secret in place with volatile writes the optimizer is not
-/// allowed to elide, then drops it.
-///
-/// This is best effort: `CString::new` already made one heap copy of the
-/// GTK entry's buffer, and libpam copies it again. It removes the longest
-/// lived copy, which is the one that would otherwise sit in the daemon's
-/// heap for the rest of the session.
-fn zero(secret: &mut CString) {
-    let taken = mem::take(secret);
-    let mut bytes = taken.into_bytes();
-    for byte in &mut bytes {
-        // SAFETY: `byte` is a live, aligned, writable `u8`.
-        unsafe { ptr::write_volatile(byte, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    drop(bytes);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use PamMessageStyle::{ERROR_MSG, PROMPT_ECHO_OFF, PROMPT_ECHO_ON, TEXT_INFO};
+    use async_channel::Receiver;
+
+    fn secret(answer: &str) -> AuthAnswer {
+        AuthAnswer::new(answer.to_owned())
+    }
 
     #[test]
     fn rejects_embedded_nul_bytes() {
+        let (request, _reply) = AuthRequest::new(1, secret("initial"));
+        let (events, _receive) = async_channel::unbounded();
         assert!(matches!(
-            authenticate("log\0in", c"user", "secret", &mut |_| {}),
+            authenticate("log\0in", c"user", request, &events),
             Outcome::Failed(_)
         ));
     }
 
+    fn fake_turn(
+        data: &mut Conversation<'_>,
+        messages: &[(PamMessageStyle, &CStr)],
+    ) -> Result<Vec<Option<String>>, PamReturnCode> {
+        let mut messages: Vec<_> = messages
+            .iter()
+            .map(|&(style, text)| PamMessage {
+                msg_style: style as c_int,
+                msg: text.as_ptr(),
+            })
+            .collect();
+        let mut pointers: Vec<_> = messages.iter_mut().map(ptr::from_mut).collect();
+        let mut out = ptr::null_mut();
+        let status = PamReturnCode::from(converse(
+            pointers.len().try_into().unwrap(),
+            pointers.as_mut_ptr(),
+            &mut out,
+            ptr::from_mut(data).cast(),
+        ));
+        if status != PamReturnCode::SUCCESS {
+            assert!(out.is_null());
+            return Err(status);
+        }
+        assert!(!out.is_null());
+        // SAFETY: success passed ownership of a complete response array to us.
+        let answers = unsafe {
+            let answers = std::slice::from_raw_parts(out, messages.len())
+                .iter()
+                .map(|response| {
+                    assert_eq!(response.resp_retcode, 0);
+                    (!response.resp.is_null())
+                        .then(|| CStr::from_ptr(response.resp).to_str().unwrap().to_owned())
+                })
+                .collect();
+            free_responses(out, messages.len());
+            answers
+        };
+        Ok(answers)
+    }
+
+    fn expect_prompt(events: &Receiver<AuthEvent>, id: u64, message: &str, echo: bool) {
+        let AuthEvent::Prompt { generation, prompt } = events.recv_blocking().unwrap() else {
+            panic!("expected a PAM prompt");
+        };
+        assert_eq!(generation, id);
+        assert_eq!(prompt.message, message);
+        assert_eq!(prompt.echo, echo);
+    }
+
+    fn expect_progress(events: &Receiver<AuthEvent>, id: u64, expected: &str) {
+        let AuthEvent::Progress {
+            generation,
+            message,
+        } = events.recv_blocking().unwrap()
+        else {
+            panic!("expected live PAM status");
+        };
+        assert_eq!(generation, id);
+        assert_eq!(message, expected);
+    }
+
     #[test]
-    fn zeroing_clears_the_buffer() {
-        let mut secret = CString::new("hunter2").unwrap();
-        zero(&mut secret);
-        assert!(secret.as_bytes().is_empty());
+    fn mixed_pam_batch_and_later_turn_get_distinct_answers() {
+        let (request, reply) = AuthRequest::new(1, secret("initial"));
+        let (events, receive) = async_channel::unbounded();
+        let worker = std::thread::spawn(move || {
+            let mut data = Conversation {
+                request,
+                events: &events,
+                errors: Vec::new(),
+                failed: false,
+            };
+            assert_eq!(
+                fake_turn(
+                    &mut data,
+                    &[
+                        (TEXT_INFO, c"Touch your token"),
+                        (PROMPT_ECHO_OFF, c"Password:"),
+                        (PROMPT_ECHO_ON, c"Token name:"),
+                        (ERROR_MSG, c"One attempt remaining"),
+                        (PROMPT_ECHO_OFF, c"One-time code:"),
+                    ],
+                ),
+                Ok(vec![
+                    None,
+                    Some("initial".to_owned()),
+                    Some("visible".to_owned()),
+                    None,
+                    Some("otp".to_owned()),
+                ]),
+            );
+            assert_eq!(data.errors, ["One attempt remaining"]);
+            assert_eq!(
+                fake_turn(&mut data, &[(PROMPT_ECHO_OFF, c"Recovery code:")]),
+                Ok(vec![Some("recovery".to_owned())]),
+            );
+        });
+        expect_progress(&receive, 1, "Touch your token");
+        expect_prompt(&receive, 1, "Token name:", true);
+        reply.try_send(secret("visible")).unwrap();
+        expect_progress(&receive, 1, "One attempt remaining");
+        expect_prompt(&receive, 1, "One-time code:", false);
+        reply.try_send(secret("otp")).unwrap();
+        expect_prompt(&receive, 1, "Recovery code:", false);
+        reply.try_send(secret("recovery")).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn blank_initial_submission_keeps_hardware_progress_and_waits_for_fallback_answer() {
+        let (request, reply) = AuthRequest::new(2, secret(""));
+        let (events, receive) = async_channel::unbounded();
+        let worker = std::thread::spawn(move || {
+            let mut data = Conversation {
+                request,
+                events: &events,
+                errors: Vec::new(),
+                failed: false,
+            };
+            assert_eq!(
+                fake_turn(&mut data, &[(TEXT_INFO, c"Touch your token")]),
+                Ok(vec![None]),
+            );
+            assert_eq!(
+                fake_turn(&mut data, &[(PROMPT_ECHO_OFF, c"Password or TOTP:")]),
+                Ok(vec![Some("fallback".to_owned())]),
+            );
+        });
+        expect_progress(&receive, 2, "Touch your token");
+        expect_prompt(&receive, 2, "Password or TOTP:", false);
+        reply.try_send(secret("fallback")).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn closing_reply_channel_aborts_a_partially_answered_turn() {
+        let (request, reply) = AuthRequest::new(3, secret("initial"));
+        let (events, receive) = async_channel::unbounded();
+        let worker = std::thread::spawn(move || {
+            let mut data = Conversation {
+                request,
+                events: &events,
+                errors: Vec::new(),
+                failed: false,
+            };
+            assert_eq!(
+                fake_turn(
+                    &mut data,
+                    &[
+                        (PROMPT_ECHO_OFF, c"Password:"),
+                        (PROMPT_ECHO_OFF, c"One-time code:"),
+                    ],
+                ),
+                Err(PamReturnCode::CONV_ERR),
+            );
+            assert!(data.stopped());
+        });
+        expect_prompt(&receive, 3, "One-time code:", false);
+        drop(reply);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn embedded_nul_answer_fails_without_handing_a_truncated_secret_to_pam() {
+        let (request, _reply) = AuthRequest::new(4, secret("prefix\0suffix"));
+        let (events, _receive) = async_channel::unbounded();
+        let mut data = Conversation {
+            request,
+            events: &events,
+            errors: Vec::new(),
+            failed: false,
+        };
+        assert_eq!(
+            fake_turn(&mut data, &[(PROMPT_ECHO_OFF, c"Password:")]),
+            Err(PamReturnCode::CONV_ERR),
+        );
+        assert!(data.failed);
     }
 }

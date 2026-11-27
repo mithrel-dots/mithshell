@@ -15,12 +15,12 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread,
 };
 
-use async_channel::Sender;
+use async_channel::{Receiver, Sender};
 use log::info;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroizing;
 
 pub use pam::Outcome;
 
@@ -43,39 +43,43 @@ pub(crate) fn auth_event_is_current(current: u64, busy: bool, incoming: u64) -> 
 /// the session modules `login` runs.
 const MITHSHELL_SERVICE_FILE: &str = "/etc/pam.d/mithshell";
 
-/// A password submitted from the lock screen.
-///
-/// `generation` lets the UI discard the answer to an attempt it has already
-/// abandoned (for example because the session was torn down while a slow
-/// PAM module was still deliberating).
-///
-/// This request owns the secret and wipes it on drop, including when a send
-/// fails or a queued request is discarded without being authenticated.
+pub type AuthAnswer = Zeroizing<String>;
+
+/// Owns the first answer and receives any later answers for this attempt.
 pub struct AuthRequest {
-    pub generation: u64,
-    pub password: String,
+    generation: u64,
+    password: AuthAnswer,
+    answers: Receiver<AuthAnswer>,
 }
 
-impl Zeroize for AuthRequest {
-    fn zeroize(&mut self) {
-        self.password.zeroize();
+impl AuthRequest {
+    /// The session owns the only answer sender. Dropping it cancels the attempt
+    /// and releases a worker blocked on a prompt, even if GTK has stopped.
+    pub fn new(generation: u64, password: AuthAnswer) -> (Self, Sender<AuthAnswer>) {
+        let (reply, answers) = async_channel::bounded(1);
+        (
+            Self {
+                generation,
+                password,
+                answers,
+            },
+            reply,
+        )
     }
 }
 
-impl Drop for AuthRequest {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
+pub struct AuthPrompt {
+    pub message: String,
+    pub echo: bool,
 }
-
-impl ZeroizeOnDrop for AuthRequest {}
 
 /// A message from the authentication worker for a given attempt.
 pub enum AuthEvent {
     /// A `PAM_TEXT_INFO`/`PAM_ERROR_MSG` message arriving mid-attempt, for
-    /// example `pam_u2f`'s "Please touch the device". Zero or more of these
-    /// precede the terminal `Result` for the same generation.
+    /// example `pam_u2f`'s "Please touch the device".
     Progress { generation: u64, message: String },
+    /// One question awaiting one answer, including in multi-message batches.
+    Prompt { generation: u64, prompt: AuthPrompt },
     /// PAM's final verdict on the attempt.
     Result { generation: u64, outcome: Outcome },
 }
@@ -170,26 +174,25 @@ fn lookup_user() -> Option<CString> {
 pub fn start_authenticator(
     service: &'static str,
     events: Sender<AuthEvent>,
-) -> (Sender<AuthRequest>, JoinHandle<()>) {
+) -> Sender<AuthRequest> {
     let (sender, receiver) = async_channel::unbounded::<AuthRequest>();
-    let handle = thread::spawn(move || {
+    // A PAM module may block on hardware or policy even after cancellation.
+    // Do not join it on the GTK thread during shutdown.
+    thread::spawn(move || {
         let _ = lookup_user();
         while let Ok(request) = receiver.recv_blocking() {
+            if request.answers.is_closed() {
+                continue;
+            }
             let generation = request.generation;
             // Resolve the UID for every attempt so transient NSS failures
             // recover and an old account name is never used for PAM.
             let outcome = if let Some(user) = lookup_user() {
-                pam::authenticate(service, &user, &request.password, &mut |message| {
-                    let _ = events.send_blocking(AuthEvent::Progress {
-                        generation,
-                        message,
-                    });
-                })
+                pam::authenticate(service, &user, request, &events)
             } else {
+                drop(request);
                 Outcome::Failed("cannot resolve the account for the session UID".to_owned())
             };
-            // Wipe before publishing the verdict, not at the end of the loop.
-            drop(request);
             if events
                 .send_blocking(AuthEvent::Result {
                     generation,
@@ -201,20 +204,21 @@ pub fn start_authenticator(
             }
         }
     });
-    (sender, handle)
+    sender
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::{Zeroize, ZeroizeOnDrop};
 
     fn assert_password_wiped(mut request: AuthRequest) {
         fn requires_wipe_on_drop<T: ZeroizeOnDrop>(_: &T) {}
-        requires_wipe_on_drop(&request);
+        requires_wipe_on_drop(&request.password);
         let address = request.password.as_ptr().addr();
         let length = request.password.len();
         let capacity = request.password.capacity();
-        request.zeroize();
+        request.password.zeroize();
         assert!(request.password.is_empty());
         assert_eq!(request.password.capacity(), capacity);
         assert_eq!(request.password.as_ptr().addr(), address);
@@ -227,29 +231,27 @@ mod tests {
 
     #[test]
     fn owned_request_wipes_the_original_password_allocation() {
-        assert_password_wiped(AuthRequest {
-            generation: next_auth_generation(),
-            password: "test password".to_owned(),
-        });
+        let (request, _reply) = AuthRequest::new(
+            next_auth_generation(),
+            Zeroizing::new("test password".to_owned()),
+        );
+        assert_password_wiped(request);
     }
 
     #[test]
     fn rejected_and_queued_requests_retain_zeroizing_ownership() {
         let (sender, receiver) = async_channel::unbounded();
-        sender
-            .try_send(AuthRequest {
-                generation: next_auth_generation(),
-                password: "queued password".to_owned(),
-            })
-            .unwrap();
+        let (queued, _queued_reply) = AuthRequest::new(
+            next_auth_generation(),
+            Zeroizing::new("queued password".to_owned()),
+        );
+        let (rejected, _rejected_reply) = AuthRequest::new(
+            next_auth_generation(),
+            Zeroizing::new("rejected password".to_owned()),
+        );
+        sender.try_send(queued).unwrap();
         receiver.close();
-        let rejected = sender
-            .try_send(AuthRequest {
-                generation: next_auth_generation(),
-                password: "rejected password".to_owned(),
-            })
-            .unwrap_err()
-            .into_inner();
+        let rejected = sender.try_send(rejected).unwrap_err().into_inner();
         assert_password_wiped(rejected);
         assert_password_wiped(receiver.try_recv().unwrap());
     }
@@ -258,7 +260,16 @@ mod tests {
     fn late_auth_events_cannot_authorize_a_replacement_session() {
         let (sender, receiver) = async_channel::unbounded();
         let old_attempt = next_auth_generation();
-        // Model a slow worker completing after the old session was discarded.
+        // Model a slow worker asking and completing after the old session was discarded.
+        sender
+            .try_send(AuthEvent::Prompt {
+                generation: old_attempt,
+                prompt: AuthPrompt {
+                    message: "Old question".to_owned(),
+                    echo: true,
+                },
+            })
+            .unwrap();
         sender
             .try_send(AuthEvent::Result {
                 generation: old_attempt,
@@ -267,10 +278,15 @@ mod tests {
             .unwrap();
         assert!(!auth_event_is_current(0, false, old_attempt));
         let new_attempt = next_auth_generation();
-        let AuthEvent::Result { generation, .. } = receiver.try_recv().unwrap() else {
-            panic!("expected a fake authentication result");
-        };
-        assert!(!auth_event_is_current(new_attempt, true, generation));
+        for _ in 0..2 {
+            let generation = match receiver.try_recv().unwrap() {
+                AuthEvent::Prompt { generation, .. } | AuthEvent::Result { generation, .. } => {
+                    generation
+                }
+                _ => panic!("expected an old prompt or verdict"),
+            };
+            assert!(!auth_event_is_current(new_attempt, true, generation));
+        }
         assert!(auth_event_is_current(new_attempt, true, new_attempt));
         // Once resolved, duplicate results/progress are no longer authoritative.
         assert!(!auth_event_is_current(new_attempt, false, new_attempt));

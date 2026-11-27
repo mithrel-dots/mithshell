@@ -614,12 +614,16 @@ physical touch. The service is resolved once at startup:
   ```
 
   Here the lock screen will wait for a YubiKey touch first (the `cue`
-  option's "Please touch the device" message is forwarded live to the card's
-  status line as it happens, not just a static "Authenticating..."), falling
-  through to a TOTP code from `pam_google_authenticator` typed into the same
-  password field if no key is touched. No lock-specific configuration is
-  needed for this to work; it is exactly what `/etc/pam.d/login` already
-  describes.
+  option's "Please touch the device" message appears live on the card),
+  falling through to a TOTP code from `pam_google_authenticator` typed into
+  the same field if needed.
+
+Type a password or TOTP up front to answer the first hidden prompt, or press
+Enter on a blank field to start a hardware check. If PAM needs more input,
+the card shows one question at a time and masks answers when PAM requests it.
+The lock authenticates the passwd account for the session's real UID. If
+that account cannot be resolved, authentication fails closed and the next
+attempt looks it up again.
 
 Set `pam_service` to override the choice. Authentication additionally runs
 `pam_acct_mgmt`, so expired and disabled accounts cannot unlock, and passes
@@ -628,7 +632,7 @@ what the inherited stack permits.
 
 #### Behavior
 
-Every output gets its own card and they share one password buffer, so it does
+Every output gets its own card and they share one input buffer, so it does
 not matter which screen has keyboard focus. `Escape` clears the field instead
 of dismissing the lock, and a Caps Lock warning appears while the modifier is
 active. `mithshell reload` is refused while locked, since reloading rebuilds
