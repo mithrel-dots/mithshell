@@ -3,6 +3,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{
         fs::PermissionsExt,
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -263,32 +264,37 @@ pub fn prepare_runtime_socket(path: &Path) -> Result<()> {
 /// runtime dir, an unexpected setuid path) should not by itself be enough
 /// to unlock the session.
 fn verify_peer_is_this_user(stream: &UnixStream) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
+    // SAFETY: geteuid has no preconditions.
+    verify_peer_uid(stream, unsafe { libc::geteuid() })
+}
 
-    // SAFETY: `stream.as_raw_fd()` is a valid, open socket for the
-    // lifetime of this call, `ucred` is a plain-old-data struct with no
-    // invalid bit patterns, and `len` starts at its size as required by
-    // `getsockopt(2)`.
-    let credentials = unsafe {
-        let mut ucred: libc::ucred = std::mem::zeroed();
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let result = libc::getsockopt(
+pub(crate) fn verify_peer_uid(stream: &impl AsRawFd, expected_uid: u32) -> Result<()> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let expected_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut len = expected_len;
+    // SAFETY: the socket fd is live and both output buffers are writable.
+    let result = unsafe {
+        libc::getsockopt(
             stream.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
-            std::ptr::from_mut(&mut ucred).cast::<libc::c_void>(),
+            std::ptr::from_mut(&mut credentials).cast(),
             &mut len,
-        );
-        if result != 0 {
-            bail!("SO_PEERCRED failed: {}", std::io::Error::last_os_error());
-        }
-        ucred
+        )
     };
-
-    let our_uid = unsafe { libc::geteuid() };
-    if credentials.uid != our_uid {
+    if result != 0 {
+        bail!("SO_PEERCRED failed: {}", std::io::Error::last_os_error());
+    }
+    if len != expected_len {
+        bail!("SO_PEERCRED returned {len} bytes; expected {expected_len}");
+    }
+    if credentials.uid != expected_uid {
         bail!(
-            "peer uid {} does not match daemon uid {our_uid}",
+            "peer uid {} does not match effective uid {expected_uid}",
             credentials.uid
         );
     }

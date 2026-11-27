@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     env,
     ffi::OsString,
-    os::unix::{fs::MetadataExt, io::AsRawFd},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         OnceLock,
@@ -17,6 +17,8 @@ use async_channel::{Receiver, Sender};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+
+use crate::ipc::verify_peer_uid;
 
 mod transport;
 use transport::{IO_TIMEOUT, Transport};
@@ -80,7 +82,7 @@ async fn connect_verified(path: &Path) -> Result<tokio::net::UnixStream, String>
     let stream = tokio::net::UnixStream::connect(path)
         .await
         .map_err(|error| error.to_string())?;
-    verify_peer_uid(&stream, uid)?;
+    verify_peer_uid(&stream, uid).map_err(|error| format!("TarraGon: {error}"))?;
     Ok(stream)
 }
 
@@ -94,34 +96,6 @@ fn validate_fallback_path(path: &Path, uid: u32) -> Result<(), String> {
     }
     if !socket.file_type().is_socket() || socket.uid() != uid {
         return Err("Unsafe TarraGon fallback socket".into());
-    }
-    Ok(())
-}
-
-fn verify_peer_uid(stream: &impl AsRawFd, expected_uid: u32) -> Result<(), String> {
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the fd is live, and credentials/length are valid writable buffers.
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::from_mut(&mut credentials).cast(),
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(format!(
-            "SO_PEERCRED failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if length as usize != std::mem::size_of::<libc::ucred>() || credentials.uid != expected_uid {
-        return Err(format!(
-            "TarraGon peer uid {} does not match effective uid {expected_uid}",
-            credentials.uid
-        ));
     }
     Ok(())
 }
