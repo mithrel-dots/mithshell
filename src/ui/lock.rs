@@ -404,6 +404,7 @@ pub struct LockSession {
     syncing: Cell<bool>,
     intent: Cell<LockIntent>,
     exit_ticket: Cell<u64>,
+    exit_source: RefCell<Option<glib::SourceId>>,
     clock_source: RefCell<Option<glib::SourceId>>,
     caps_handler: RefCell<Option<(gdk::Device, glib::SignalHandlerId)>>,
 }
@@ -439,6 +440,7 @@ impl LockSession {
             syncing: Cell::new(false),
             intent: Cell::new(LockIntent::Hold),
             exit_ticket: Cell::new(0),
+            exit_source: RefCell::new(None),
             clock_source: RefCell::new(None),
             caps_handler: RefCell::new(None),
         });
@@ -520,6 +522,7 @@ impl LockSession {
         if previous == LockIntent::Hold && !self.busy.get() {
             return false;
         }
+        self.cancel_exit_timer();
         self.reset_auth_ui();
         for window in self.windows.borrow().values() {
             if let Some(content) = window.content.upgrade() {
@@ -866,14 +869,22 @@ impl LockSession {
             window.fade_out(duration_ms);
         }
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(
+        let source = glib::timeout_add_local_once(
             std::time::Duration::from_millis(u64::from(duration_ms)),
             move || {
                 if let Some(session) = weak.upgrade() {
+                    session.exit_source.borrow_mut().take();
                     session.finish_exit(ticket);
                 }
             },
         );
+        *self.exit_source.borrow_mut() = Some(source);
+    }
+
+    fn cancel_exit_timer(&self) {
+        if let Some(source) = self.exit_source.borrow_mut().take() {
+            source.remove();
+        }
     }
 
     fn reset_auth_ui(&self) {
@@ -899,6 +910,7 @@ impl LockSession {
     }
 
     fn end(self: &Rc<Self>) {
+        self.cancel_exit_timer();
         if !matches!(self.intent.get(), LockIntent::Ending { .. }) {
             self.intent.set(LockIntent::Ending { relock: false });
             self.detach_windows();
@@ -1019,6 +1031,7 @@ impl LockSession {
     /// Drops our references and stops our own timers; the library destroys
     /// the lock surfaces itself. Idempotent (`failed`/`unlocked` + `Drop`).
     fn teardown(&self) {
+        self.cancel_exit_timer();
         if let Some((keyboard, handler)) = self.caps_handler.borrow_mut().take() {
             keyboard.disconnect(handler);
         }
