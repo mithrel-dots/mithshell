@@ -2237,6 +2237,9 @@ fn circle_integration_real_widgets_and_callbacks() {
         island.update_media(Some(&media));
     }
     assert!(saw_intermediate, "artwork must move across multiple frames");
+    wait_for_gtk("media circle expansion", || {
+        !island.circle_animation_active()
+    });
     assert_eq!(
         media_host.frame().unwrap().rect.width,
         super::media_circle::EXPANDED_SIZE.width
@@ -2257,6 +2260,10 @@ fn circle_integration_real_widgets_and_callbacks() {
     assert_eq!(media_host.test_visible_page().as_deref(), Some("hover"));
     assert_eq!(media_host.test_opacity(), 1.0);
     let reversing_frame = media_host.frame();
+    assert!(
+        reversing_frame.unwrap().rect.width < super::media_circle::EXPANDED_SIZE.width,
+        "media reversal must start from a rendered collapse frame"
+    );
     let reversing_art = artwork.compute_bounds(media_host.widget());
     media_host.dispatch(super::circle::Event::Pointer(true));
     island.relayout_circles();
@@ -2275,11 +2282,11 @@ fn circle_integration_real_widgets_and_callbacks() {
     );
     media_host.dispatch(super::circle::Event::Pointer(false));
     island.relayout_circles();
-    for _ in 0..11 {
-        pump(std::time::Duration::from_millis(40));
+    wait_for_gtk("media circle collapse", || {
         assert_eq!(media_host.test_opacity(), 1.0);
         assert_eq!(artwork.parent(), art_parent);
-    }
+        !island.circle_animation_active()
+    });
     assert_eq!(media_host.test_visible_page().as_deref(), Some("compact"));
     assert_eq!(
         artwork.compute_bounds(media_host.widget()),
@@ -2373,6 +2380,9 @@ fn circle_integration_real_widgets_and_callbacks() {
             saw_intermediate,
             "tray must expand over multiple painted frames"
         );
+        wait_for_gtk("tray circle expansion", || {
+            !fixture.circle_animation_active()
+        });
         assert_eq!(
             host.frame(),
             Some(expanded),
@@ -2386,7 +2396,9 @@ fn circle_integration_real_widgets_and_callbacks() {
             Some(expanded),
             "reversal starts at the painted frame"
         );
-        pump(std::time::Duration::from_millis(80));
+        wait_for_gtk("first tray collapse frame", || {
+            host.frame() != Some(expanded)
+        });
         let reversing = host.frame().unwrap();
         assert!(reversing.rect.width < expanded.rect.width);
         assert!(reversing.rect.width > compact.rect.width);
@@ -2400,14 +2412,14 @@ fn circle_integration_real_widgets_and_callbacks() {
         assert_eq!(host.frame(), Some(expanded));
         host.dispatch(super::circle::Event::Pointer(false));
         fixture.relayout_circles();
-        for _ in 0..8 {
-            pump(std::time::Duration::from_millis(40));
+        wait_for_gtk("tray circle collapse", || {
             assert_eq!(
                 host.test_opacity(),
                 1.0,
                 "tray backdrop must stay visible on exit"
             );
-        }
+            !fixture.circle_animation_active()
+        });
         assert_eq!(host.frame(), Some(compact));
 
         fixture.animations_enabled.set(false);
