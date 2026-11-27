@@ -176,6 +176,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                     raise RuntimeError("Broadway rendering client exited: " + browser_log.read_text())
                 test_env = env.copy()
                 test_env["MITHSHELL_PRIVATE_NOTIFICATION_BUS"] = "1"
+                theme_save_test = test == "app::tests::theme_override_is_replaced_atomically_and_survives_invalid_reset"
                 completed = subprocess.run(
                     ["dbus-run-session", "--", binary, test,
                      "--ignored", "--exact", "--test-threads=1", "--nocapture"],
@@ -184,6 +185,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    umask=0o022 if theme_save_test else -1,
                 )
                 print(f"\n== {test} ==")
                 print(completed.stdout, end="")

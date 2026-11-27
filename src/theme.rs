@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
@@ -343,16 +344,18 @@ fn publish_state_file(directory: &Path, name: &str, contents: &[u8]) -> Result<P
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     let destination = directory.join(name);
+    let is_override = name == OVERRIDE_FILE;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if is_override {
+        options.mode(0o600);
+    }
     // CLI and daemon writes can overlap, so each publish needs its own temporary file.
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let (temporary, mut file) = loop {
         let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let temporary = directory.join(format!(".{name}.{}.{sequence}.tmp", std::process::id()));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
+        match options.open(&temporary) {
             Ok(file) => break (temporary, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -364,6 +367,10 @@ fn publish_state_file(directory: &Path, name: &str, contents: &[u8]) -> Result<P
     let result = (|| -> Result<()> {
         file.write_all(contents)
             .with_context(|| format!("failed to write {}", temporary.display()))?;
+        if is_override {
+            file.sync_all()
+                .with_context(|| format!("failed to sync {}", temporary.display()))?;
+        }
         fs::rename(&temporary, &destination)
             .with_context(|| format!("failed to publish {}", destination.display()))?;
         Ok(())

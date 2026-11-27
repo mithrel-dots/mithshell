@@ -2207,7 +2207,7 @@ mod tests {
     #[test]
     #[ignore = "requires isolated GTK and XDG state; run scripts/run-ui-regressions-gtk.py"]
     fn theme_override_is_replaced_atomically_and_survives_invalid_reset() {
-        use std::{fs, io::Read};
+        use std::{fs, io::Read, os::unix::fs::PermissionsExt};
 
         let directory = isolated_theme_test_runtime().join("theme-reset-test");
         fs::create_dir(&directory).unwrap();
@@ -2221,10 +2221,23 @@ mod tests {
             mode: crate::config::ThemeMode::Dark,
         };
         theme::persist(&override_theme).unwrap();
+        fs::set_permissions(&override_path, fs::Permissions::from_mode(0o600)).unwrap();
         let original = fs::read_to_string(&override_path).unwrap();
         let mut reader = fs::File::open(&override_path).unwrap();
         override_theme.mode = crate::config::ThemeMode::Light;
         theme::persist(&override_theme).unwrap();
+        let mode = fs::metadata(&override_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let reference = override_path.with_file_name("default-mode");
+        fs::write(&reference, "").unwrap();
+        let palette = theme::generate(&AppConfig::default().theme).unwrap();
+        let palette_path = theme::export_palette(&palette).unwrap();
+        assert_eq!(
+            fs::metadata(&palette_path).unwrap().permissions(),
+            fs::metadata(&reference).unwrap().permissions()
+        );
+        fs::remove_file(palette_path).unwrap();
+        fs::remove_file(reference).unwrap();
         let persisted = fs::read_to_string(&override_path).unwrap();
         let mut previous = String::new();
         reader.read_to_string(&mut previous).unwrap();
