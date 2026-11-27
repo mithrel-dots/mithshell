@@ -20,7 +20,7 @@ use log::{debug, error, info, warn};
 
 use crate::{
     cli::{Cli, Command, SetupCommand},
-    config::{self, AppConfig, PaletteEngine},
+    config::{self, AppConfig, PaletteEngine, ThemeConfig},
     hyprland,
     ipc::{self, IncomingRequest, IpcCommand, MonitorTarget, OsdKind, Response},
     latency,
@@ -153,7 +153,7 @@ struct Controller {
     application: Application,
     config_path: PathBuf,
     config: RefCell<AppConfig>,
-    theme_config: RefCell<crate::config::ThemeConfig>,
+    theme_config: RefCell<ThemeConfig>,
     palette: RefCell<Palette>,
     css_provider: CssProvider,
     user_css_provider: CssProvider,
@@ -179,7 +179,7 @@ struct Controller {
     /// never inferred from configuration, so ordinary daemon behavior stays
     /// unchanged.
     no_global_services: bool,
-    theme_sender: Sender<(u64, Result<Palette, String>)>,
+    theme_sender: Sender<ThemeResult>,
     theme_generation: theme::Generation,
     theme_pending: Cell<bool>,
     theme_last_error: RefCell<Option<String>>,
@@ -209,6 +209,12 @@ struct Controller {
     preview_listener: Option<thread::JoinHandle<()>>,
     logind_listener: Option<thread::JoinHandle<()>>,
     _gtk_css_watcher: Option<thread::JoinHandle<()>>,
+}
+
+struct ThemeResult {
+    generation: u64,
+    palette: Result<Palette>,
+    reset: Option<(ThemeConfig, Sender<Result<()>>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,14 +658,20 @@ impl Controller {
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             while let Ok(incoming) = receiver.recv().await {
-                if incoming.respond_to.is_closed() {
-                    continue;
-                }
-                let response = weak.upgrade().map_or_else(
-                    || Response::error("daemon is shutting down"),
-                    |controller| controller.handle_command(incoming.request.command),
-                );
-                let _ = incoming.respond_to.try_send(response);
+                // A reset waiting for palette generation must not block newer requests.
+                let weak = weak.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    if incoming.respond_to.is_closed() {
+                        return;
+                    }
+                    let response = match weak.upgrade() {
+                        Some(controller) => {
+                            controller.handle_command(incoming.request.command).await
+                        }
+                        None => Response::error("daemon is shutting down"),
+                    };
+                    let _ = incoming.respond_to.try_send(response);
+                });
             }
         });
     }
@@ -1264,36 +1276,50 @@ impl Controller {
         // its revision-tagged Closed event reconciles the UI afterwards.
     }
 
-    fn attach_theme(self: &Rc<Self>, receiver: Receiver<(u64, Result<Palette, String>)>) {
+    fn attach_theme(self: &Rc<Self>, receiver: Receiver<ThemeResult>) {
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
-            while let Ok((generation, result)) = receiver.recv().await {
+            while let Ok(ThemeResult {
+                generation,
+                palette,
+                reset,
+            }) = receiver.recv().await
+            {
                 let Some(controller) = weak.upgrade() else {
                     break;
                 };
                 if !controller.theme_generation.accepts(generation) {
+                    if let Some((_, reply)) = reset {
+                        let _ = reply.try_send(Err(anyhow::anyhow!("theme reset superseded")));
+                    }
                     continue;
                 }
                 controller.theme_pending.set(false);
-                match result {
-                    Ok(palette) => {
-                        // Publication is serialized with acceptance on the GTK
-                        // thread; background workers must never export directly.
-                        if let Err(error) = theme::export_palette(&palette) {
-                            warn!("failed to export current palette: {error:#}");
-                            *controller.theme_last_error.borrow_mut() =
-                                Some(format!("palette export failed: {error:#}"));
-                        }
-                        ui::update_styles(&controller.css_provider, &palette);
-                        for island in controller.islands.borrow().values() {
-                            island.update_palette();
-                        }
-                        *controller.palette.borrow_mut() = palette;
+                let result = palette.and_then(|palette| {
+                    if let Some((base, _)) = &reset {
+                        theme::clear_override()?;
+                        *controller.theme_config.borrow_mut() = base.clone();
                     }
-                    Err(message) => {
-                        warn!("theme generation failed: {message}");
-                        *controller.theme_last_error.borrow_mut() = Some(message);
+                    // Publication is serialized with acceptance on the GTK
+                    // thread; background workers must never export directly.
+                    if let Err(error) = theme::export_palette(&palette) {
+                        warn!("failed to export current palette: {error:#}");
+                        *controller.theme_last_error.borrow_mut() =
+                            Some(format!("palette export failed: {error:#}"));
                     }
+                    ui::update_styles(&controller.css_provider, &palette);
+                    for island in controller.islands.borrow().values() {
+                        island.update_palette();
+                    }
+                    *controller.palette.borrow_mut() = palette;
+                    Ok(())
+                });
+                if let Err(error) = &result {
+                    warn!("theme update failed: {error:#}");
+                    *controller.theme_last_error.borrow_mut() = Some(format!("{error:#}"));
+                }
+                if let Some((_, reply)) = reset {
+                    let _ = reply.try_send(result);
                 }
             }
         });
@@ -1354,14 +1380,14 @@ impl Controller {
         });
     }
 
-    fn handle_command(self: &Rc<Self>, command: IpcCommand) -> Response {
-        match self.try_handle_command(command) {
+    async fn handle_command(self: &Rc<Self>, command: IpcCommand) -> Response {
+        match self.try_handle_command(command).await {
             Ok(response) => response,
             Err(error) => Response::error(format!("{error:#}")),
         }
     }
 
-    fn try_handle_command(self: &Rc<Self>, command: IpcCommand) -> Result<Response> {
+    async fn try_handle_command(self: &Rc<Self>, command: IpcCommand) -> Result<Response> {
         // Hidden launchers can still start applications, so reject them while locked.
         if self.lock.borrow().is_some()
             && matches!(
@@ -1569,9 +1595,9 @@ impl Controller {
             )),
             IpcCommand::ThemeReset => {
                 let base = AppConfig::load(&self.config_path)?.theme;
-                theme::clear_override()?;
-                *self.theme_config.borrow_mut() = base.clone();
-                self.generate_theme(base);
+                let (reply, result) = async_channel::bounded(1);
+                self.queue_theme(base, Some(reply));
+                result.recv().await??;
                 Ok(Response::ok("theme override reset"))
             }
         }
@@ -1805,15 +1831,23 @@ impl Controller {
         Ok(())
     }
 
-    fn generate_theme(&self, config: crate::config::ThemeConfig) {
+    fn generate_theme(&self, config: ThemeConfig) {
+        self.queue_theme(config, None);
+    }
+
+    fn queue_theme(&self, config: ThemeConfig, reset: Option<Sender<Result<()>>>) {
         let requires_gtk_thread = matches!(config.engine, PaletteEngine::Gtk);
         let generation = self.theme_generation.next();
         self.theme_pending.set(true);
         self.theme_last_error.borrow_mut().take();
         let sender = self.theme_sender.clone();
         let generate_result = move || {
-            let result = theme::generate(&config).map_err(|error| format!("{error:#}"));
-            let _ = sender.send_blocking((generation, result));
+            let palette = theme::generate(&config);
+            let _ = sender.send_blocking(ThemeResult {
+                generation,
+                palette,
+                reset: reset.map(|reply| (config, reply)),
+            });
         };
         if requires_gtk_thread {
             generate_result();
@@ -2159,6 +2193,7 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn isolated_theme_test_runtime() -> PathBuf {
@@ -2246,11 +2281,12 @@ mod tests {
 
         gtk::init().unwrap();
         let application = Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+        let socket = directory.join("control.sock");
         let controller = Controller::new(
             &application,
             config_path.clone(),
             AppConfig::load(&config_path).unwrap(),
-            ipc::bind_runtime_socket(&directory.join("control.sock")).unwrap(),
+            ipc::bind_runtime_socket(&socket).unwrap(),
             false,
             None,
             true,
@@ -2258,14 +2294,67 @@ mod tests {
         )
         .unwrap();
 
+        let context = glib::MainContext::default();
+        let run = |command| {
+            let socket = socket.clone();
+            context
+                .block_on(gio::spawn_blocking(move || {
+                    ipc::send(&socket, &ipc::Request::new(command)).unwrap()
+                }))
+                .unwrap()
+        };
+        let active_config = controller.theme_config.borrow().clone();
+        controller.generate_theme(active_config);
+        while controller.theme_pending.get() {
+            context.iteration(true);
+        }
+        let active_palette = run(IpcCommand::ThemeCurrent);
+        assert_eq!(active_palette.data.as_ref().unwrap()["source"], "#8aadf4");
         fs::write(&config_path, "[theme\n").unwrap();
-        let response = controller.handle_command(IpcCommand::ThemeReset);
-        let after_failed_reset = fs::read_to_string(&override_path);
-        theme::clear_override().unwrap();
+        let response = run(IpcCommand::ThemeReset);
         assert!(!response.ok);
         assert!(response.message.contains("failed to parse"));
-        assert_eq!(after_failed_reset.unwrap(), persisted);
+        assert_eq!(fs::read_to_string(&override_path).unwrap(), persisted);
+        assert_eq!(run(IpcCommand::ThemeCurrent), active_palette);
+
+        let mut base = AppConfig::default();
+        base.theme.source = crate::config::ThemeSource::Image {
+            path: directory.join("missing.png"),
+        };
+        fs::write(&config_path, toml::to_string(&base).unwrap()).unwrap();
+        let response = run(IpcCommand::ThemeReset);
+        assert!(!response.ok);
+        assert!(response.message.contains("failed to read theme image"));
+        assert_eq!(fs::read_to_string(&override_path).unwrap(), persisted);
+        assert_eq!(run(IpcCommand::ThemeCurrent), active_palette);
         assert_eq!(controller.theme_config.borrow().mode, override_theme.mode);
+
+        fs::write(&config_path, "").unwrap();
+        context.block_on(async {
+            let mut reset = std::pin::pin!(controller.handle_command(IpcCommand::ThemeReset));
+            assert!(futures_util::poll!(reset.as_mut()).is_pending());
+            assert!(
+                controller
+                    .handle_command(IpcCommand::ThemeMode {
+                        mode: crate::config::ThemeMode::Dark,
+                        persist: true,
+                    })
+                    .await
+                    .ok
+            );
+            let response = reset.await;
+            assert_eq!(response, Response::error("theme reset superseded"));
+        });
+        assert_eq!(
+            theme::load_override().unwrap().unwrap().mode,
+            crate::config::ThemeMode::Dark
+        );
+        assert!(run(IpcCommand::ThemeReset).ok);
+        assert!(!override_path.exists());
+        assert_eq!(
+            run(IpcCommand::ThemeCurrent).data,
+            Some(serde_json::to_value(palette).unwrap())
+        );
     }
 
     static TRAY_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -2432,7 +2521,10 @@ mod tests {
         assert!(controller.notification_command_sender.is_closed());
         assert!(controller.logind_sender.is_closed());
 
-        let response = controller.handle_command(IpcCommand::Lock);
+        let response = controller
+            .handle_command(IpcCommand::Lock)
+            .now_or_never()
+            .unwrap();
         assert!(!response.ok);
         assert_eq!(
             response.message,
@@ -2537,18 +2629,23 @@ mod tests {
             assert!(
                 controller
                     .handle_command(IpcCommand::Close {
-                        monitor: MonitorTarget::All
+                        monitor: MonitorTarget::All,
                     })
+                    .now_or_never()
+                    .unwrap()
                     .ok
             );
         };
         let show = |kind, monitor| {
-            controller.handle_command(IpcCommand::Osd {
-                monitor,
-                kind,
-                value: Some(43),
-                timeout_ms: 60_000,
-            })
+            controller
+                .handle_command(IpcCommand::Osd {
+                    monitor,
+                    kind,
+                    value: Some(43),
+                    timeout_ms: 60_000,
+                })
+                .now_or_never()
+                .unwrap()
         };
         for kind in [OsdKind::Volume, OsdKind::Brightness, OsdKind::Workspace] {
             assert!(show(kind, MonitorTarget::Focused).ok);
