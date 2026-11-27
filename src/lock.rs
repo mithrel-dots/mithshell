@@ -1,9 +1,8 @@
-//! Lock screen backend: PAM authentication and the blurred backdrop.
+//! Lock screen backend: PAM authentication and logind integration.
 //!
 //! The UI half lives in [`crate::ui::lock`]. This module owns everything
 //! that must not run on the GTK main thread.
 
-pub mod backdrop;
 pub mod logind;
 mod pam;
 

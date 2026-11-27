@@ -1654,7 +1654,6 @@ impl Controller {
         let weather = self.weather.borrow().clone();
         let session = LockSession::new(
             &self.application,
-            &config.lock,
             config.shell.scale,
             &system,
             weather.as_ref(),

@@ -1058,11 +1058,7 @@ calendar.weather-calendar label.day-number:selected {
   opacity: 0.38;
 }
 
-/* --- Lock screen ---------------------------------------------------------
- * The window itself is opaque black rather than transparent: it is the
- * fallback that guarantees the desktop stays hidden if the screenshot or
- * the blur ever fails. The blurred capture is painted on top of it, and
- * only the card in the middle reads as chrome. */
+/* --- Lock screen ------------------------------------------------------ */
 window.mithshell-lock,
 window.mithshell-lock > contents {
   background: black;

@@ -24,10 +24,6 @@ changes made outside Mithshell.
 `cava` provides the media pill's live seven-band spectrum. If it is not
 available, media metadata still works and the visualizer remains at rest.
 
-`grim` is optional and used only by the lock screen, to capture the frozen
-wallpaper it blurs. Without it the lock still works and falls back to a solid
-black backdrop.
-
 `brightnessctl` is optional. The example Hyprland keybinds use it. When it is
 available, the daemon reads `/sys/class/backlight` for brightness state and OSD
 feedback.
@@ -554,32 +550,20 @@ That guarantee is the compositor's job, not mithshell's; killing or crashing
 the daemon while locked does not expose the desktop. Hyprland has supported
 this protocol since 0.52.1.
 
-Each output gets a fresh window assigned to it as a lock surface, showing the
-screen as it was the moment before locking -- captured with `grim`,
-downscaled, box-blurred, and dimmed -- with a single card centred on it. The
-card reuses the island's surface, typography and `@ms_*` palette roles, so a
-locked session looks like the same shell rather than a separate program. It
-also shows the hostname, operating system and uptime, plus battery and current
-weather when those pollers have data. The card and safe captured backdrop fade
-in and out using the global motion duration scale (or legacy `shell.animation_ms`);
-`daemon --no-animations` disables those
-transitions as it does for the island.
+Mithshell requests the compositor lock immediately, with no screenshot helper
+on the lock path. Each output gets an opaque black lock surface with a centred
+card. There is no safe pre-lock snapshot source available without delaying the
+lock, so `blur_radius`, `blur_downscale`, and `dim` are accepted for compatibility
+but have no effect.
+
+The card reuses the island's surface, typography and `@ms_*` palette roles. It
+shows the hostname, operating system and uptime, plus battery and current
+weather when those pollers have data. The card fades in and out using the global
+motion duration scale (or legacy `shell.animation_ms`); `daemon --no-animations`
+disables those transitions as it does for the island.
+
 A new CLI or logind lock request during the exit fade cancels that exit and
 restores the prompt; the compositor stays locked.
-
-```toml
-[lock]
-blur_radius = 6
-blur_downscale = 6
-dim = 0.55
-```
-
-The window background is opaque black underneath the screenshot, so a
-missing `grim` or a failed capture degrades to a blank screen rather than a
-transparent one. Capturing happens before the window is handed to the
-lock instance; the protocol grants clients a grace window between
-requesting the lock and the compositor actually blanking the output
-specifically so lock screens can render (and screenshot) without a race.
 
 #### logind integration
 

@@ -215,23 +215,16 @@ impl Default for WeatherConfig {
     }
 }
 
-/// Lock screen appearance and authentication.
-///
-/// The blur is applied to a screenshot taken the moment before the lock
-/// appears, so these values trade capture-to-visible latency against how
-/// soft the backdrop looks. `downscale` is by far the strongest lever: the
-/// blur cost falls with its square.
+/// Lock screen authentication and legacy backdrop settings.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LockConfig {
     /// PAM service to authenticate against. When unset, `/etc/pam.d/mithshell`
     /// is used if it exists and `login` is inherited otherwise.
     pub pam_service: Option<String>,
-    /// Box-blur radius, measured in downscaled pixels.
+    /// Accepted for compatibility with configurations that used screenshot blur.
     pub blur_radius: u32,
-    /// Integer shrink factor applied to the screenshot before blurring.
     pub blur_downscale: u32,
-    /// Brightness multiplier for the backdrop, from 0 (black) to 1 (untouched).
     pub dim: f64,
 }
 
@@ -242,22 +235,6 @@ impl Default for LockConfig {
             blur_radius: 6,
             blur_downscale: 6,
             dim: 0.55,
-        }
-    }
-}
-
-impl LockConfig {
-    /// Clamps the configured values into ranges the blur can actually
-    /// honour, so a typo cannot wedge the daemon in a multi-second blur.
-    pub fn blur_settings(&self) -> crate::lock::backdrop::BlurSettings {
-        crate::lock::backdrop::BlurSettings {
-            radius: self.blur_radius.min(64) as usize,
-            downscale: self.blur_downscale.clamp(1, 32) as usize,
-            dim: if self.dim.is_finite() {
-                self.dim.clamp(0.0, 1.0)
-            } else {
-                Self::default().dim
-            },
         }
     }
 }
@@ -931,11 +908,10 @@ mod tests {
     fn lock_defaults_to_inheriting_the_pam_service() {
         let config = LockConfig::default();
         assert_eq!(config.pam_service, None);
-        assert!(config.dim > 0.0 && config.dim < 1.0);
     }
 
     #[test]
-    fn parses_a_lock_section() {
+    fn accepts_legacy_lock_backdrop_settings() {
         let config: AppConfig = toml::from_str(
             r#"
             [lock]
@@ -948,35 +924,9 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.lock.pam_service.as_deref(), Some("mithshell"));
-        let settings = config.lock.blur_settings();
-        assert_eq!(settings.radius, 12);
-        assert_eq!(settings.downscale, 4);
-        assert!((settings.dim - 0.3).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn blur_settings_clamp_hostile_values() {
-        // A typo here would otherwise wedge the daemon in a multi-second
-        // blur, or divide by zero in the downscaler.
-        let config = LockConfig {
-            pam_service: None,
-            blur_radius: 100_000,
-            blur_downscale: 0,
-            dim: f64::NAN,
-        };
-        let settings = config.blur_settings();
-        assert_eq!(settings.radius, 64);
-        assert_eq!(settings.downscale, 1);
-        assert!(settings.dim.is_finite());
-
-        let settings = LockConfig {
-            blur_downscale: 1_000,
-            dim: 4.0,
-            ..LockConfig::default()
-        }
-        .blur_settings();
-        assert_eq!(settings.downscale, 32);
-        assert!((settings.dim - 1.0).abs() < f64::EPSILON);
+        assert_eq!(config.lock.blur_radius, 12);
+        assert_eq!(config.lock.blur_downscale, 4);
+        assert!((config.lock.dim - 0.3).abs() < f64::EPSILON);
     }
 
     #[test]

@@ -7,15 +7,13 @@
 //! this process dies -- crash-safety is the compositor's job, not ours.
 //! See <https://wayland.app/protocols/ext-session-lock-v1>.
 //!
-//! One card-bearing window per output, each on a frozen, blurred capture
-//! of that output's last frame, reusing the island's surface styles and
-//! `@ms_*` palette roles.
+//! One card-bearing window per output on an opaque black background,
+//! reusing the island's surface styles and `@ms_*` palette roles.
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    thread,
 };
 
 use gtk::{
@@ -31,8 +29,8 @@ use super::format::format_uptime;
 use super::icon::Icon;
 use super::{automatic_scale, resolved_scale, scale_class, scaled};
 use crate::{
-    config::{IconStyle, LockConfig},
-    lock::{Outcome, backdrop},
+    config::IconStyle,
+    lock::Outcome,
     state::{SystemInfoState, SystemSnapshot, WeatherState},
     system::PowerAction,
 };
@@ -130,7 +128,6 @@ impl LockIntent {
 /// ends -- this struct only holds the widget handles needed to update it.
 struct LockWindow {
     window: glib::WeakRef<ApplicationWindow>,
-    backdrop: glib::WeakRef<gtk::Picture>,
     content: glib::WeakRef<gtk::Box>,
     entry: glib::WeakRef<gtk::PasswordEntry>,
     status: glib::WeakRef<gtk::Label>,
@@ -142,7 +139,6 @@ struct LockWindow {
     weather: glib::WeakRef<gtk::Label>,
     power_buttons: Vec<(PowerAction, glib::WeakRef<gtk::Button>)>,
     content_animation: Rc<Cell<u64>>,
-    backdrop_animation: Rc<Cell<u64>>,
     connector: String,
 }
 
@@ -167,20 +163,6 @@ impl LockWindow {
         if let Some(class) = scale_class(scale) {
             window.add_css_class(class);
         }
-
-        // The picture is the frozen screenshot. Until the blur lands it is
-        // empty, and the opaque black window background shows through --
-        // never the live desktop.
-        let backdrop = gtk::Picture::new();
-        backdrop.set_content_fit(gtk::ContentFit::Cover);
-        backdrop.set_can_shrink(true);
-        backdrop.add_css_class("lock-backdrop");
-        backdrop.set_opacity(0.0);
-        backdrop.set_hexpand(true);
-        backdrop.set_vexpand(true);
-
-        let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&backdrop));
 
         let card = gtk::Box::new(Orientation::Vertical, scaled(CARD_SPACING, scale));
         card.add_css_class("island-surface");
@@ -285,12 +267,10 @@ impl LockWindow {
         ] {
             card.append(child);
         }
-        overlay.add_overlay(&card);
-        window.set_child(Some(&overlay));
+        window.set_child(Some(&card));
 
         let lock_window = Self {
             window: window.downgrade(),
-            backdrop: backdrop.downgrade(),
             content: card.downgrade(),
             entry: entry.downgrade(),
             status: status.downgrade(),
@@ -302,28 +282,11 @@ impl LockWindow {
             weather: weather.downgrade(),
             power_buttons,
             content_animation: Rc::new(Cell::new(0)),
-            backdrop_animation: Rc::new(Cell::new(0)),
             connector,
         };
         lock_window.update_system(system);
         lock_window.update_weather(weather_state);
         (lock_window, window)
-    }
-
-    fn set_backdrop(&self, texture: &gdk::Texture, animation: LockAnimation) {
-        if let Some(backdrop) = self.backdrop.upgrade() {
-            backdrop.set_paintable(Some(texture));
-            if let Some(duration_ms) = animation.duration() {
-                animate_opacity(
-                    backdrop.upcast_ref(),
-                    1.0,
-                    duration_ms,
-                    &self.backdrop_animation,
-                );
-            } else {
-                backdrop.set_opacity(1.0);
-            }
-        }
     }
 
     fn fade_in(&self, animation: LockAnimation) {
@@ -350,14 +313,6 @@ impl LockWindow {
                 0.0,
                 duration_ms,
                 &self.content_animation,
-            );
-        }
-        if let Some(backdrop) = self.backdrop.upgrade() {
-            animate_opacity(
-                backdrop.upcast_ref(),
-                0.0,
-                duration_ms,
-                &self.backdrop_animation,
             );
         }
     }
@@ -428,7 +383,6 @@ pub struct LockSession {
     instance: SessionLockInstance,
     windows: RefCell<HashMap<String, Rc<LockWindow>>>,
     application: Application,
-    config: LockConfig,
     scale: f64,
     animation: LockAnimation,
     /// How the power-row icons are drawn; see [`crate::ui::icon`].
@@ -450,28 +404,14 @@ pub struct LockSession {
     syncing: Cell<bool>,
     intent: Cell<LockIntent>,
     exit_ticket: Cell<u64>,
-    /// Captured before `lock()` so monitor callbacks can map immediately.
-    captures: RefCell<HashMap<String, backdrop::Image>>,
-    backdrops: RefCell<Option<async_channel::Sender<Backdrop>>>,
     clock_source: RefCell<Option<glib::SourceId>>,
     caps_handler: RefCell<Option<(gdk::Device, glib::SignalHandlerId)>>,
 }
 
-/// A processed backdrop on its way back from a blur worker.
-struct Backdrop {
-    connector: String,
-    image: backdrop::Image,
-}
-
 impl LockSession {
     /// Prepares a session. The caller publishes it before calling `start`.
-    // Every parameter is an independent piece of session state with no
-    // meaningful grouping; bundling them into a struct would only move the
-    // list somewhere else.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         application: &Application,
-        config: &LockConfig,
         configured_scale: f64,
         system: &SystemSnapshot,
         weather: Option<&WeatherState>,
@@ -483,7 +423,6 @@ impl LockSession {
             instance: SessionLockInstance::new(),
             windows: RefCell::new(HashMap::new()),
             application: application.clone(),
-            config: config.clone(),
             scale: configured_scale,
             animation,
             icons,
@@ -500,15 +439,9 @@ impl LockSession {
             syncing: Cell::new(false),
             intent: Cell::new(LockIntent::Hold),
             exit_ticket: Cell::new(0),
-            captures: RefCell::new(HashMap::new()),
-            backdrops: RefCell::new(None),
             clock_source: RefCell::new(None),
             caps_handler: RefCell::new(None),
         });
-
-        let (sender, receiver) = async_channel::unbounded::<Backdrop>();
-        *session.backdrops.borrow_mut() = Some(sender);
-        session.attach_backdrops(receiver);
 
         let weak = Rc::downgrade(&session);
         session.instance.connect_failed(move |_| {
@@ -562,7 +495,6 @@ impl LockSession {
     }
 
     pub fn start(self: &Rc<Self>) -> bool {
-        self.capture_existing_monitors();
         if !self.instance.lock() || matches!(self.intent.get(), LockIntent::Ending { .. }) {
             return false;
         }
@@ -594,11 +526,6 @@ impl LockSession {
                 content.set_sensitive(true);
             }
             window.fade_in(self.animation);
-            if let Some(backdrop) = window.backdrop.upgrade()
-                && let Some(texture) = backdrop.paintable().and_downcast::<gdk::Texture>()
-            {
-                window.set_backdrop(&texture, self.animation);
-            }
         }
         self.focus_active_entry();
         true
@@ -636,8 +563,6 @@ impl LockSession {
         let window = Rc::new(window);
         self.connect_window(&window);
 
-        let captured = self.captures.borrow_mut().remove(&connector);
-
         // gtk-session-lock destroys the assigned window when its monitor is
         // invalidated. Detach it first: GTK 4.22.4 otherwise reaches
         // gdk_wayland_toplevel_remove_from_session with a null toplevel
@@ -673,74 +598,6 @@ impl LockSession {
         } else if let Some(duration_ms) = self.animation.duration() {
             window.fade_out(duration_ms);
         }
-
-        let Some(image) = captured else {
-            return;
-        };
-        let Some(sender) = self.backdrops.borrow().clone() else {
-            return;
-        };
-        let settings = self.config.blur_settings();
-        thread::spawn(move || {
-            let processed = backdrop::process(&image, settings);
-            let _ = sender.send_blocking(Backdrop {
-                connector,
-                image: processed,
-            });
-        });
-    }
-
-    /// Hotplugged outputs use the black fallback because capture is no longer safe.
-    fn capture_existing_monitors(&self) {
-        let Some(display) = gdk::Display::default() else {
-            return;
-        };
-        let monitors = display.monitors();
-        let deadline = std::time::Instant::now() + backdrop::CAPTURE_TIMEOUT;
-        for index in 0..monitors.n_items() {
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() else {
-                continue;
-            };
-            let Some(connector) = monitor.connector().map(|value| value.to_string()) else {
-                continue;
-            };
-            match backdrop::capture(&connector, deadline) {
-                Ok(image) => {
-                    self.captures.borrow_mut().insert(connector, image);
-                }
-                Err(error) => warn!("no lock backdrop for {connector}: {error:#}"),
-            }
-        }
-    }
-
-    fn attach_backdrops(self: &Rc<Self>, receiver: async_channel::Receiver<Backdrop>) {
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            while let Ok(ready) = receiver.recv().await {
-                let Some(session) = weak.upgrade() else {
-                    break;
-                };
-                let stride = ready.image.stride();
-                let texture = gdk::MemoryTexture::new(
-                    ready.image.width as i32,
-                    ready.image.height as i32,
-                    gdk::MemoryFormat::R8g8b8,
-                    &glib::Bytes::from_owned(ready.image.pixels),
-                    stride,
-                );
-                if session.intent.get() != LockIntent::Hold {
-                    continue;
-                }
-                for window in session.windows.borrow().values() {
-                    if window.connector == ready.connector {
-                        window.set_backdrop(texture.upcast_ref(), session.animation);
-                    }
-                }
-            }
-        });
     }
 
     fn connect_window(self: &Rc<Self>, window: &Rc<LockWindow>) {
@@ -1167,9 +1024,6 @@ impl LockSession {
         }
         if let Some(source) = self.clock_source.borrow_mut().take() {
             source.remove();
-        }
-        if let Some(sender) = self.backdrops.borrow_mut().take() {
-            sender.close();
         }
         self.windows.borrow_mut().clear();
     }
