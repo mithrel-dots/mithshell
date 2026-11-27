@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix="od-") as name:
     runtime = pathlib.Path(name)
     runtime.chmod(0o700)
     env = os.environ.copy()
-    for key in ("WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"):
+    for key in ("WAYLAND_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"):
         env.pop(key, None)
     env.update(XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(runtime),
                XDG_CACHE_HOME=str(runtime), AQ_BACKENDS="headless",
@@ -72,9 +72,34 @@ with tempfile.TemporaryDirectory(prefix="od-") as name:
                CARGO_TARGET_DIR=str(ROOT / "target/ui-regressions-cargo"))
     # Do not let the isolated compositor acquire the human's logind seat.
     env.update(LIBSEAT_BACKEND="seatd", SEATD_SOCK=str(runtime / "no-seatd.sock"))
-    config = runtime / "hyprland.conf"
-    config.write_text("monitor = ,3840x2160@60,0x0,1\ndebug {\n disable_logs = false\n enable_stdout_logs = true\n}\n" +
-                      "misc {\n disable_hyprland_logo = true\n disable_splash_rendering = true\n}\n")
+    version = json.loads(subprocess.check_output(["Hyprland", "--version-json"], env=env))["version"]
+    # Since 0.55 Hyprland defaults to Lua, even for an explicit .conf on newer releases.
+    if tuple(map(int, version.split(".")[:2])) >= (0, 55):
+        config = runtime / "hyprland.lua"
+        config.write_text("""
+hl.monitor({ output = "", mode = "3840x2160@60", position = "0x0", scale = 1 })
+hl.config({
+    debug = { disable_logs = false, enable_stdout_logs = true },
+    misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
+    xwayland = { enabled = false },
+})
+""")
+    else:
+        config = runtime / "hyprland.conf"
+        config.write_text("""
+monitor = ,3840x2160@60,0x0,1
+debug {
+    disable_logs = false
+    enable_stdout_logs = true
+}
+misc {
+    disable_hyprland_logo = true
+    disable_splash_rendering = true
+}
+xwayland {
+    enabled = false
+}
+""")
     for kind, filename in (("client-header", "virtual-pointer.h"),
                            ("private-code", "virtual-pointer.c")):
         subprocess.run(["wayland-scanner", kind, str(ROOT / "scripts/virtual-pointer.xml"),

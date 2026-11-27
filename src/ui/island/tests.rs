@@ -55,6 +55,11 @@ fn exclusive_outside_click_routes_through_native_input() {
         .item(0)
         .and_downcast::<gtk::gdk::Monitor>()
         .unwrap();
+    assert_eq!(
+        monitor.geometry(),
+        gtk::gdk::Rectangle::new(0, 0, 3840, 2160),
+        "native fixture requires a 3840×2160 logical output at the origin"
+    );
     let actions = IslandActions {
         switch_workspace: Rc::new(|_, _| {}),
         set_volume: Rc::new(|_| {}),
@@ -245,8 +250,14 @@ fn exclusive_outside_click_routes_through_native_input() {
                 };
                 assert_eq!(island.current_view.get(), expected);
                 assert_eq!(island.window.layer(), Layer::Overlay);
-                // Interior hardware content is not a dismissal target.
-                click(1920, 250);
+                // Weather's summary header deliberately closes the page.
+                // Click the scroll body rather than a fixed screen coordinate.
+                let (x, y) = if weather {
+                    widget_point(island.weather_scroll.upcast_ref())
+                } else {
+                    (1920, 250)
+                };
+                click(x, y);
                 assert_eq!(
                     island.current_view.get(),
                     expected,
