@@ -584,8 +584,8 @@ impl Controller {
             _gtk_css_watcher: gtk_css_watcher,
         });
 
-        let (ipc_sender, ipc_receiver) = async_channel::unbounded();
-        ipc::start_server(listener, ipc_sender);
+        let (ipc_sender, ipc_receiver) = async_channel::bounded(ipc::MAX_CLIENTS);
+        ipc::start_server(listener, ipc_sender)?;
         controller.attach_ipc(ipc_receiver);
 
         let (hypr_sender, hypr_receiver) = async_channel::unbounded();
@@ -654,11 +654,14 @@ impl Controller {
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             while let Ok(incoming) = receiver.recv().await {
+                if incoming.respond_to.is_closed() {
+                    continue;
+                }
                 let response = weak.upgrade().map_or_else(
                     || Response::error("daemon is shutting down"),
                     |controller| controller.handle_command(incoming.request.command),
                 );
-                let _ = incoming.respond_to.send(response);
+                let _ = incoming.respond_to.try_send(response);
             }
         });
     }

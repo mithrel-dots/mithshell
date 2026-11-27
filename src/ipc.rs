@@ -1,28 +1,36 @@
 use std::{
-    fs,
-    io::{self, BufRead, BufReader, Write},
+    fs, io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
         },
     },
     path::{Path, PathBuf},
-    sync::mpsc,
     thread,
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    runtime::Builder,
+    task::JoinSet,
+    time::{Instant, sleep, timeout, timeout_at},
+};
 
 use crate::config::{ThemeMode, ThemeSource};
 
 pub const PROTOCOL_VERSION: u8 = 1;
+pub(crate) const MAX_CLIENTS: usize = 16;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
@@ -124,7 +132,7 @@ pub struct Response {
 #[derive(Debug)]
 pub struct IncomingRequest {
     pub request: Request,
-    pub respond_to: mpsc::Sender<Response>,
+    pub respond_to: Sender<Response>,
 }
 
 impl Response {
@@ -154,86 +162,128 @@ impl Response {
 }
 
 pub fn send(socket_path: &Path, request: &Request) -> Result<Response> {
-    let mut stream = UnixStream::connect(socket_path)
-        .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .context("failed to set IPC timeout")?;
-
-    serde_json::to_writer(&mut stream, request).context("failed to encode IPC request")?;
-    stream
-        .write_all(b"\n")
-        .context("failed to send IPC request")?;
-    stream.flush().context("failed to flush IPC request")?;
-
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .context("failed to read IPC response")?;
-    if line.is_empty() {
-        bail!("daemon closed the IPC connection without a response");
-    }
-    serde_json::from_str(&line).context("failed to decode IPC response")
+    Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            timeout(IPC_TIMEOUT, async {
+                let mut stream = UnixStream::connect(socket_path)
+                    .await
+                    .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
+                write_frame(&mut stream, request, MAX_REQUEST_BYTES)
+                    .await
+                    .context("failed to send IPC request")?;
+                let line = read_frame(&mut stream, MAX_RESPONSE_BYTES)
+                    .await
+                    .context("failed to read IPC response")?;
+                serde_json::from_slice(&line).context("failed to decode IPC response")
+            })
+            .await
+            .context("IPC exchange timed out")?
+        })
 }
 
 pub fn start_server(
-    listener: UnixListener,
+    listener: std::os::unix::net::UnixListener,
     sender: Sender<IncomingRequest>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        debug!("listening for shell IPC on {:?}", listener.local_addr());
-        for connection in listener.incoming() {
-            let stream = match connection {
-                Ok(stream) => stream,
-                Err(error) => {
-                    warn!("failed to accept shell IPC connection: {error}");
-                    continue;
-                }
-            };
-            if let Err(error) = handle_connection(stream, &sender) {
-                warn!("shell IPC request failed: {error:#}");
-            }
-        }
-    })
+) -> Result<thread::JoinHandle<()>> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    listener.set_nonblocking(true)?;
+    let listener = {
+        let _guard = runtime.enter();
+        UnixListener::from_std(listener)?
+    };
+    Ok(thread::spawn(move || {
+        runtime.block_on(serve(listener, sender))
+    }))
 }
 
-fn handle_connection(mut stream: UnixStream, sender: &Sender<IncomingRequest>) -> Result<()> {
-    verify_peer_is_this_user(&stream).context("rejected IPC connection")?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .context("failed to set IPC read timeout")?;
-    let mut line = String::new();
-    BufReader::new(stream.try_clone()?)
-        .read_line(&mut line)
-        .context("failed to read IPC request")?;
-    let request: Request = serde_json::from_str(&line).context("failed to decode IPC request")?;
-    if request.version != PROTOCOL_VERSION {
-        let response = Response::error(format!(
-            "unsupported protocol version {}; expected {PROTOCOL_VERSION}",
-            request.version
-        ));
-        serde_json::to_writer(&mut stream, &response)?;
-        stream.write_all(b"\n")?;
-        return Ok(());
+async fn serve(listener: UnixListener, sender: Sender<IncomingRequest>) {
+    debug!("listening for shell IPC on {:?}", listener.local_addr());
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(result) = clients.join_next(), if !clients.is_empty() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => warn!("shell IPC request failed: {error:#}"),
+                    Err(error) => warn!("shell IPC task failed: {error}"),
+                }
+            }
+            connection = listener.accept(), if clients.len() < MAX_CLIENTS => {
+                match connection {
+                    Ok((stream, _)) => {
+                        let deadline = Instant::now() + IPC_TIMEOUT;
+                        clients.spawn(handle_connection(stream, sender.clone(), deadline));
+                    }
+                    Err(error) => {
+                        warn!("failed to accept shell IPC connection: {error}");
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }
     }
+}
 
-    let (response_sender, response_receiver) = mpsc::channel();
-    sender
-        .send_blocking(IncomingRequest {
-            request,
-            respond_to: response_sender,
-        })
-        .context("GTK command loop is not running")?;
-    let response = response_receiver
-        .recv_timeout(Duration::from_secs(4))
-        .context("GTK command loop did not answer")?;
-    serde_json::to_writer(&mut stream, &response).context("failed to encode IPC response")?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+async fn read_frame(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    BufReader::new(stream.take((limit + 1) as u64))
+        .read_until(b'\n', &mut line)
+        .await?;
+    ensure!(line.len() <= limit, "IPC frame exceeds {limit} bytes");
+    ensure!(line.last() == Some(&b'\n'), "incomplete IPC frame");
+    Ok(line)
+}
+
+async fn write_frame(stream: &mut UnixStream, value: &impl Serialize, limit: usize) -> Result<()> {
+    let mut data = serde_json::to_vec(value)?;
+    ensure!(data.len() < limit, "IPC frame exceeds {limit} bytes");
+    data.push(b'\n');
+    stream.write_all(&data).await?;
     Ok(())
 }
 
-pub fn bind_runtime_socket(path: &Path) -> Result<UnixListener> {
+async fn handle_connection(
+    mut stream: UnixStream,
+    sender: Sender<IncomingRequest>,
+    deadline: Instant,
+) -> Result<()> {
+    timeout_at(deadline, async {
+        verify_peer_is_this_user(&stream).context("rejected IPC connection")?;
+        let line = read_frame(&mut stream, MAX_REQUEST_BYTES)
+            .await
+            .context("failed to read IPC request")?;
+        let request: Request =
+            serde_json::from_slice(&line).context("failed to decode IPC request")?;
+        let response = if request.version == PROTOCOL_VERSION {
+            let (respond_to, responses) = async_channel::bounded(1);
+            sender
+                .send(IncomingRequest {
+                    request,
+                    respond_to,
+                })
+                .await
+                .context("GTK command loop is not running")?;
+            responses
+                .recv()
+                .await
+                .context("GTK command loop did not answer")?
+        } else {
+            Response::error(format!(
+                "unsupported protocol version {}; expected {PROTOCOL_VERSION}",
+                request.version
+            ))
+        };
+        write_frame(&mut stream, &response, MAX_RESPONSE_BYTES)
+            .await
+            .context("failed to send IPC response")
+    })
+    .await
+    .context("IPC exchange timed out")?
+}
+
+pub fn bind_runtime_socket(path: &Path) -> Result<std::os::unix::net::UnixListener> {
     let absolute = std::path::absolute(path)?;
     let parent = absolute
         .parent()
@@ -301,8 +351,8 @@ pub fn bind_runtime_socket(path: &Path) -> Result<UnixListener> {
         }
     }
 
-    let listener =
-        UnixListener::bind(path).with_context(|| format!("failed to bind {}", path.display()))?;
+    let listener = std::os::unix::net::UnixListener::bind(path)
+        .with_context(|| format!("failed to bind {}", path.display()))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed to protect {}", path.display()))?;
     Ok(listener)
@@ -357,7 +407,7 @@ fn probe_socket(path: &Path) -> io::Result<()> {
 /// security boundary should have: a bug in one layer (a misconfigured
 /// runtime dir, an unexpected setuid path) should not by itself be enough
 /// to unlock the session.
-fn verify_peer_is_this_user(stream: &UnixStream) -> Result<()> {
+fn verify_peer_is_this_user(stream: &impl AsRawFd) -> Result<()> {
     // SAFETY: geteuid has no preconditions.
     verify_peer_uid(stream, unsafe { libc::geteuid() })
 }
@@ -459,7 +509,7 @@ mod tests {
             .unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).unwrap();
         let path = child.join("ipc.sock");
-        drop(UnixListener::bind(&path).unwrap());
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(bind_runtime_socket(&path).is_err());
         assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
         assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o777);
@@ -493,8 +543,125 @@ mod tests {
         assert_ne!(first.is_ok(), second.is_ok());
         let listener = first.or(second).unwrap();
         assert!(bind_runtime_socket(&path).is_err());
-        let _client = UnixStream::connect(&path).unwrap();
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
         assert!(listener.accept().is_ok());
+    }
+
+    #[tokio::test]
+    async fn requires_a_newline_within_the_frame_limit() {
+        for (bytes, expected_error) in [
+            (&b"123\n"[..], None),
+            (&b"1234\n"[..], Some("IPC frame exceeds 4 bytes")),
+            (&b"123"[..], Some("incomplete IPC frame")),
+        ] {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(bytes).await.unwrap();
+            writer.shutdown().await.unwrap();
+            let frame = read_frame(&mut reader, 4).await;
+            if let Some(error) = expected_error {
+                assert_eq!(frame.unwrap_err().to_string(), error);
+            } else {
+                assert_eq!(frame.unwrap(), bytes);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_request_does_not_block_a_cli_exchange() {
+        let fixture = SocketFixture::new();
+        let path = fixture.0.join("ipc.sock");
+        let listener = bind_runtime_socket(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = UnixListener::from_std(listener).unwrap();
+        let (sender, commands) = async_channel::bounded(MAX_CLIENTS);
+        let server = tokio::spawn(serve(listener, sender));
+        let mut slow = UnixStream::connect(&path).await.unwrap();
+        slow.write_all(b"{").await.unwrap();
+
+        let cli =
+            tokio::task::spawn_blocking(move || send(&path, &Request::new(IpcCommand::Status)));
+        let incoming = timeout(Duration::from_secs(2), commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.request, Request::new(IpcCommand::Status));
+        incoming
+            .respond_to
+            .try_send(Response::ok("running"))
+            .unwrap();
+        assert_eq!(cli.await.unwrap().unwrap(), Response::ok("running"));
+        assert!(commands.is_empty());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn exchange_deadline_also_covers_a_blocked_response_write() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let buffer_size: libc::c_int = 4096;
+        // SAFETY: the socket fd and the buffer passed to setsockopt are valid.
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    server.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    std::ptr::from_ref(&buffer_size).cast(),
+                    std::mem::size_of_val(&buffer_size) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        let (sender, commands) = async_channel::bounded(1);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let exchange = tokio::spawn(handle_connection(server, sender, deadline));
+        write_frame(
+            &mut client,
+            &Request::new(IpcCommand::Status),
+            MAX_REQUEST_BYTES,
+        )
+        .await
+        .unwrap();
+        let incoming = timeout_at(deadline, commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        incoming
+            .respond_to
+            .try_send(Response::ok("x".repeat(64 * 1024)))
+            .unwrap();
+
+        // Observe that writing began, then leave the rest unread until the deadline.
+        let mut start = [0];
+        timeout_at(deadline, client.read_exact(&mut start))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(start, *b"{");
+        let error = exchange.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "IPC exchange timed out");
+    }
+
+    #[tokio::test]
+    async fn read_progress_does_not_extend_the_exchange_deadline() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (sender, commands) = async_channel::bounded(1);
+        let deadline = Instant::now() + Duration::from_millis(150);
+        client.write_all(b"{").await.unwrap();
+        let exchange = tokio::spawn(handle_connection(server, sender, deadline));
+        let error = timeout(Duration::from_secs(1), async {
+            while !exchange.is_finished() {
+                sleep(Duration::from_millis(10)).await;
+                if client.write_all(b" ").await.is_err() {
+                    break;
+                }
+            }
+            exchange.await.unwrap().unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(error.to_string(), "IPC exchange timed out");
+        assert!(commands.is_empty());
     }
 
     #[test]
@@ -532,7 +699,7 @@ mod tests {
 
     #[test]
     fn accepts_a_connection_from_its_own_uid() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(b);
         assert!(verify_peer_is_this_user(&a).is_ok());
     }
