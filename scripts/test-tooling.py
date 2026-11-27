@@ -3,6 +3,7 @@
 
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -79,7 +80,8 @@ class GtkIsolationTests(unittest.TestCase):
                         "HYPRLAND_INSTANCE_SIGNATURE": "live-hyprland", "DBUS_STARTER_ADDRESS": "live",
                         "DBUS_STARTER_BUS_TYPE": "session"}
         live_bus = "unix:path=/run/user/1000/bus"
-        for filters, expected, result in (([], [future, pinned], 17), ([future], [future], 124)):
+        for filters, expected, result in (([], [future, pinned], 17), ([future], [future], 124),
+                                          ([future], [], None)):
             with self.subTest(filters=filters, result=result), tempfile.TemporaryDirectory() as name:
                 sandbox = Path(name)
                 (sandbox / "scripts").mkdir()
@@ -102,6 +104,18 @@ class GtkIsolationTests(unittest.TestCase):
                     process = mock.Mock(pid=1000 + len(pids))
                     pids.append(process.pid)
                     process.poll.return_value = None
+                    if command[0] == "chromium":
+                        self.assertNotIn("--disable-crashpad-for-testing", command)
+                        url = command[-1]
+                        self.assertTrue(url.startswith("http://127.0.0.1:"))
+                        net_log = next(arg.split("=", 1)[1] for arg in command
+                                       if arg.startswith("--log-net-log="))
+                        location = url.replace("http://", "ws://") if result else "ws://127.0.0.1:0"
+                        Path(net_log).write_text(json.dumps({"params": {"headers": [
+                            "HTTP/1.1 101 Switching Protocols",
+                            f"Sec-WebSocket-Location: {location}/socket",
+                            "Sec-WebSocket-Protocol: broadway",
+                        ]}}))
                     if command[0] == "dbus-run-session":
                         selected.append(command[4])
                         self.assertEqual(command[2], "--")
@@ -113,7 +127,7 @@ class GtkIsolationTests(unittest.TestCase):
                         self.assertIsNot(kwargs["stdout"], subprocess.PIPE)
                         status = result if selected == expected else 0
                         if status == 124:
-                            status = subprocess.TimeoutExpired(command, 60)
+                            status = subprocess.TimeoutExpired(command, 120)
                         process.wait.side_effect = [status, 0]
                     return process
 
@@ -124,12 +138,18 @@ class GtkIsolationTests(unittest.TestCase):
                         mock.patch("shutil.which", side_effect=lambda tool: tool), \
                         mock.patch("subprocess.run", side_effect=responses) as run, \
                         mock.patch("subprocess.Popen", side_effect=start) as popen, \
+                        mock.patch("socket.create_connection"), \
+                        mock.patch("time.monotonic", side_effect=itertools.count()), \
                         mock.patch("time.sleep"), mock.patch("signal.signal"), \
                         mock.patch("os.killpg") as kill_group, \
                         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    with self.assertRaises(SystemExit) as exit_info:
-                        runpy.run_path(str(runner), run_name="__main__")
-                self.assertEqual(exit_info.exception.code, result)
+                    if result is None:
+                        with self.assertRaisesRegex(RuntimeError, "No Broadway WebSocket connection"):
+                            runpy.run_path(str(runner), run_name="__main__")
+                    else:
+                        with self.assertRaises(SystemExit) as exit_info:
+                            runpy.run_path(str(runner), run_name="__main__")
+                        self.assertEqual(exit_info.exception.code, result)
                 self.assertEqual(selected, expected)
                 self.assertCountEqual(kill_group.call_args_list,
                                       [mock.call(pid, signal.SIGKILL) for pid in pids])

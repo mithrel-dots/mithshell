@@ -24,7 +24,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target" / "ui-regressions-cargo"
 BUS_CONFIG = ROOT / "scripts/test-session-bus.conf"
 NATIVE_TEST = "ui::island::tests::exclusive_outside_click_routes_through_native_input"
-TEST_TIMEOUT = 60
+TEST_TIMEOUT = 120
+RENDERER_TIMEOUT = 10
 missing = [tool for tool in ("cargo", "gtk4-broadwayd", "chromium", "dbus-run-session", "dbus-daemon")
            if shutil.which(tool) is None]
 if missing:
@@ -36,6 +37,33 @@ def free_port():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+def wait_until_ready(probe, deadline, *processes):
+    while time.monotonic() < deadline and all(p.poll() is None for p in processes):
+        if probe():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def broadway_listening(port):
+    with suppress(OSError):
+        with socket.create_connection(("127.0.0.1", port), timeout=0.05):
+            return True
+    return False
+
+
+def renderer_connected(net_log, port):
+    location = f'"Sec-WebSocket-Location: ws://127.0.0.1:{port}/socket"'
+    with suppress(FileNotFoundError):
+        with net_log.open(encoding="utf-8", errors="replace") as events:
+            # NetLog writes each event on one line, before the browser exits.
+            return any('"HTTP/1.1 101 Switching Protocols"' in event
+                       and location in event
+                       and '"Sec-WebSocket-Protocol: broadway"' in event
+                       for event in events)
+    return False
 
 
 def stop(process):
@@ -142,6 +170,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
     signal.signal(signal.SIGTERM, terminate)
     for index, test in enumerate(tests):
         deadline = time.monotonic() + TEST_TIMEOUT
+        renderer_deadline = min(deadline, time.monotonic() + RENDERER_TIMEOUT)
         server = None
         browser = None
         runner = None
@@ -152,34 +181,35 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                 env["BROADWAY_DISPLAY"] = f":{os.getpid() * 100 + index}"
                 server_log = runtime / f"broadway-{index}.log"
                 browser_log = runtime / f"chromium-{index}.log"
+                net_log = runtime / f"chromium-net-{index}.json"
                 with server_log.open("w") as log:
                     server = subprocess.Popen(
                         ["gtk4-broadwayd", "-a", "127.0.0.1", "-p", str(port), env["BROADWAY_DISPLAY"]],
                         cwd=ROOT, env=env, stdout=log, stderr=log,
                         start_new_session=True,
                     )
-                time.sleep(0.3)
-                if server.poll() is not None:
-                    raise RuntimeError(server_log.read_text())
+                if not wait_until_ready(lambda: broadway_listening(port), renderer_deadline, server):
+                    raise RuntimeError(f"Broadway did not listen for {test}:\n{server_log.read_text()}")
                 # Rendering is required for real frame-clock allocation.
                 chrome_env = env.copy()
                 chrome_env["TMPDIR"] = chrome_dir
                 with browser_log.open("w") as log:
                     browser = subprocess.Popen(
                         ["chromium", "--headless", "--no-sandbox", "--enable-webgl",
-                         "--disable-crashpad-for-testing",
                          "--use-gl=angle", "--use-angle=swiftshader", "--disable-dev-shm-usage",
+                         "--disable-background-networking", "--no-proxy-server",
                          "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
                          "--disable-backgrounding-occluded-windows",
-                         "--remote-debugging-port=0", "--window-size=3840,2160",
+                         f"--log-net-log={net_log}", "--window-size=3840,2160",
                          "--user-data-dir=" + chrome_dir + "/profile",
                          "http://127.0.0.1:" + str(port)],
                         env=chrome_env, stdout=subprocess.DEVNULL, stderr=log,
                         start_new_session=True,
                     )
-                time.sleep(0.5)
-                if browser.poll() is not None:
-                    raise RuntimeError("Broadway rendering client exited: " + browser_log.read_text())
+                if not wait_until_ready(lambda: renderer_connected(net_log, port),
+                                        renderer_deadline, server, browser):
+                    raise RuntimeError(f"No Broadway WebSocket connection for {test}:\n"
+                                       f"{server_log.read_text()}\n{browser_log.read_text()}")
                 test_env = env.copy()
                 test_env["MITHSHELL_PRIVATE_NOTIFICATION_BUS"] = "1"
                 print(f"\n== {test} ==", flush=True)

@@ -285,7 +285,8 @@ Run the Broadway suite with `just test-gtk` or `python3 scripts/run-ui-regressio
 To run selected regressions, pass their fully qualified Rust test names as
 arguments to the script. Each regression gets a fresh Broadway display,
 headless Chromium renderer, and activation-free D-Bus session. The runner
-uses GTK's built-in Adwaita theme and enforces a 60-second deadline per test.
+uses GTK's built-in Adwaita theme, waits for the Broadway WebSocket handshake,
+and enforces a 120-second deadline per test.
 
 ### Automatic OSD and media
 
