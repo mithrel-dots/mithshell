@@ -22,6 +22,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target" / "ui-regressions-cargo"
+BUS_CONFIG = ROOT / "scripts/test-session-bus.conf"
 NATIVE_TEST = "ui::island::tests::exclusive_outside_click_routes_through_native_input"
 TEST_TIMEOUT = 60
 missing = [tool for tool in ("cargo", "gtk4-broadwayd", "chromium", "dbus-run-session", "dbus-daemon")
@@ -54,19 +55,6 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
     runtime = pathlib.Path(name)
     for directory in ("tmp", "cache", "config", "data", "state"):
         (runtime / directory).mkdir(mode=0o700)
-    bus_config = runtime / "session.conf"
-    # With no includes or service directories only clients can register services.
-    bus_config.write_text("""<busconfig>
-  <type>session</type>
-  <listen>unix:tmpdir=/tmp</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <allow send_destination="*"/>
-    <allow receive_sender="*"/>
-    <allow own="*"/>
-  </policy>
-</busconfig>
-""")
     env = os.environ.copy()
     env.update(
         CARGO_TARGET_DIR=str(TARGET),
@@ -199,7 +187,7 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                 # A descendant holding a file open cannot block wait() on EOF.
                 with test_log.open("w") as log:
                     runner = subprocess.Popen(
-                        ["dbus-run-session", f"--config-file={bus_config}", "--", binary, test,
+                        ["dbus-run-session", f"--config-file={BUS_CONFIG}", "--", binary, test,
                          "--ignored", "--exact", "--test-threads=1", "--nocapture"],
                         cwd=ROOT, env=test_env, stdout=log, stderr=subprocess.STDOUT,
                         start_new_session=True, umask=0o022,

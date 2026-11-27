@@ -85,6 +85,8 @@ class GtkIsolationTests(unittest.TestCase):
                 (sandbox / "scripts").mkdir()
                 runner = sandbox / "scripts/run-ui-regressions-gtk.py"
                 shutil.copy2(ROOT / "scripts" / runner.name, runner)
+                bus_config = sandbox / "scripts/test-session-bus.conf"
+                shutil.copy2(ROOT / "scripts" / bus_config.name, bus_config)
                 fixture = sandbox / "test-binary"
                 fixture.touch()
                 artifact = {"reason": "compiler-artifact", "executable": str(fixture),
@@ -103,8 +105,10 @@ class GtkIsolationTests(unittest.TestCase):
                     if command[0] == "dbus-run-session":
                         selected.append(command[4])
                         self.assertEqual(command[2], "--")
-                        config = ElementTree.parse(command[1].split("=", 1)[1]).getroot()
+                        self.assertEqual(command[1], f"--config-file={bus_config}")
+                        config = ElementTree.parse(bus_config).getroot()
                         self.assertEqual({node.tag for node in config}, {"auth", "type", "listen", "policy"})
+                        self.assertEqual([node.text for node in config.findall("auth")], ["EXTERNAL"])
                         self.assertEqual(kwargs["env"]["MITHSHELL_PRIVATE_NOTIFICATION_BUS"], "1")
                         self.assertIsNot(kwargs["stdout"], subprocess.PIPE)
                         status = result if selected == expected else 0
@@ -140,7 +144,7 @@ class GtkIsolationTests(unittest.TestCase):
 
 
 class NativeTempTests(unittest.TestCase):
-    def test_both_entry_paths_honor_tmpdir_without_external_commands(self):
+    def test_native_variants_use_private_bus_and_xdg_paths(self):
         for version in (None, "0.54.0", "0.57.2"):
             variant = version is not None
             with self.subTest(version=version), tempfile.TemporaryDirectory() as name:
@@ -148,27 +152,81 @@ class NativeTempTests(unittest.TestCase):
                 parent.mkdir()
                 runner = ROOT / "scripts/run-outside-dismiss-hyprland.py"
                 argv = [str(runner), *(["--variant"] if variant else [])]
+                host = {"DISPLAY": ":99", "WAYLAND_DISPLAY": "host", "WAYLAND_SOCKET": "6",
+                        "HYPRLAND_INSTANCE_SIGNATURE": "host", "DBUS_STARTER_ADDRESS": "host",
+                        "DBUS_STARTER_BUS_TYPE": "session", "GNOME_KEYRING_CONTROL": "host",
+                        "GTK_MODULES": "host", "NOTIFY_SOCKET": "host"}
+                xdg_paths = ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+                             "XDG_CONFIG_DIRS", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_STATE_HOME")
+                env = {**host, "TMPDIR": str(parent), "HOME": str(parent),
+                       "DBUS_SESSION_BUS_ADDRESS": "host", "DBUS_SYSTEM_BUS_ADDRESS": "host"}
+                if variant:
+                    env.update(dict.fromkeys(xdg_paths, str(parent)))
+                    env["MITHSHELL_NATIVE_TEST_BINARY"] = "/fake/tests"
 
                 def inspect_boundary(command, **kwargs):
-                    self.assertEqual(command[0], "wayland-scanner" if variant else "cargo")
+                    isolated = kwargs["env"]
+                    self.assertTrue((host.keys() - {"WAYLAND_DISPLAY"}).isdisjoint(isolated))
+                    self.assertEqual(isolated["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
+                    self.assertEqual(isolated["DBUS_SYSTEM_BUS_ADDRESS"], "disabled:")
                     directories = list(parent.iterdir())
                     self.assertEqual(len(directories), 1)
-                    self.assertTrue(directories[0].name.startswith("od-"))
-                    self.assertEqual(directories[0].stat().st_mode & 0o777, 0o700)
-                    if variant:
-                        config = directories[0] / ("hyprland.lua" if version == "0.57.2" else "hyprland.conf")
-                        self.assertIn("3840x2160@60", config.read_text())
-                    raise BoundaryReached
+                    runtime = directories[0]
+                    self.assertTrue(runtime.name.startswith("od-"))
+                    self.assertEqual(runtime.stat().st_mode & 0o777, 0o700)
+                    if not variant:
+                        self.assertEqual(command[0], "cargo")
+                        self.assertNotIn("WAYLAND_DISPLAY", isolated)
+                        raise BoundaryReached
+                    if command[0] in ("wayland-scanner", "cc"):
+                        self.assertNotIn("WAYLAND_DISPLAY", isolated)
+                        return
+                    self.assertEqual(command[:4], ["dbus-run-session",
+                                                   f"--config-file={ROOT / 'scripts/test-session-bus.conf'}",
+                                                   "--", "/fake/tests"])
+                    self.assertEqual(isolated["WAYLAND_DISPLAY"], "wayland-1")
+                    self.assertEqual(isolated["GIO_USE_VFS"], "local")
+                    self.assertEqual(isolated["GSETTINGS_BACKEND"], "memory")
+                    self.assertEqual(isolated["GTK_USE_PORTAL"], "0")
+                    self.assertEqual(isolated["HOME"], str(runtime))
+                    for key in ("TMPDIR", *xdg_paths):
+                        path = Path(isolated[key])
+                        self.assertTrue(path.is_relative_to(runtime), key)
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o700, key)
 
-                with mock.patch.dict(os.environ, {"TMPDIR": str(parent),
-                                                  "MITHSHELL_PRIVATE_NATIVE_BUS": "1"}), \
+                def start(command, **kwargs):
+                    isolated = kwargs["env"]
+                    self.assertEqual(isolated["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
+                    self.assertEqual(isolated["DBUS_SYSTEM_BUS_ADDRESS"], "disabled:")
+                    self.assertTrue(kwargs["start_new_session"])
+                    if command[0] == "dbus-run-session":
+                        inspect_boundary(command, **kwargs)
+                        test = mock.MagicMock(pid=123)
+                        test.__enter__.return_value = test
+                        test.wait.side_effect = subprocess.TimeoutExpired(command, 90)
+                        return test
+                    if command[0] == "Hyprland":
+                        self.assertEqual(isolated["WAYLAND_DISPLAY"], "parent")
+                        config = Path(command[2])
+                        self.assertEqual(config.suffix, ".lua" if version == "0.57.2" else ".conf")
+                        self.assertIn("3840x2160@60", config.read_text())
+                        (config.parent / "wayland-1").touch()
+                    else:
+                        self.assertNotIn("WAYLAND_DISPLAY", isolated)
+                    return mock.Mock()
+
+                with mock.patch.dict(os.environ, env, clear=True), \
                         mock.patch("tempfile.tempdir", None), \
                         mock.patch("sys.argv", argv), \
                         mock.patch("subprocess.check_output", return_value=json.dumps({"version": version})), \
-                        mock.patch("subprocess.run", side_effect=inspect_boundary) as run:
-                    with self.assertRaises(BoundaryReached):
+                        mock.patch("subprocess.run", side_effect=inspect_boundary), \
+                        mock.patch("subprocess.Popen", side_effect=start), \
+                        mock.patch("pathlib.Path.is_socket", return_value=True), \
+                        mock.patch("os.killpg") as kill_group:
+                    with self.assertRaises(subprocess.TimeoutExpired if variant else BoundaryReached):
                         runpy.run_path(str(runner), run_name="__main__")
-                    run.assert_called_once()
+                    if variant:
+                        kill_group.assert_called_once_with(123, signal.SIGKILL)
                 self.assertEqual(list(parent.iterdir()), [])
 
 
