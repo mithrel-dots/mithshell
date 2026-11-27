@@ -154,6 +154,22 @@ impl VoiceState {
     }
 
     fn trim_history(&mut self) {
+        if self.transcripts.len() > MAX_HISTORY {
+            self.trim_transcripts();
+        }
+        while self.outcomes.len() > MAX_HISTORY {
+            let victim = self
+                .outcomes
+                .iter()
+                .filter(|(session, _)| !self.protected_session(session))
+                .min_by_key(|(_, outcome)| outcome.seq)
+                .map(|(session, _)| session.clone())
+                .expect("history capacity exceeds protected session count");
+            self.outcomes.remove(&victim);
+        }
+    }
+
+    fn trim_transcripts(&mut self) {
         // Pin only the newest revision identity per unresolved/displayed session,
         // not every utterance ever spoken in a single long recording. Including
         // the displayed ambient caption, at most MAX_PENDING + 3 entries are pinned.
@@ -178,16 +194,6 @@ impl VoiceState {
                 .map(|(id, _)| id.clone())
                 .expect("history capacity exceeds pinned revision count");
             self.transcripts.remove(&victim);
-        }
-        while self.outcomes.len() > MAX_HISTORY {
-            let victim = self
-                .outcomes
-                .iter()
-                .filter(|(session, _)| !self.protected_session(session))
-                .min_by_key(|(_, outcome)| outcome.seq)
-                .map(|(session, _)| session.clone())
-                .expect("history capacity exceeds protected session count");
-            self.outcomes.remove(&victim);
         }
     }
 
@@ -1027,10 +1033,24 @@ mod tests {
         assert_eq!(s.text, "delayed results");
         assert_eq!(s.status(), "Search results");
         assert!(s.transcripts.contains_key("active/3999"));
+        assert_eq!(s.transcripts.len(), MAX_HISTORY);
+        assert_eq!(s.outcomes.len(), MAX_HISTORY);
         apply(
             &mut s,
             event(
                 10000,
+                json!({"type": "level", "level": 0.5, "stream_id": "s"}),
+            ),
+        );
+        assert_eq!(s.level, 0.5);
+        assert_eq!(s.transcripts.len(), MAX_HISTORY);
+        assert_eq!(s.outcomes.len(), MAX_HISTORY);
+        assert!(s.transcripts.contains_key("active/3999"));
+        assert!(s.outcomes.contains_key("waiting"));
+        apply(
+            &mut s,
+            event(
+                10001,
                 json!({
                     "type": "transcript", "utterance_id": "active/3999", "revision": 1,
                     "note_session_id": "active", "text": "stale", "stream_id": "s"
@@ -1041,7 +1061,7 @@ mod tests {
         apply(
             &mut s,
             event(
-                10001,
+                10002,
                 json!({
                     "type": "transcript", "utterance_id": "late/waiting", "revision": 1,
                     "note_session_id": "waiting", "text": "late caption", "stream_id": "s"
