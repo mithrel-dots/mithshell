@@ -245,21 +245,28 @@ mod imp {
                 *self.cache.borrow_mut() = PaintCache::default();
                 return;
             };
-            let cairo = obj
-                .native()
-                .and_then(|native| native.renderer())
-                .is_some_and(|renderer| renderer.is::<gsk::CairoRenderer>());
+            let bounds = graphene::Rect::new(0.0, 0.0, obj.width() as f32, obj.height() as f32);
+            let renderer = obj.native().and_then(|native| native.renderer());
+            #[cfg(test)]
+            if let Some(renderer) = renderer.as_ref()
+                && renderer.type_().name() == "GskBroadwayRenderer"
+            {
+                // Send real painted frames without exposing reused GSK subtrees
+                // to Broadway's render-node delta encoder.
+                if let Some(bounds) = bounds.intersection(&node.bounds()) {
+                    let bounds = bounds.round_extents();
+                    let texture = renderer.render_texture(&node, Some(&bounds));
+                    snapshot.append_texture(&texture, &bounds);
+                }
+                return;
+            }
+            let cairo = renderer.is_some_and(|renderer| renderer.is::<gsk::CairoRenderer>());
             let node = if cairo {
                 self.cache.borrow_mut().render(&node, obj.scale_factor())
             } else {
                 node
             };
-            snapshot.push_clip(&graphene::Rect::new(
-                0.0,
-                0.0,
-                obj.width() as f32,
-                obj.height() as f32,
-            ));
+            snapshot.push_clip(&bounds);
             snapshot.append_node(&node);
             snapshot.pop();
         }
