@@ -6,7 +6,8 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
-    io::Read,
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -22,6 +23,7 @@ use wait_timeout::ChildExt;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_TEXT_LINES: usize = 5_000;
 const TEXT_PROBE_BYTES: usize = 8 * 1024;
+const VIDEO_THUMBNAIL_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const HIGHLIGHT_NAMES: &[&str] = &[
@@ -470,9 +472,13 @@ fn load_video(
             format!("{:.1} Mbit/s", bit_rate as f64 / 1_000_000.0),
         ));
     }
-    let thumbnail = video_thumbnail(path, metadata)?;
     Ok(PreviewData {
-        content: PreviewContent::VideoThumbnail(preview_image(&thumbnail, size)?),
+        content: PreviewContent::VideoThumbnail(video_thumbnail(
+            path,
+            metadata,
+            size,
+            &preview_cache_dir(),
+        )?),
         metadata: fields,
     })
 }
@@ -526,9 +532,62 @@ fn run_ffprobe(path: &Path) -> Result<FfprobeOutput, String> {
     serde_json::from_slice(&stdout).map_err(|error| format!("invalid ffprobe JSON: {error}"))
 }
 
-fn video_thumbnail(path: &Path, metadata: &fs::Metadata) -> Result<PathBuf, String> {
-    let cache = preview_cache_dir();
-    fs::create_dir_all(&cache).map_err(|error| format!("cannot create preview cache: {error}"))?;
+fn video_thumbnail(
+    path: &Path,
+    metadata: &fs::Metadata,
+    size: (i32, i32),
+    cache: &Path,
+) -> Result<PreviewImage, String> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(cache)
+        .map_err(|error| format!("cannot create preview cache: {error}"))?;
+    let directory = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(cache)
+        .map_err(|error| format!("cannot open preview cache: {error}"))?;
+    let cache_metadata = directory
+        .metadata()
+        .map_err(|error| format!("cannot inspect preview cache: {error}"))?;
+    let uid = effective_uid();
+    if cache_metadata.uid() != uid || cache_metadata.mode() & 0o022 != 0 {
+        return Err("preview cache is writable by other users".into());
+    }
+    // Coordinate writers and keep a cached file from being pruned while decoding.
+    directory
+        .lock()
+        .map_err(|error| format!("cannot lock preview cache: {error}"))?;
+
+    let output = video_thumbnail_path(cache, path, metadata);
+    let vacant = match output.symlink_metadata() {
+        Ok(metadata) if owned_thumbnail(&metadata, uid) => return preview_image(&output, size),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        _ => false,
+    };
+
+    let temporary = output.with_extension(format!("{}.tmp.png", std::process::id()));
+    File::create_new(&temporary)
+        .map_err(|error| format!("cannot create temporary video thumbnail: {error}"))?;
+    let result = (|| {
+        generate_video_thumbnail(path, &temporary)?;
+        let image = preview_image(&temporary, size)?;
+        if vacant
+            && let Ok(metadata) = temporary.symlink_metadata()
+            && let Some(remaining) = VIDEO_THUMBNAIL_CACHE_BYTES.checked_sub(metadata.len())
+            && prune_video_thumbnails(cache, remaining, uid).is_ok()
+        {
+            // Publish without replacing anything that already occupies the name.
+            let _ = fs::hard_link(&temporary, &output);
+        }
+        Ok(image)
+    })();
+    let _ = fs::remove_file(&temporary);
+    result
+}
+
+fn video_thumbnail_path(cache: &Path, path: &Path, metadata: &fs::Metadata) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
     metadata.len().hash(&mut hasher);
@@ -538,37 +597,72 @@ fn video_thumbnail(path: &Path, metadata: &fs::Metadata) -> Result<PathBuf, Stri
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map(|modified| modified.as_nanos())
         .hash(&mut hasher);
-    let output = cache.join(format!("{:016x}.png", hasher.finish()));
-    if output.is_file() {
-        return Ok(output);
+    cache.join(format!("{:016x}.png", hasher.finish()))
+}
+
+fn owned_thumbnail(metadata: &fs::Metadata, uid: u32) -> bool {
+    metadata.is_file() && metadata.uid() == uid && metadata.nlink() == 1
+}
+
+fn prune_video_thumbnails(cache: &Path, budget: u64, uid: u32) -> io::Result<()> {
+    let mut entries = Vec::new();
+    let mut total = 0_u128;
+    for entry in fs::read_dir(cache)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str().and_then(|name| name.strip_suffix(".png")) else {
+            continue;
+        };
+        if key.len() != 16
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if owned_thumbnail(&metadata, uid) {
+            total += u128::from(metadata.len());
+            entries.push((metadata.modified()?, entry.path(), metadata.len()));
+        }
     }
-    let temporary = output.with_extension(format!("{}.tmp.png", std::process::id()));
+    let budget = u128::from(budget);
+    if total > budget {
+        entries.sort_unstable();
+        for (_, path, bytes) in entries {
+            fs::remove_file(path)?;
+            total -= u128::from(bytes);
+            if total <= budget {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn generate_video_thumbnail(path: &Path, temporary: &Path) -> Result<(), String> {
     let mut child = Command::new("ffmpegthumbnailer")
         .arg("-i")
         .arg(path)
         .arg("-o")
-        .arg(&temporary)
+        .arg(temporary)
         .args(["-s", "512", "-t", "10", "-q", "8", "-c", "png"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("cannot start ffmpegthumbnailer: {error}"))?;
-    let status = child
-        .wait_timeout(PROCESS_TIMEOUT)
-        .map_err(|error| format!("cannot wait for ffmpegthumbnailer: {error}"))?;
-    let Some(status) = status else {
+    let status = child.wait_timeout(PROCESS_TIMEOUT);
+    if !matches!(status, Ok(Some(_))) {
         let _ = child.kill();
         let _ = child.wait();
-        let _ = fs::remove_file(&temporary);
-        return Err("video thumbnail timed out".into());
-    };
-    if !status.success() || !temporary.is_file() {
-        let _ = fs::remove_file(&temporary);
+    }
+    let status = status
+        .map_err(|error| format!("cannot wait for ffmpegthumbnailer: {error}"))?
+        .ok_or("video thumbnail timed out")?;
+    if !status.success() {
         return Err("ffmpegthumbnailer could not generate a preview".into());
     }
-    fs::rename(&temporary, &output)
-        .map_err(|error| format!("cannot store video thumbnail: {error}"))?;
-    Ok(output)
+    Ok(())
 }
 
 fn common_metadata(path: &Path, metadata: &fs::Metadata, kind: &str) -> Vec<(String, String)> {
@@ -587,8 +681,15 @@ fn common_metadata(path: &Path, metadata: &fs::Metadata, kind: &str) -> Vec<(Str
 
 fn preview_cache_dir() -> PathBuf {
     crate::config::cache_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("mithshell"))
-        .join("previews")
+        .map(|path| path.join("previews"))
+        .unwrap_or_else(|_| {
+            std::env::temp_dir().join(format!("mithshell-previews-{}", effective_uid()))
+        })
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no pointers and has no preconditions.
+    unsafe { libc::geteuid() }
 }
 
 fn is_image_path(path: &Path) -> bool {
@@ -756,6 +857,77 @@ mod tests {
             std::thread::current().name().unwrap_or("worker"),
             extension
         ))
+    }
+
+    #[test]
+    fn thumbnail_pruning_is_oldest_first_and_leaves_foreign_entries_alone() {
+        use std::{fs::FileTimes, os::unix::fs::symlink};
+
+        let cache = temporary_path("cache");
+        fs::create_dir(&cache).unwrap();
+        let oldest = cache.join("0000000000000001.png");
+        let middle = cache.join("0000000000000002.png");
+        let newest = cache.join("0000000000000003.png");
+        for (path, bytes, timestamp) in [(&newest, 5, 3), (&oldest, 3, 1), (&middle, 4, 2)] {
+            fs::write(path, vec![b'x'; bytes]).unwrap();
+            File::open(path)
+                .unwrap()
+                .set_times(
+                    FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(timestamp)),
+                )
+                .unwrap();
+        }
+        let foreign = cache.join("keep.png");
+        let temporary = cache.join("0000000000000004.123.tmp.png");
+        let link = cache.join("0000000000000005.png");
+        let hard_link = cache.join("0000000000000006.png");
+        let directory = cache.join("0000000000000007.png");
+        let uppercase = cache.join("ABCDEF0123456789.png");
+        fs::write(&foreign, b"foreign data").unwrap();
+        fs::write(&temporary, b"in progress").unwrap();
+        symlink(&foreign, &link).unwrap();
+        fs::hard_link(&foreign, &hard_link).unwrap();
+        fs::create_dir(&directory).unwrap();
+        fs::write(&uppercase, b"foreign data").unwrap();
+
+        let uid = effective_uid();
+        prune_video_thumbnails(&cache, 12, uid).unwrap();
+        assert!(oldest.is_file());
+        prune_video_thumbnails(&cache, 9, uid).unwrap();
+        assert!(!oldest.exists());
+        assert!(middle.is_file());
+        prune_video_thumbnails(&cache, 8, uid).unwrap();
+        assert!(!middle.exists());
+        assert!(newest.is_file());
+        assert!(link.is_symlink());
+        assert!(directory.is_dir());
+        for path in [&foreign, &temporary, &hard_link, &uppercase] {
+            assert!(path.is_file(), "{path:?} was removed");
+        }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_cache_hits_do_not_prune() {
+        let cache = temporary_path("cache");
+        fs::create_dir(&cache).unwrap();
+        let source = cache.join("source.mp4");
+        fs::write(&source, b"cache hit must not need a valid video").unwrap();
+        let metadata = source.metadata().unwrap();
+        image::RgbImage::new(16, 8)
+            .save(video_thumbnail_path(&cache, &source, &metadata))
+            .unwrap();
+        let over_budget = cache.join("0123456789abcdef.png");
+        File::create_new(&over_budget)
+            .unwrap()
+            .set_len(VIDEO_THUMBNAIL_CACHE_BYTES + 1)
+            .unwrap();
+
+        let thumbnail = video_thumbnail(&source, &metadata, (8, 8), &cache).unwrap();
+
+        assert_eq!((thumbnail.width, thumbnail.height), (8, 4));
+        assert!(over_budget.is_file());
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
