@@ -31,7 +31,7 @@ routes updates to the windows. Keep blocking I/O out of UI callbacks.
 - `src/notifications.rs`: freedesktop notification D-Bus server.
 - `src/tray.rs`: StatusNotifier watcher/host and DBusMenu integration.
 - `src/weather.rs`, `src/weather/`: polling policy and provider-specific parsing.
-- `src/lock.rs`, `src/lock/`: PAM worker, logind bridge, and screenshot processing.
+- `src/lock.rs`, `src/lock/`: PAM worker, authentication conversations, and logind bridge.
 
 The controller decides where service results appear. Backends should not depend
 on particular island pages or circle placement.
