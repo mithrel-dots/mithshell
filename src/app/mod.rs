@@ -2803,13 +2803,14 @@ mod tests {
         if matches!(scenario, NotificationRegression::Inhibition) {
             let duration_ms = 50 * 24 * 60 * 60 * 1000;
             assert!(duration_ms > u64::from(u32::MAX));
-            assert!(
+            let inhibit = |duration_ms| {
                 controller
-                    .handle_command(IpcCommand::Inhibit {
-                        duration_ms: Some(duration_ms)
-                    })
+                    .handle_command(IpcCommand::Inhibit { duration_ms })
+                    .now_or_never()
+                    .unwrap()
                     .ok
-            );
+            };
+            assert!(inhibit(Some(duration_ms)));
             let timed = controller.notification_inhibition.get();
             let NotificationInhibition::Until(deadline) = timed else {
                 panic!("50-day inhibition should be active");
@@ -2825,8 +2826,7 @@ mod tests {
                 assert_eq!(controller.notification_inhibition.get(), timed);
             }
 
-            let toggle = || controller.handle_command(IpcCommand::Inhibit { duration_ms: None });
-            assert!(toggle().ok);
+            assert!(inhibit(None));
             assert_eq!(controller.notification_inhibition_status()["mode"], "off");
             controller.set_notification_inhibition(timed);
             assert_eq!(
@@ -2843,7 +2843,7 @@ mod tests {
                 controller.notification_inhibition_at(earlier),
                 NotificationInhibition::Off
             );
-            assert!(toggle().ok);
+            assert!(inhibit(None));
             assert_eq!(
                 controller.notification_inhibition_status()["mode"],
                 "indefinite"
