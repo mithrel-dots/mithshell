@@ -766,10 +766,7 @@ impl Controller {
 
     /// Routes PAM worker messages back to the lock screen.
     ///
-    /// On `Outcome::Granted`, `LockSession::resolve` itself calls
-    /// `Instance::unlock`, which fires the `unlocked` signal wired in
-    /// `LockSession::new`; that is what actually clears `self.lock`, not
-    /// this function. This only forwards messages.
+    /// A granted attempt may start the lock session's exit transition.
     fn attach_auth(self: &Rc<Self>, receiver: Receiver<AuthEvent>) {
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
@@ -817,12 +814,6 @@ impl Controller {
                 };
                 match event {
                     LogindEvent::LockRequested => {
-                        // Never borrowed across `lock()`: it stores the new
-                        // session into this same RefCell.
-                        let already_locked = controller.lock.borrow().is_some();
-                        if already_locked {
-                            continue;
-                        }
                         if let Err(error) = controller.lock() {
                             error!("logind asked for a lock but it failed: {error:#}");
                         }
@@ -832,10 +823,8 @@ impl Controller {
                         // check, so this is the same trusted, PAM-bypassing
                         // path as `IpcCommand::Unlock` -- and equally
                         // deliberate.
-                        let session = controller.lock.borrow().clone();
-                        match session {
-                            Some(session) => session.force_unlock(),
-                            None => debug!("logind asked to unlock an unlocked session"),
+                        if !controller.unlock() {
+                            debug!("logind asked to unlock an unlocked session");
                         }
                     }
                     LogindEvent::Connected { session_path } => {
@@ -844,7 +833,11 @@ impl Controller {
                         controller.logind_last_error.borrow_mut().take();
                         // A reconnect may have missed transitions, and logind
                         // keeps whatever hint it was last told; restate it.
-                        let locked = controller.lock.borrow().is_some();
+                        let locked = controller
+                            .lock
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|session| session.is_acquired());
                         let _ = controller
                             .logind_sender
                             .try_send(LogindCommand::SetLockedHint(locked));
@@ -1445,24 +1438,18 @@ impl Controller {
                 Ok(Response::ok(format!("{kind:?} OSD shown")))
             }
             IpcCommand::Lock => {
-                if self.no_global_services {
-                    bail!("session locking is disabled by --no-global-services");
+                if self.lock()? {
+                    Ok(Response::ok("session lock requested"))
+                } else {
+                    Ok(Response::ok("session is already locked"))
                 }
-                if self.lock.borrow().is_some() {
-                    return Ok(Response::ok("session is already locked"));
-                }
-                self.lock()?;
-                Ok(Response::ok("session lock requested"))
             }
             IpcCommand::Unlock => {
                 // Recovery bypasses PAM after IPC has verified the caller's uid.
-                let session = self.lock.borrow().clone();
-                match session {
-                    Some(session) => {
-                        session.force_unlock();
-                        Ok(Response::ok("unlock requested"))
-                    }
-                    None => Ok(Response::ok("session is not locked")),
+                if self.unlock() {
+                    Ok(Response::ok("unlock requested"))
+                } else {
+                    Ok(Response::ok("session is not locked"))
                 }
             }
             IpcCommand::Reload => {
@@ -1597,9 +1584,13 @@ impl Controller {
     /// normal client's surface, the moment the lock is acquired, and it
     /// does not undo that if this process dies. That guarantee comes
     /// entirely from the protocol; nothing in this function provides it.
-    fn lock(self: &Rc<Self>) -> Result<()> {
+    fn lock(self: &Rc<Self>) -> Result<bool> {
         if self.no_global_services {
             bail!("session locking is disabled by --no-global-services");
+        }
+        let session = self.lock.borrow().clone();
+        if let Some(session) = session {
+            return Ok(session.request_lock());
         }
         for island in self.islands.borrow().values() {
             island.close();
@@ -1626,15 +1617,21 @@ impl Controller {
         });
 
         let weak = Rc::downgrade(self);
-        let on_ended = Rc::new(move || {
+        let on_ended = Rc::new(move |session: &LockSession, relock| {
             if let Some(controller) = weak.upgrade() {
-                // A no-op if the session was never stored here in the first
-                // place (the synchronous-failure case in `LockSession::new`);
-                // see `has_failed` below.
-                controller.lock.borrow_mut().take();
+                let removed = controller
+                    .lock
+                    .borrow_mut()
+                    .take_if(|current| std::ptr::eq(current.as_ref(), session));
+                if removed.is_none() {
+                    return;
+                }
                 // The compositor blanked these while locked; force a recommit.
                 for island in controller.islands.borrow().values() {
                     island.recomposite();
+                }
+                if relock && let Err(error) = controller.lock() {
+                    error!("could not re-lock the session after native teardown: {error:#}");
                 }
             }
         });
@@ -1680,11 +1677,21 @@ impl Controller {
         );
         drop(config);
 
-        if session.has_failed() {
+        *self.lock.borrow_mut() = Some(session.clone());
+        if !session.start() {
             bail!("the compositor refused to lock the session");
         }
-        *self.lock.borrow_mut() = Some(session);
-        Ok(())
+        Ok(true)
+    }
+
+    fn unlock(&self) -> bool {
+        let session = self.lock.borrow().clone();
+        if let Some(session) = session {
+            session.force_unlock();
+            true
+        } else {
+            false
+        }
     }
 
     fn current_osd_value(&self, kind: OsdKind) -> u8 {

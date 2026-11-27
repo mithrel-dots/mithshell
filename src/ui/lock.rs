@@ -47,7 +47,7 @@ pub type LockSubmitAction = Rc<dyn Fn(u64, String)>;
 /// Invoked once the [`LockSession`] is no longer authoritative -- either the
 /// compositor refused the lock, or the session has been unlocked. The
 /// receiver should drop its `Rc<LockSession>`.
-pub type LockEndedAction = Rc<dyn Fn()>;
+pub type LockEndedAction = Rc<dyn Fn(&LockSession, bool)>;
 /// Runs a logind power request away from the GTK thread and reports its result.
 pub type LockPowerAction = Rc<dyn Fn(PowerAction, async_channel::Sender<Result<(), String>>)>;
 /// Reports actual compositor lock acquisition/release for logind metadata.
@@ -69,6 +69,59 @@ pub struct LockAnimation {
 impl LockAnimation {
     fn duration(self) -> Option<u32> {
         (self.enabled && self.duration_ms > 0).then_some(self.duration_ms)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockIntent {
+    Hold,
+    Exit { ticket: u64, ready: bool },
+    Ending { relock: bool },
+}
+
+impl LockIntent {
+    fn accepts_auth(self, current: u64, busy: bool, incoming: u64) -> bool {
+        self == Self::Hold && crate::lock::auth_event_is_current(current, busy, incoming)
+    }
+
+    fn request_lock(&mut self) {
+        *self = match *self {
+            Self::Ending { .. } => Self::Ending { relock: true },
+            _ => Self::Hold,
+        };
+    }
+
+    fn request_unlock(&mut self, ticket: u64) -> bool {
+        match self {
+            Self::Hold => {
+                *self = Self::Exit {
+                    ticket,
+                    ready: false,
+                };
+                true
+            }
+            Self::Ending { relock } => {
+                *relock = false;
+                false
+            }
+            Self::Exit { .. } => false,
+        }
+    }
+
+    fn finish_exit(&mut self, ticket: u64, acquired: bool) -> bool {
+        match self {
+            Self::Exit {
+                ticket: active,
+                ready,
+            } if *active == ticket => {
+                *ready = true;
+                if acquired {
+                    *self = Self::Ending { relock: false };
+                }
+                acquired
+            }
+            _ => false,
+        }
     }
 }
 
@@ -395,13 +448,8 @@ pub struct LockSession {
     /// Guards the entry mirroring so propagating text to the other outputs
     /// does not re-enter through their `changed` handlers.
     syncing: Cell<bool>,
-    /// Set by the `failed` signal, which can fire synchronously inside
-    /// `lock()`; the caller checks this because `on_ended` may have already
-    /// fired before the session was stored anywhere.
-    failed: Cell<bool>,
-    /// Guards the exit transition and prevents the signal from finishing an
-    /// explicit unlock too early.
-    unlocking: Cell<bool>,
+    intent: Cell<LockIntent>,
+    exit_ticket: Cell<u64>,
     /// Captured before `lock()` so monitor callbacks can map immediately.
     captures: RefCell<HashMap<String, backdrop::Image>>,
     backdrops: RefCell<Option<async_channel::Sender<Backdrop>>>,
@@ -416,10 +464,7 @@ struct Backdrop {
 }
 
 impl LockSession {
-    /// Requests a session lock. `on_ended` fires from the `failed`/`unlocked`
-    /// signals -- the caller's cue to drop its `Rc<LockSession>`; check
-    /// [`has_failed`][Self::has_failed] first, since `failed` can fire
-    /// synchronously inside `lock()`.
+    /// Prepares a session. The caller publishes it before calling `start`.
     // Every parameter is an independent piece of session state with no
     // meaningful grouping; bundling them into a struct would only move the
     // list somewhere else.
@@ -453,8 +498,8 @@ impl LockSession {
             power_pending: Cell::new(false),
             attempts: Cell::new(0),
             syncing: Cell::new(false),
-            failed: Cell::new(false),
-            unlocking: Cell::new(false),
+            intent: Cell::new(LockIntent::Hold),
+            exit_ticket: Cell::new(0),
             captures: RefCell::new(HashMap::new()),
             backdrops: RefCell::new(None),
             clock_source: RefCell::new(None),
@@ -471,9 +516,7 @@ impl LockSession {
                 "the compositor refused to lock the session (another lock holder, or ext-session-lock-v1 is unsupported)"
             );
             if let Some(session) = weak.upgrade() {
-                session.failed.set(true);
-                let ended = session.on_ended.clone();
-                glib::idle_add_local_once(move || ended());
+                session.end();
             }
         });
 
@@ -483,6 +526,19 @@ impl LockSession {
             if let Some(session) = weak.upgrade() {
                 (session.state_changed)(true);
                 session.focus_active_entry();
+                if let LockIntent::Exit {
+                    ticket,
+                    ready: true,
+                } = session.intent.get()
+                {
+                    // Finish outside the native acquisition callback.
+                    let weak = Rc::downgrade(&session);
+                    glib::idle_add_local_once(move || {
+                        if let Some(session) = weak.upgrade() {
+                            session.finish_exit(ticket);
+                        }
+                    });
+                }
             }
         });
 
@@ -491,10 +547,7 @@ impl LockSession {
             info!("session unlocked");
             if let Some(session) = weak.upgrade() {
                 (session.state_changed)(false);
-                if !session.unlocking.get() {
-                    let ended = session.on_ended.clone();
-                    glib::idle_add_local_once(move || ended());
-                }
+                session.end();
             }
         });
 
@@ -505,27 +558,57 @@ impl LockSession {
             }
         });
 
-        session.capture_existing_monitors();
-
-        if !session.instance.lock() {
-            // `failed` has already fired synchronously, or the instance was
-            // already locked -- impossible for a fresh instance.
-            warn!("gtk_session_lock_instance_lock did not start");
-        }
-
-        session.start_clock();
-        session.watch_caps_lock();
         session
     }
 
-    /// True if the compositor has already refused this lock. The caller
-    /// must not store a session for which this is true; drop it instead.
-    pub fn has_failed(&self) -> bool {
-        self.failed.get()
+    pub fn start(self: &Rc<Self>) -> bool {
+        self.capture_existing_monitors();
+        if !self.instance.lock() || matches!(self.intent.get(), LockIntent::Ending { .. }) {
+            return false;
+        }
+        self.start_clock();
+        self.watch_caps_lock();
+        true
+    }
+
+    pub fn is_acquired(&self) -> bool {
+        self.instance.is_locked()
+    }
+
+    /// Cancels any uncommitted exit. Once native teardown starts, record a
+    /// fresh lock request to run after the library finishes releasing.
+    pub fn request_lock(&self) -> bool {
+        let previous = self.intent.get();
+        let mut intent = previous;
+        intent.request_lock();
+        self.intent.set(intent);
+        if matches!(previous, LockIntent::Ending { .. }) {
+            return true;
+        }
+        if previous == LockIntent::Hold && !self.busy.get() {
+            return false;
+        }
+        self.reset_auth_ui();
+        for window in self.windows.borrow().values() {
+            if let Some(content) = window.content.upgrade() {
+                content.set_sensitive(true);
+            }
+            window.fade_in(self.animation);
+            if let Some(backdrop) = window.backdrop.upgrade()
+                && let Some(texture) = backdrop.paintable().and_downcast::<gdk::Texture>()
+            {
+                window.set_backdrop(&texture, self.animation);
+            }
+        }
+        self.focus_active_entry();
+        true
     }
 
     /// Builds and immediately assigns a lock surface for one output.
     fn add_monitor(self: &Rc<Self>, instance: &SessionLockInstance, monitor: &gdk::Monitor) {
+        if matches!(self.intent.get(), LockIntent::Ending { .. }) {
+            return;
+        }
         let Some(connector) = monitor.connector().map(|value| value.to_string()) else {
             warn!("ignoring a monitor without a connector name");
             return;
@@ -585,8 +668,10 @@ impl LockSession {
         if let Some(entry) = window.entry.upgrade() {
             entry.grab_focus();
         }
-        if !self.unlocking.get() {
+        if self.intent.get() == LockIntent::Hold {
             window.fade_in(self.animation);
+        } else if let Some(duration_ms) = self.animation.duration() {
+            window.fade_out(duration_ms);
         }
 
         let Some(image) = captured else {
@@ -646,7 +731,7 @@ impl LockSession {
                     &glib::Bytes::from_owned(ready.image.pixels),
                     stride,
                 );
-                if session.unlocking.get() {
+                if session.intent.get() != LockIntent::Hold {
                     continue;
                 }
                 for window in session.windows.borrow().values() {
@@ -747,7 +832,7 @@ impl LockSession {
     }
 
     fn submit(&self, password: &str) {
-        if self.busy.get() {
+        if self.busy.get() || self.intent.get() != LockIntent::Hold {
             return;
         }
         let generation = crate::lock::next_auth_generation();
@@ -774,7 +859,10 @@ impl LockSession {
     /// `pam_u2f`'s "Please touch the device"). Ignored if it belongs to an
     /// attempt the user has already abandoned.
     pub fn progress(&self, generation: u64, message: &str) {
-        if !crate::lock::auth_event_is_current(self.generation.get(), self.busy.get(), generation)
+        if !self
+            .intent
+            .get()
+            .accepts_auth(self.generation.get(), self.busy.get(), generation)
             || message.is_empty()
         {
             return;
@@ -787,7 +875,11 @@ impl LockSession {
     /// [`Instance::unlock`][gtk4_session_lock::Instance::unlock], which is
     /// what actually ends the compositor-enforced lock.
     pub fn resolve(self: &Rc<Self>, generation: u64, outcome: &Outcome) {
-        if !crate::lock::auth_event_is_current(self.generation.get(), self.busy.get(), generation) {
+        if !self
+            .intent
+            .get()
+            .accepts_auth(self.generation.get(), self.busy.get(), generation)
+        {
             debug!("ignoring a stale authentication result");
             return;
         }
@@ -847,7 +939,7 @@ impl LockSession {
     }
 
     fn request_power(self: &Rc<Self>, action: PowerAction) {
-        if self.power_pending.replace(true) {
+        if self.intent.get() != LockIntent::Hold || self.power_pending.replace(true) {
             return;
         }
         self.set_power_sensitive(false);
@@ -900,11 +992,17 @@ impl LockSession {
     }
 
     fn begin_unlock(self: &Rc<Self>) {
-        if self.unlocking.replace(true) {
+        let ticket = self.exit_ticket.get().wrapping_add(1);
+        let mut intent = self.intent.get();
+        let started = intent.request_unlock(ticket);
+        self.intent.set(intent);
+        if !started {
             return;
         }
+        self.exit_ticket.set(ticket);
+        self.reset_auth_ui();
         let Some(duration_ms) = self.animation.duration() else {
-            self.unlock_after_library_cleanup();
+            self.finish_exit(ticket);
             return;
         };
         for window in self.windows.borrow().values() {
@@ -915,13 +1013,50 @@ impl LockSession {
             std::time::Duration::from_millis(u64::from(duration_ms)),
             move || {
                 if let Some(session) = weak.upgrade() {
-                    session.unlock_after_library_cleanup();
+                    session.finish_exit(ticket);
                 }
             },
         );
     }
 
-    fn unlock_after_library_cleanup(&self) {
+    fn reset_auth_ui(&self) {
+        self.generation.set(0);
+        self.busy.set(false);
+        self.clear();
+        self.broadcast_status("", false);
+        for window in self.windows.borrow().values() {
+            if let Some(entry) = window.entry.upgrade() {
+                entry.set_sensitive(true);
+            }
+        }
+    }
+
+    fn finish_exit(&self, ticket: u64) {
+        let mut intent = self.intent.get();
+        let release = intent.finish_exit(ticket, self.is_acquired());
+        self.intent.set(intent);
+        if release {
+            self.detach_windows();
+            self.instance.unlock();
+        }
+    }
+
+    fn end(self: &Rc<Self>) {
+        if !matches!(self.intent.get(), LockIntent::Ending { .. }) {
+            self.intent.set(LockIntent::Ending { relock: false });
+            self.detach_windows();
+        }
+        // The signal precedes native teardown; don't start another lock in it.
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(session) = weak.upgrade() {
+                let relock = session.intent.get() == (LockIntent::Ending { relock: true });
+                (session.on_ended)(&session, relock);
+            }
+        });
+    }
+
+    fn detach_windows(&self) {
         // GTK 4.22.4 crashes in `gdk_wayland_toplevel_remove_from_session`
         // when "window-removed" fires for a window whose surface is already
         // gone, as happens for the lock surfaces during the C library's
@@ -932,10 +1067,6 @@ impl LockSession {
                 window.set_application(None::<&Application>);
             }
         }
-        self.instance.unlock();
-        self.unlocking.set(false);
-        // The C library has finished destroying its assigned windows.
-        (self.on_ended)();
     }
 
     fn focus_active_entry(&self) {
@@ -1140,7 +1271,49 @@ impl Drop for LockSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{LockAnimation, smoothstep};
+    use super::{LockAnimation, LockIntent, smoothstep};
+
+    #[test]
+    fn relock_cancels_an_exit_even_after_another_exit_starts() {
+        let mut intent = LockIntent::Hold;
+        let mut native_calls = Vec::new();
+        assert!(intent.request_unlock(1));
+        intent.request_lock();
+        assert!(intent.request_unlock(2));
+        for ticket in [1, 2, 2] {
+            if intent.finish_exit(ticket, true) {
+                native_calls.push(("unlock", ticket));
+            }
+        }
+        assert_eq!(native_calls, [("unlock", 2)]);
+    }
+
+    #[test]
+    fn authorized_exit_waits_for_acquisition_and_relock_survives_native_teardown() {
+        let mut intent = LockIntent::Hold;
+        assert!(intent.request_unlock(1));
+        assert!(!intent.finish_exit(1, false));
+        assert!(matches!(intent, LockIntent::Exit { ready: true, .. }));
+        assert!(intent.finish_exit(1, true));
+        intent.request_lock();
+        assert!(matches!(intent, LockIntent::Ending { relock: true }));
+        assert!(!intent.accepts_auth(3, true, 3));
+        assert!(!intent.request_unlock(2));
+        assert!(matches!(intent, LockIntent::Ending { relock: false }));
+    }
+
+    #[test]
+    fn recovery_exit_and_relock_reject_old_auth_events() {
+        let mut intent = LockIntent::Hold;
+        let old_attempt = 3;
+        assert!(intent.accepts_auth(old_attempt, true, old_attempt));
+        assert!(intent.request_unlock(1));
+        assert!(!intent.accepts_auth(old_attempt, true, old_attempt));
+        intent.request_lock();
+        assert!(!intent.accepts_auth(0, false, old_attempt));
+        assert!(!intent.accepts_auth(4, true, old_attempt));
+        assert!(intent.accepts_auth(4, true, 4));
+    }
 
     #[test]
     fn lock_animation_honors_disable_and_configured_duration() {

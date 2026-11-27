@@ -564,6 +564,8 @@ weather when those pollers have data. The card and safe captured backdrop fade
 in and out using the global motion duration scale (or legacy `shell.animation_ms`);
 `daemon --no-animations` disables those
 transitions as it does for the island.
+A new CLI or logind lock request during the exit fade cancels that exit and
+restores the prompt; the compositor stays locked.
 
 ```toml
 [lock]
