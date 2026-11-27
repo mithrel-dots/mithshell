@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Safe tooling regressions: no real builds, UI clients, or services are run."""
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -54,6 +56,7 @@ class GtkIsolationTests(unittest.TestCase):
                     raise BoundaryReached
 
                 with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch("shutil.which", side_effect=lambda tool: tool), \
                         mock.patch("subprocess.run", side_effect=inspect_boundary) as run:
                     with self.assertRaises(BoundaryReached):
                         runpy.run_path(str(runner), run_name="__main__")
@@ -61,6 +64,50 @@ class GtkIsolationTests(unittest.TestCase):
                 self.assertEqual(sentinel.read_text(), "untouched")
                 self.assertEqual(list((sandbox / "target").iterdir()),
                                  [sandbox / "target/ui-regressions-cargo"])
+
+    def test_default_and_filtered_regressions_use_private_sessions_and_propagate_failure(self):
+        future = "test::new_regression"
+        native = "ui::island::tests::exclusive_outside_click_routes_through_native_input"
+        pinned = "ui::island::tests::dashboard_and_weather_search_outside_dismiss_returns_to_idle"
+        live_desktop = {"DISPLAY": ":99", "WAYLAND_DISPLAY": "live-wayland", "WAYLAND_SOCKET": "6",
+                        "HYPRLAND_INSTANCE_SIGNATURE": "live-hyprland", "DBUS_STARTER_ADDRESS": "live",
+                        "DBUS_STARTER_BUS_TYPE": "session"}
+        live_bus = "unix:path=/run/user/1000/bus"
+        for filters, expected in (([], [future, pinned]), ([future], [future])):
+            with self.subTest(filters=filters), tempfile.TemporaryDirectory() as name:
+                sandbox = Path(name)
+                (sandbox / "scripts").mkdir()
+                runner = sandbox / "scripts/run-ui-regressions-gtk.py"
+                shutil.copy2(ROOT / "scripts" / runner.name, runner)
+                fixture = sandbox / "test-binary"
+                fixture.touch()
+                artifact = {"reason": "compiler-artifact", "executable": str(fixture),
+                            "target": {"kind": ["lib"]}}
+                process = mock.Mock()
+                process.poll.return_value = None
+                responses = [subprocess.CompletedProcess([], 0, json.dumps(artifact)),
+                             subprocess.CompletedProcess([], 0, f"{native}: test\n{future}: test\n{pinned}: test\n")]
+                responses.extend(subprocess.CompletedProcess([], status, "")
+                                 for status in [0] * (len(expected) - 1) + [17])
+                with mock.patch.dict(os.environ, {**live_desktop, "DBUS_SESSION_BUS_ADDRESS": live_bus}), \
+                        mock.patch("sys.argv", [str(runner), *filters]), \
+                        mock.patch("shutil.which", side_effect=lambda tool: tool), \
+                        mock.patch("subprocess.run", side_effect=responses) as run, \
+                        mock.patch("subprocess.Popen", return_value=process) as popen, \
+                        mock.patch("time.sleep"), mock.patch("os.killpg"), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exit_info:
+                        runpy.run_path(str(runner), run_name="__main__")
+                self.assertEqual(exit_info.exception.code, 17)
+                self.assertEqual([call.args[0][3] for call in run.call_args_list[2:]], expected)
+                for call in run.call_args_list[2:]:
+                    self.assertEqual(call.args[0][:2], ["dbus-run-session", "--"])
+                    self.assertEqual(call.kwargs["env"]["MITHSHELL_PRIVATE_NOTIFICATION_BUS"], "1")
+                for call in run.call_args_list + popen.call_args_list:
+                    env = call.kwargs["env"]
+                    self.assertTrue(live_desktop.keys().isdisjoint(env))
+                    self.assertNotEqual(env["DBUS_SESSION_BUS_ADDRESS"], live_bus)
+                    self.assertEqual(env["GDK_BACKEND"], "broadway")
 
 
 class NativeTempTests(unittest.TestCase):

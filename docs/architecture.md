@@ -73,12 +73,13 @@ Most unit tests live beside their implementation. Cross-presentation island
 regressions live in `src/ui/island/tests.rs`, keeping the production module
 readable while retaining private-state access.
 
-Use `cargo fmt --check`, `cargo test`, and
-`cargo clippy --all-targets -- -D warnings` for routine checks. Tests that need a
-display use `#[ignore]`; `scripts/run-ui-regressions-gtk.py` discovers all ignored
-tests and gives each its own Broadway/Chromium session. Pass exact Rust test names
-to select a subset. Broadway checks real GTK allocation and picking; compositor
-layer ordering and session-lock behavior require a Wayland compositor.
+`just check` runs formatting, Clippy, regular Cargo tests, Broadway regressions,
+and the release build. Tests that need a display use `#[ignore]`;
+`scripts/run-ui-regressions-gtk.py` discovers the ignored GTK tests and gives each
+its own Broadway/Chromium and D-Bus sessions. Pass exact Rust test names to select
+a subset. The native outside-dismiss regression uses
+`scripts/run-outside-dismiss-hyprland.py`; compositor layer ordering and
+session-lock behavior require a Wayland compositor.
 
 - `config/`: installable configuration examples.
 - `contrib/`: systemd unit and Hyprland bindings.

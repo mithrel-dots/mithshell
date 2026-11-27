@@ -285,9 +285,10 @@ visibility. Broadway does not implement the compositor's layer-shell protocol;
 final monitor placement, shell input-region forwarding, and multi-monitor
 compositor behavior still require a real compositor session.
 
-Run the complete GTK suite with `python3 scripts/run-ui-regressions-gtk.py`.
+Run the Broadway suite with `just test-gtk` or `python3 scripts/run-ui-regressions-gtk.py`.
 To run selected regressions, pass their fully qualified Rust test names as
-arguments. The runner requires `gtk4-broadwayd` and `chromium`.
+arguments to the script. The runner uses a fresh Broadway display, headless
+Chromium renderer, and private D-Bus session for each regression.
 
 ### Automatic OSD and media
 
@@ -831,15 +832,16 @@ See [the repository map](docs/architecture.md) for module responsibilities and
 [the interactive design reference](docs/design/island-reference-m3.html) for
 the island's idle, peek, and open presentations.
 
-```sh
-cargo fmt --check
-cargo test
-cargo clippy --all-targets -- -D warnings
-```
+Run `just check` before release. It checks formatting, runs Clippy and the
+regular Cargo tests, runs the ignored GTK regressions through the Broadway
+runner, and builds the release binary. A failing GTK regression fails the check.
 
-Display-dependent tests are ignored by `cargo test`. Run them in isolated
-Broadway sessions with `python3 scripts/run-ui-regressions-gtk.py`; the runner
-discovers them from the Rust test binary.
+In addition to the Rust build tools and `just`, the release check requires
+Python 3.10+, `gtk4-broadwayd`, `chromium`, `dbus-run-session`, and `dbus-daemon`
+on `PATH`. On Arch Linux, these come from `python`, `gtk4`, `chromium`, and
+`dbus`. Cargo dependencies must already be cached for the Broadway runner's
+offline build. The native Wayland regression has its own runner,
+`scripts/run-outside-dismiss-hyprland.py`.
 
 Set `RUST_LOG=mithshell=debug` for IPC and service diagnostics. The daemon also
 accepts `--no-animations` for debugging or reduced-motion setups.

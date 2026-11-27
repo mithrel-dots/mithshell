@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run every ignored GTK UI regression against a fresh private Broadway display.
+"""Run ignored GTK UI regressions on private Broadway displays and session buses.
 
 The runner deliberately builds into a project-local target directory and gives
 GTK, Chromium, and Broadway a disposable runtime.  GtkWindow layer warnings
@@ -21,6 +21,11 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target" / "ui-regressions-cargo"
+NATIVE_TEST = "ui::island::tests::exclusive_outside_click_routes_through_native_input"
+missing = [tool for tool in ("cargo", "gtk4-broadwayd", "chromium", "dbus-run-session", "dbus-daemon")
+           if shutil.which(tool) is None]
+if missing:
+    raise SystemExit("GTK regression runner requires these missing tools on PATH: " + ", ".join(missing))
 TARGET.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
@@ -65,6 +70,8 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
         XDG_DATA_HOME=str(runtime / "data"),
         XDG_STATE_HOME=str(runtime / "state"),
         XDG_RUNTIME_DIR=str(runtime),
+        # Prevent D-Bus autolaunch/fallback outside the per-test dbus-run-session.
+        DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime / 'no-session-bus'}",
         GDK_BACKEND="broadway",
         BROADWAY_DISPLAY=f":{os.getpid()}",
         GTK_A11Y="none",
@@ -72,7 +79,10 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
         GTK_USE_PORTAL="0",
         G_DEBUG="fatal-criticals",
     )
-    env.pop("GSK_RENDERER", None)
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE",
+                "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE",
+                "MITHSHELL_PRIVATE_NOTIFICATION_BUS", "GSK_RENDERER"):
+        env.pop(key, None)
     build = subprocess.run(
         ["cargo", "test", "--offline", "--no-run", "--message-format=json"],
         cwd=ROOT,
@@ -105,11 +115,10 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
         match = re.fullmatch(r"(.+): test", line)
         if match:
             available[match.group(1)] = available.get(match.group(1), 0) + 1
-    tests = sys.argv[1:] or sorted(
-        test for test in available
-        if test != "ui::island::tests::exclusive_outside_click_routes_through_native_input"
-    )
-    if available.get("ui::island::tests::exclusive_outside_click_routes_through_native_input", 0) != 1:
+    tests = sys.argv[1:] or sorted(test for test in available if test != NATIVE_TEST)
+    if NATIVE_TEST in tests:
+        raise SystemExit(f"{NATIVE_TEST} requires scripts/run-outside-dismiss-hyprland.py")
+    if available.get(NATIVE_TEST, 0) != 1:
         raise RuntimeError("stale shared-cache build: expected new outside-dismiss native regression")
     if available.get("ui::island::tests::dashboard_and_weather_search_outside_dismiss_returns_to_idle", 0) != 1:
         raise RuntimeError("stale shared-cache build: expected pinned-search outside-dismiss regression")
@@ -164,29 +173,11 @@ with tempfile.TemporaryDirectory(prefix="ui-", dir=ROOT / "target") as name:
                 time.sleep(0.5)
                 if browser.poll() is not None:
                     raise RuntimeError("Broadway rendering client exited: " + browser_log.read_text())
-                command = [binary, test, "--ignored", "--exact", "--test-threads=1", "--nocapture"]
                 test_env = env.copy()
-                if test in (
-                    "app::tests::daemon_activation_returns_malformed_theme_state_error",
-                    "app::tests::theme_override_is_replaced_atomically_and_survives_invalid_reset",
-                ):
-                    test_env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
-                if test in (
-                    "ui::island::tests::dashboard_and_weather_search_outside_dismiss_returns_to_idle",
-                    "app::tests::notification_history_actions_reach_dbus_after_popup_timeout",
-                    "app::tests::notification_revisions_survive_burst_eviction_and_queued_commands",
-                    "app::tests::notification_reload_reconciles_transients_and_history_bound",
-                    "app::tests::notification_toast_overflow_retires_transients_revision_safely",
-                    "app::tests::notification_pill_backlog_and_transient_lifetimes_are_bounded",
-                    "app::tests::notification_unpresented_transients_have_an_independent_lifetime_bound",
-                    "app::tests::notification_inhibition_ticks_against_the_actual_deadline",
-                ):
-                    # Notification-serving tests and the cross-page dismissal
-                    # fixture must not share the real desktop's session bus.
-                    command = ["dbus-run-session", "--", *command]
-                    test_env["MITHSHELL_PRIVATE_NOTIFICATION_BUS"] = "1"
+                test_env["MITHSHELL_PRIVATE_NOTIFICATION_BUS"] = "1"
                 completed = subprocess.run(
-                    command,
+                    ["dbus-run-session", "--", binary, test,
+                     "--ignored", "--exact", "--test-threads=1", "--nocapture"],
                     cwd=ROOT,
                     env=test_env,
                     stdout=subprocess.PIPE,

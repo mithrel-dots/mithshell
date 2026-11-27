@@ -2167,8 +2167,8 @@ mod tests {
         );
         assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("broadway"));
         assert_eq!(
-            std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref(),
-            Ok("disabled:")
+            std::env::var("MITHSHELL_PRIVATE_NOTIFICATION_BUS").as_deref(),
+            Ok("1")
         );
         runtime
     }
