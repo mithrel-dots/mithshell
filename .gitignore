@@ -2,3 +2,4 @@
 /.worktrees/
 /reference/
 /.opencode/
+__pycache__/
