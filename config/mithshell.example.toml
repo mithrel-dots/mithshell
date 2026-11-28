@@ -149,9 +149,10 @@ margin = 12
 
 [theme]
 # "material" generates a Material You scheme from theme.source below.
-# "gtk" instead inherits the active GTK theme's named colors
-# (@accent_color, @window_bg_color, @borders, ...) and ignores
-# mode/variant/source entirely.
+# "gtk" instead reads only the @define-color colours in
+# $XDG_CONFIG_HOME/gtk-4.0/gtk.css (e.g. written by matugen), reloads live
+# when that file changes, and ignores mode/variant/source. It falls back to
+# material if gtk.css has no usable colours.
 engine = "material"
 mode = "dark"
 variant = "tonal-spot"

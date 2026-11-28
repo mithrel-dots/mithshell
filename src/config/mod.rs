@@ -500,8 +500,7 @@ pub enum IconStyle {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
-    /// Where palette colors come from: generated Material You, or inherited
-    /// from the active GTK theme's named colors.
+    /// Where palette colors come from: generated Material You, or gtk.css.
     pub engine: PaletteEngine,
     pub mode: ThemeMode,
     pub variant: ThemeVariant,
@@ -520,15 +519,14 @@ impl Default for ThemeConfig {
 }
 
 /// Selects how the `ms_*` role colors used by `style.css` are produced.
-/// `mode`/`variant`/`source` only apply when `engine = "material"`.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum PaletteEngine {
     /// Generate a Material You scheme from `source` (color or image).
     #[default]
     Material,
-    /// Alias the palette to the active GTK theme's standard named colors
-    /// (`@accent_color`, `@window_bg_color`, `@borders`, ...).
+    /// Colours from `$XDG_CONFIG_HOME/gtk-4.0/gtk.css` (`@define-color`), as
+    /// written by matugen or wallust. Falls back to Material if unusable.
     Gtk,
 }
 
@@ -838,14 +836,7 @@ mod tests {
 
     #[test]
     fn parses_gtk_engine() {
-        let config: AppConfig = toml::from_str(
-            r#"
-            [theme]
-            engine = "gtk"
-            "#,
-        )
-        .unwrap();
-
+        let config: AppConfig = toml::from_str("[theme]\nengine = \"gtk\"\n").unwrap();
         assert_eq!(config.theme.engine, PaletteEngine::Gtk);
     }
 
