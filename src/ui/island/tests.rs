@@ -1055,10 +1055,7 @@ fn circle_transition_profiles_cover_all_ordered_modes_and_reversals() {
     );
 }
 
-#[test]
-#[ignore = "requires an isolated GTK display; run scripts/run-ui-regressions-gtk.py"]
-#[allow(deprecated)]
-fn integrated_search_return_uses_real_finish_and_scheduler_path() {
+fn launcher_test_fixture() -> (gtk::Application, gtk::gdk::Monitor, IslandActions) {
     gtk::init().expect("GTK display");
     let application = gtk::Application::new(
         Some("org.mithshell.presentation-test"),
@@ -1097,6 +1094,162 @@ fn integrated_search_return_uses_real_finish_and_scheduler_path() {
         tray_scroll: Rc::new(|_, _, _, _| {}),
         tray_menu_event: Rc::new(|_, _, _| {}),
     };
+    (application, monitor, actions)
+}
+
+#[test]
+#[ignore = "requires an isolated GTK display; run scripts/run-ui-regressions-gtk.py"]
+fn anime_launcher_open_back_refresh_and_playback() {
+    use crate::tarragon::{SearchChange, TarragonSnapshot};
+    use serde_json::json;
+    let (application, monitor, mut actions) = launcher_test_fixture();
+    let (queries, changes) = async_channel::unbounded();
+    let (selects, selected) = async_channel::unbounded();
+    actions.search = Rc::new(move |change| queries.try_send(change).unwrap());
+    actions.select = Rc::new(move |select| selects.try_send(select).unwrap());
+    let open = |name: &str| {
+        let w = IslandWindow::new_for_test(
+            &application,
+            &monitor,
+            name.into(),
+            &AppConfig::default(),
+            actions.clone(),
+            true,
+        );
+        w.update_tarragon_connection(true, None);
+        w.open_search();
+        w.search_entry.set_text("@anime");
+        w
+    };
+    let submission = || {
+        wait_for_gtk("query dispatch", || !changes.is_empty());
+        let SearchChange::Submit(input) = changes.try_recv().unwrap() else {
+            panic!("unexpected cancellation")
+        };
+        input
+    };
+    let feed = |w: &Rc<IslandWindow>, id: u64, query: &str, rows: serde_json::Value| {
+        let mut snapshot: TarragonSnapshot = serde_json::from_value(json!({"query_id":query,"input":w.search_entry.text().as_str(),"list":rows,"plugins":{"anime":{"state":"done"}}})).unwrap();
+        snapshot.submission = id;
+        w.update_tarragon_results(&snapshot);
+    };
+    let watching = open("continue");
+    let choose_alternative = |w: &Rc<IslandWindow>, index| {
+        let row = w.search_results.row_at_index(index).unwrap();
+        w.open_search_actions(index, &row);
+        let menu = row
+            .last_child()
+            .and_downcast::<gtk::Popover>()
+            .expect("action menu");
+        menu.child()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        menu.popdown();
+    };
+    let root = submission();
+    let open_episodes = json!({"name":"Episodes","type":"open","destination":{"plugin":"anime","text":"episodes 7","context":"series:7"},"title":"Episodes"});
+    let rows = json!([{"id":"first","plugin":"anime"},{"id":"media:7","plugin":"anime","actions":[{"name":"Resume"},open_episodes]}]);
+    feed(&watching, root.id, "continue", rows);
+    watching
+        .search_results
+        .select_row(watching.search_results.row_at_index(1).as_ref());
+    choose_alternative(&watching, 1);
+    let child = submission();
+    assert_eq!(child.text, "episodes 7");
+    assert_eq!(
+        child.destination.unwrap().context.as_deref(),
+        Some("series:7")
+    );
+    assert!(selected.is_empty());
+    assert_eq!(watching.search_title.text(), "Episodes");
+    feed(
+        &watching,
+        child.id,
+        "episodes",
+        json!([
+            {"id":"2","label":"Episode 2","plugin":"anime","score":0},
+            {"id":"10","label":"Episode 10","plugin":"anime","score":1}
+        ]),
+    );
+    watching.update_search_preview(0);
+    assert_eq!(watching.search_preview_title.text(), "Episode 2");
+    watching.search_back_button.emit_clicked();
+    assert_eq!(watching.search_entry.text(), "@anime");
+    assert_eq!(watching.search_results.selected_row().unwrap().index(), 1);
+    assert!(matches!(changes.try_recv().unwrap(), SearchChange::Forget(id) if id == child.id));
+    assert!(changes.is_empty(), "Back replayed the parent query");
+
+    let player = open("player");
+    let second = submission();
+    feed(
+        &player,
+        second.id,
+        "play",
+        json!([{"id":"episode","plugin":"anime","actions":[{"name":"Play"}]}]),
+    );
+    player.activate_search_result(0);
+    let play = selected.try_recv().unwrap();
+    player.update_action_progress(play.owner, "Finding stream");
+    assert_eq!(player.search_status.text(), "Finding stream");
+
+    feed(
+        &watching,
+        root.id,
+        "continue",
+        json!([{"id":"media:7","plugin":"anime","actions":[{"name":"planning","type":"keep_open"}]}]),
+    );
+    watching.activate_search_result(0);
+    let mark = selected.try_recv().unwrap();
+    watching.update_tarragon_selection(mark.owner, true, "Marked", None);
+    feed(&watching, root.id, "continue", json!([]));
+    assert!(watching.search_results.row_at_index(0).is_none());
+    assert!(watching.search_open.get());
+    assert!(
+        changes.is_empty() && selected.is_empty(),
+        "refresh issued another request"
+    );
+
+    feed(
+        &player,
+        second.id,
+        "play",
+        json!([{"id":"legacy","plugin":"anime","actions":[{"name":"More","type":"query_replace","query":"@anime more"}]}]),
+    );
+    player.activate_search_result(0);
+    assert!(matches!(changes.try_recv().unwrap(), SearchChange::Forget(id) if id == second.id));
+    assert_eq!(submission().text, "@anime more");
+    assert!(selected.is_empty(), "query_replace sent a select");
+    player.update_tarragon_selection(play.owner, true, "Playing", None);
+    assert!(player.search_open.get() && watching.search_open.get());
+    feed(
+        &watching,
+        root.id,
+        "continue",
+        json!([{"id":"7","plugin":"anime","actions":[{"name":"Queue URL","description":"Add to queue","secondary":true,"offer_id":"opaque"}]}]),
+    );
+    watching.activate_search_result(0);
+    assert!(selected.is_empty(), "Enter promoted an offer to default");
+    choose_alternative(&watching, 0);
+    let offer = selected.try_recv().unwrap();
+    assert_eq!(offer.plugin, "anime");
+    assert_eq!(offer.query_id, "continue");
+    assert_eq!(offer.result_id, "7");
+    assert_eq!(offer.action, "Queue URL");
+    assert_eq!(offer.offer_id.as_deref(), Some("opaque"));
+    watching.update_tarragon_selection(offer.owner, false, "Offer expired", None);
+    assert_eq!(watching.search_status.text(), "Offer expired");
+    watching.destroy();
+    player.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated GTK display; run scripts/run-ui-regressions-gtk.py"]
+#[allow(deprecated)]
+fn integrated_search_return_uses_real_finish_and_scheduler_path() {
+    let (application, monitor, actions) = launcher_test_fixture();
     let independent_actions = actions.clone();
     let mut config = AppConfig::default();
     config.launcher.presentation = LauncherPresentation::Integrated;

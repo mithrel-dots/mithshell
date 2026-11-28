@@ -478,6 +478,11 @@ impl IslandWindow {
             search_entry: search_widgets.entry,
             search_results: search_widgets.results,
             search_status: search_widgets.status,
+            search_title: search_widgets.title,
+            search_back_button: search_widgets.back_button,
+            search_parents: RefCell::default(),
+            search_destination: RefCell::default(),
+            restoring_search: Cell::default(),
             search_stack: search_widgets.stack,
             search_plugin_toggle: search_widgets.plugin_toggle,
             search_plugins: search_widgets.plugins,
@@ -598,7 +603,7 @@ impl IslandWindow {
         island.connect_interactions(
             OverlayButtons {
                 mute_button: &island.mute_button,
-                search_back_button: &search_widgets.back_button,
+                search_back_button: &island.search_back_button,
                 search_reload_button: &search_widgets.reload_button,
             },
             &dismiss_area,

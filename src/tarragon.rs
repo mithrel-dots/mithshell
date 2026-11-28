@@ -112,6 +112,7 @@ pub enum TarragonCommand {
 pub struct SearchInput {
     pub id: u64,
     pub text: String,
+    pub destination: Option<Destination>,
 }
 
 impl SearchInput {
@@ -120,6 +121,7 @@ impl SearchInput {
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             text,
+            destination: None,
         }
     }
 }
@@ -133,17 +135,20 @@ pub enum SearchChange {
 
 impl SearchChange {
     /// Update the replayable search and return the input to publish, if any.
-    pub fn apply(self, current: &mut Option<SearchInput>) -> Option<&SearchInput> {
+    fn apply(self, current: &mut HashMap<u64, SearchInput>) -> Option<&SearchInput> {
         match self {
-            // The daemon does not acknowledge empty queries.
-            Self::Submit(input) if input.text.trim().is_empty() => *current = None,
-            Self::Submit(input) => return Some(current.insert(input)),
-            Self::Forget(id) if current.as_ref().is_some_and(|input| input.id == id) => {
-                *current = None
+            Self::Submit(input) if input.destination.is_none() && input.text.trim().is_empty() => {
+                None
             }
-            Self::Forget(_) => {}
+            Self::Submit(input) => {
+                let id = input.id;
+                Some(current.entry(id).or_insert(input))
+            }
+            Self::Forget(id) => {
+                current.remove(&id);
+                None
+            }
         }
-        None
     }
 }
 
@@ -168,17 +173,25 @@ pub enum TarragonEvent {
         owner: u64,
         success: bool,
         message: String,
+        next: Option<Navigation>,
+    },
+    Progress {
+        owner: u64,
+        message: String,
     },
 }
 
 #[derive(Debug, Clone)]
 pub struct TarragonSelection {
-    /// Process-unique activation identity; never serialized onto the wire.
+    /// Process-unique activation identity, sent as the select's request_id.
     pub owner: u64,
     pub query_id: String,
     pub plugin: String,
     pub result_id: String,
     pub action: String,
+    pub offer_id: Option<String>,
+    pub no_frecency: bool,
+    pub context: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -247,12 +260,12 @@ impl TarragonResult {
     pub fn default_action(&self) -> Option<&TarragonAction> {
         self.actions
             .iter()
-            .find(|action| action.default)
-            .or_else(|| self.actions.first())
+            .find(|action| !action.secondary && action.default)
+            .or_else(|| self.actions.iter().find(|action| !action.secondary))
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct TarragonAction {
     pub name: String,
     #[serde(default)]
@@ -263,6 +276,37 @@ pub struct TarragonAction {
     pub action_type: Option<String>,
     #[serde(default)]
     pub query: Option<String>,
+    #[serde(default)]
+    pub secondary: bool,
+    pub offer_id: Option<String>,
+    #[serde(default)]
+    pub no_frecency: bool,
+    pub destination: Option<Destination>,
+    pub title: Option<String>,
+    pub placeholder: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Destination {
+    #[serde(skip)]
+    pub issuer: String,
+    pub plugin: String,
+    #[serde(default)]
+    pub text: String,
+    pub context: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Navigation {
+    Open {
+        #[serde(default)]
+        issuer: String,
+        destination: Destination,
+        title: Option<String>,
+        placeholder: Option<String>,
+    },
+    Back,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -302,8 +346,15 @@ pub struct TarragonPlugin {
 enum Request<'a> {
     Query {
         client_id: &'a str,
-        query_stream: &'a str,
         text: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plugin: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context: Option<&'a str>,
+        ui_features: &'a [&'a str],
+    },
+    End {
+        query_id: &'a str,
     },
     Select {
         client_id: &'a str,
@@ -311,6 +362,13 @@ enum Request<'a> {
         plugin: &'a str,
         result_id: &'a str,
         action: &'a str,
+        request_id: String,
+        ui_features: &'a [&'a str],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offer_id: Option<&'a str>,
+        no_frecency: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context: Option<&'a str>,
     },
     Status {
         client_id: &'a str,
@@ -323,17 +381,26 @@ enum Request<'a> {
     },
 }
 
-/// The daemon acks every submitted query in order, including superseded ones.
-/// Only the current submission may bind an ack to a displayable query ID.
+/// Acks are ordered; snapshots and action outcomes can interleave across views.
 #[derive(Default)]
 struct Session {
     awaiting_ack: VecDeque<u64>,
-    acknowledged: Option<(u64, String)>,
+    acknowledged: HashMap<String, u64>,
+    // shortcut: serialize until receipt for ID-less daemons; queue clicks if receipt contention matters.
     pending_selection: Option<(u64, Instant)>,
+    // Receipt assigns the daemon's action ID; the daemon owns the completion deadline.
+    accepted: HashMap<String, u64>,
 }
 
 impl Session {
     fn disconnected(&mut self, events: &Sender<TarragonEvent>) {
+        for (_, owner) in self.accepted.drain() {
+            selection_failure(
+                events,
+                owner,
+                "TarraGon action outcome is unknown; session ended",
+            );
+        }
         if let Some((owner, _)) = self.pending_selection.take() {
             selection_failure(
                 events,
@@ -347,12 +414,16 @@ impl Session {
         transport
             .send(Request::Query {
                 client_id: CLIENT_ID,
-                query_stream: "search",
                 text: &input.text,
+                plugin: input.destination.as_ref().map(|d| d.plugin.as_str()),
+                context: input
+                    .destination
+                    .as_ref()
+                    .and_then(|d| d.context.as_deref()),
+                ui_features: &["navigation", "action_offers"],
             })
             .await?;
         self.awaiting_ack.push_back(input.id);
-        self.acknowledged = None;
         crate::latency::mark_write();
         Ok(())
     }
@@ -362,12 +433,29 @@ impl Session {
         &mut self,
         command: TarragonCommand,
         transport: &mut Transport,
-        current: &mut Option<SearchInput>,
+        current: &mut HashMap<u64, SearchInput>,
         events: &Sender<TarragonEvent>,
     ) -> Result<bool> {
         let write_deadline = Instant::now() + IO_TIMEOUT;
         let request = match command {
             TarragonCommand::Search(change) => {
+                if let SearchChange::Forget(id) = change {
+                    current.remove(&id);
+                    if let Some(query) = self
+                        .acknowledged
+                        .iter()
+                        .find_map(|(q, &i)| (i == id).then(|| q.clone()))
+                    {
+                        self.acknowledged.remove(&query);
+                        timeout_at(
+                            write_deadline,
+                            transport.send(Request::End { query_id: &query }),
+                        )
+                        .await??;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
                 let Some(input) = change.apply(current) else {
                     return Ok(false);
                 };
@@ -390,6 +478,11 @@ impl Session {
                     plugin: &selection.plugin,
                     result_id: &selection.result_id,
                     action: &selection.action,
+                    offer_id: selection.offer_id.as_deref(),
+                    no_frecency: selection.no_frecency,
+                    context: selection.context.as_deref(),
+                    request_id: selection.owner.to_string(),
+                    ui_features: &["action_progress", "navigation"],
                 }
             }
             TarragonCommand::Status => Request::Status {
@@ -409,6 +502,7 @@ fn selection_failure(events: &Sender<TarragonEvent>, owner: u64, message: &str) 
         owner,
         success: false,
         message: message.into(),
+        next: None,
     });
 }
 
@@ -417,7 +511,7 @@ pub fn start_listener(
 ) -> (Sender<TarragonCommand>, thread::JoinHandle<()>) {
     let (command_sender, command_receiver) = async_channel::unbounded();
     let handle = thread::spawn(move || {
-        let mut current = None;
+        let mut current = HashMap::new();
         let mut last_error = None;
         let mut retry = false;
         while !command_receiver.is_closed() {
@@ -455,7 +549,7 @@ pub fn start_listener(
 async fn run(
     commands: &Receiver<TarragonCommand>,
     events: &Sender<TarragonEvent>,
-    current: &mut Option<SearchInput>,
+    current: &mut HashMap<u64, SearchInput>,
     retry: bool,
     last_error: &mut Option<String>,
 ) -> Result<()> {
@@ -485,6 +579,13 @@ async fn run(
     *last_error = None;
     let result = run_session(&mut transport, &mut session, commands, events, current).await;
     session.disconnected(events);
+    // Opening another plugin is not consent to replay it after losing its session.
+    current.retain(|_, input| {
+        input
+            .destination
+            .as_ref()
+            .is_none_or(|d| d.issuer == d.plugin)
+    });
     transport.close().await;
     result
 }
@@ -494,7 +595,7 @@ async fn run_session(
     session: &mut Session,
     commands: &Receiver<TarragonCommand>,
     events: &Sender<TarragonEvent>,
-    current: &mut Option<SearchInput>,
+    current: &mut HashMap<u64, SearchInput>,
 ) -> Result<()> {
     timeout(
         IO_TIMEOUT,
@@ -503,7 +604,7 @@ async fn run_session(
         }),
     )
     .await??;
-    if let Some(input) = current {
+    for input in current.values() {
         timeout(IO_TIMEOUT, session.query(transport, input)).await??;
     }
     let _ = events.try_send(TarragonEvent::Connection {
@@ -524,7 +625,9 @@ async fn run_session(
                     }
                 }
                 data = transport.receive() => {
-                    handle_message(&data?, session, current.as_ref(), events);
+                    if let Some(closed) = handle_message(&data?, session, current, events) {
+                        timeout(IO_TIMEOUT, transport.send(Request::End { query_id: &closed })).await??;
+                    }
                 }
                 _ = sleep_until(keepalive) => {
                     timeout(IO_TIMEOUT, transport.keepalive()).await??;
@@ -536,7 +639,7 @@ async fn run_session(
         tokio::select! {
             biased;
             _ = sleep_until(selection_deadline.unwrap_or_else(Instant::now)), if selection_deadline.is_some() => {
-                // Select replies carry no ID. Never reuse this session after a missing reply.
+                // A missing receipt may also be a lost, untagged legacy outcome.
                 bail!("TarraGon action acknowledgement timed out; outcome is unknown");
             }
             result = turn => {
@@ -551,38 +654,29 @@ async fn run_session(
 fn handle_message(
     data: &[u8],
     session: &mut Session,
-    current: Option<&SearchInput>,
+    current: &HashMap<u64, SearchInput>,
     event_sender: &Sender<TarragonEvent>,
-) {
-    let Ok(message) = serde_json::from_slice::<serde_json::Value>(data) else {
-        return;
-    };
+) -> Option<String> {
+    let message: serde_json::Value = serde_json::from_slice(data).ok()?;
     let query_id = message["query_id"].as_str();
-    let active = current.filter(|input| {
-        session
-            .acknowledged
-            .as_ref()
-            .is_some_and(|(id, query)| *id == input.id && Some(query.as_str()) == query_id)
-    });
+    let active = query_id
+        .and_then(|q| session.acknowledged.get(q))
+        .and_then(|id| current.get(id));
     match message.get("type").and_then(|value| value.as_str()) {
         Some("ack") => {
             if let Some(query) = query_id
                 && let Some(id) = session.awaiting_ack.pop_front()
-                && current.is_some_and(|input| input.id == id)
             {
-                session.acknowledged = Some((id, query.to_owned()));
+                if !current.contains_key(&id) {
+                    return Some(query.to_owned());
+                }
+                session.acknowledged.insert(query.to_owned(), id);
             }
         }
         Some("update") => {
-            let Some(input) = active else {
-                return;
-            };
-            let Some(payload) = message.get("payload").and_then(|value| value.as_str()) else {
-                return;
-            };
-            let Ok(decoded) = STANDARD.decode(payload) else {
-                return;
-            };
+            let input = active?;
+            let payload = message.get("payload")?.as_str()?;
+            let decoded = STANDARD.decode(payload).ok()?;
             if let Ok(mut snapshot) = serde_json::from_slice::<TarragonSnapshot>(&decoded)
                 && Some(snapshot.query_id.as_str()) == query_id
                 && snapshot.input == input.text
@@ -613,7 +707,7 @@ fn handle_message(
         Some("error") => {
             if let Some(error) = message.get("error").and_then(|value| value.as_str()) {
                 if let Some(input) = active {
-                    session.acknowledged = None;
+                    session.acknowledged.remove(query_id?);
                     let _ = event_sender.try_send(TarragonEvent::QueryError {
                         submission: input.id,
                         message: error.to_owned(),
@@ -623,14 +717,38 @@ fn handle_message(
                 }
             }
         }
+        Some("ok") => {
+            let action = message["action_id"].as_str()?;
+            let (owner, deadline) = session.pending_selection?;
+            if Instant::now() < deadline && message["request_id"].as_str()? == owner.to_string() {
+                session.pending_selection = None;
+                session.accepted.insert(action.to_owned(), owner);
+            }
+        }
+        Some("action_progress") => {
+            let owner = *session.accepted.get(message["action_id"].as_str()?)?;
+            let text = message["message"].as_str()?;
+            let _ = event_sender.try_send(TarragonEvent::Progress {
+                owner,
+                message: text.into(),
+            });
+        }
         Some("select_response") => {
-            let Some((owner, _)) = session
-                .pending_selection
-                .filter(|&(_, deadline)| Instant::now() < deadline)
-            else {
-                return;
+            let owner = if let Some(action) = message["action_id"].as_str() {
+                session.accepted.remove(action)?
+            } else {
+                // Baseline daemons answer the single outstanding select without IDs.
+                let (owner, deadline) = session.pending_selection?;
+                if Instant::now() >= deadline
+                    || message["request_id"]
+                        .as_str()
+                        .is_some_and(|id| id != owner.to_string())
+                {
+                    return None;
+                }
+                session.pending_selection = None;
+                owner
             };
-            session.pending_selection = None;
             let success = message
                 .get("success")
                 .and_then(|value| value.as_bool())
@@ -647,10 +765,12 @@ fn handle_message(
                 owner,
                 success,
                 message: text.to_owned(),
+                next: serde_json::from_value(message["next"].clone()).ok(),
             });
         }
         _ => {}
     }
+    None
 }
 
 #[cfg(test)]
@@ -665,6 +785,9 @@ mod tests {
             plugin: "test".into(),
             result_id: "result".into(),
             action: "open".into(),
+            offer_id: None,
+            no_frecency: false,
+            context: None,
         })
     }
 
@@ -681,6 +804,115 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn live_queries_and_a_slow_offer_share_one_session() {
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut transport, peer) = unix_pair();
+        let (read, mut write) = peer.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let (commands, receiver) = async_channel::unbounded();
+        let (events, received) = async_channel::unbounded();
+        let watching = SearchInput::new("@anime".into());
+        let episodes = SearchInput {
+            destination: Some(Destination {
+                issuer: "anime".into(),
+                plugin: "anime".into(),
+                context: Some("series:7".into()),
+                text: String::new(),
+            }),
+            ..SearchInput::new(String::new())
+        };
+        for input in [&watching, &episodes] {
+            commands
+                .try_send(TarragonCommand::Search(SearchChange::Submit(input.clone())))
+                .unwrap();
+        }
+        let mut current = HashMap::new();
+        let mut session = Session::default();
+        let (result, ()) = tokio::join!(
+            run_session(
+                &mut transport,
+                &mut session,
+                &receiver,
+                &events,
+                &mut current
+            ),
+            async {
+                for (kind, input) in [
+                    ("status", None),
+                    ("query", Some(&watching)),
+                    ("query", Some(&episodes)),
+                ] {
+                    let msg: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(msg["type"], kind);
+                    if let Some(input) = input {
+                        assert_eq!(msg["text"], input.text);
+                        assert_eq!(msg["ui_features"], json!(["navigation", "action_offers"]));
+                        if input.id == episodes.id {
+                            assert_eq!(msg["plugin"], "anime");
+                            assert_eq!(msg["context"], "series:7");
+                        }
+                    }
+                }
+                assert!(matches!(
+                    received.recv().await.unwrap(),
+                    TarragonEvent::Connection {
+                        connected: true,
+                        ..
+                    }
+                ));
+                write.write_all(b"{\"type\":\"ack\",\"query_id\":\"watch\"}\n{\"type\":\"ack\",\"query_id\":\"eps\"}\n").await.unwrap();
+                let mut select = match selection(42) {
+                    TarragonCommand::Select(s) => s,
+                    _ => unreachable!(),
+                };
+                select.query_id = "eps".into();
+                select.plugin = "anime".into();
+                select.action = "Queue URL".into();
+                select.offer_id = Some("opaque".into());
+                commands.try_send(TarragonCommand::Select(select)).unwrap();
+                let msg: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    msg,
+                    json!({"type":"select","client_id":"mithshell","request_id":"42","ui_features":["action_progress","navigation"],"query_id":"eps","plugin":"anime","result_id":"result","action":"Queue URL","offer_id":"opaque","no_frecency":false})
+                );
+                write.write_all(b"{\"type\":\"ok\",\"action_id\":\"a\",\"request_id\":\"42\"}\n{\"type\":\"action_progress\",\"action_id\":\"a\",\"message\":\"Starting\"}\n").await.unwrap();
+                assert!(
+                    matches!(received.recv().await.unwrap(), TarragonEvent::Progress {owner:42, message} if message == "Starting")
+                );
+                tokio::time::advance(IO_TIMEOUT * 2).await;
+                commands
+                    .try_send(TarragonCommand::Search(SearchChange::Forget(episodes.id)))
+                    .unwrap();
+                let end: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(end, json!({"type":"end","query_id":"eps"}));
+                for list in [json!([{"id":"7","plugin":"anime"}]), json!([])] {
+                    let snapshot = json!({"query_id":"watch","input":"@anime","list":list,"plugins":{"anime":{"state":"done"}}});
+                    let update = json!({"type":"update","query_id":"watch","payload":STANDARD.encode(snapshot.to_string())});
+                    write
+                        .write_all(format!("{update}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    let TarragonEvent::Results(snapshot) = received.recv().await.unwrap() else {
+                        panic!("missing live update")
+                    };
+                    assert_eq!(snapshot.submission, watching.id);
+                    assert_eq!(snapshot.list.len(), list.as_array().unwrap().len());
+                }
+                write.write_all(b"{\"type\":\"select_response\",\"action_id\":\"other\",\"success\":true}\n{\"type\":\"select_response\",\"action_id\":\"a\",\"success\":false,\"message\":\"Player failed\"}\n").await.unwrap();
+                assert!(
+                    matches!(received.recv().await.unwrap(), TarragonEvent::Selection {owner:42, success:false, message, ..} if message == "Player failed")
+                );
+                commands.close();
+            }
+        );
+        result.unwrap();
+    }
+
     #[tokio::test]
     async fn concurrent_selection_is_rejected_before_any_second_write() {
         use tokio::io::{AsyncBufReadExt, BufReader};
@@ -688,7 +920,7 @@ mod tests {
         let (events, responses) = async_channel::unbounded();
         let mut session = Session::default();
         session
-            .command(selection(1), &mut transport, &mut None, &events)
+            .command(selection(1), &mut transport, &mut HashMap::new(), &events)
             .await
             .unwrap();
         let mut reader = BufReader::new(server);
@@ -700,7 +932,7 @@ mod tests {
         );
         assert!(!first.contains("owner")); // Keep the public wire protocol unchanged.
         session
-            .command(selection(2), &mut transport, &mut None, &events)
+            .command(selection(2), &mut transport, &mut HashMap::new(), &events)
             .await
             .unwrap();
         assert!(matches!(
@@ -718,7 +950,7 @@ mod tests {
         handle_message(
             br#"{"type":"select_response","success":true}"#,
             &mut session,
-            None,
+            &HashMap::new(),
             &events,
         );
         assert!(matches!(
@@ -738,7 +970,7 @@ mod tests {
         let (events, responses) = async_channel::unbounded();
         commands.try_send(selection(7)).unwrap();
         commands.close();
-        run(&receiver, &events, &mut None, true, &mut None)
+        run(&receiver, &events, &mut HashMap::new(), true, &mut None)
             .await
             .unwrap();
         assert!(matches!(
@@ -752,7 +984,7 @@ mod tests {
         let mut session = Session::default();
         let (mut transport, _server) = unix_pair();
         session
-            .command(selection(8), &mut transport, &mut None, &events)
+            .command(selection(8), &mut transport, &mut HashMap::new(), &events)
             .await
             .unwrap();
         session.disconnected(&events);
@@ -767,7 +999,7 @@ mod tests {
         let mut session = Session::default();
         let (mut transport, _server) = unix_pair();
         session
-            .command(selection(9), &mut transport, &mut None, &events)
+            .command(selection(9), &mut transport, &mut HashMap::new(), &events)
             .await
             .unwrap();
         assert_eq!(session.pending_selection.map(|(owner, _)| owner), Some(9));
@@ -782,7 +1014,7 @@ mod tests {
         let (commands, receiver) = async_channel::unbounded();
         let (events, responses) = async_channel::unbounded();
         let mut session = Session::default();
-        let mut current = None;
+        let mut current = HashMap::new();
         commands.try_send(selection(11)).unwrap();
 
         let (result, ()) = tokio::join!(
@@ -836,7 +1068,7 @@ mod tests {
         session.disconnected(&events);
         assert!(matches!(
             responses.try_recv().unwrap(),
-            TarragonEvent::Selection { owner: 11, success: false, message }
+            TarragonEvent::Selection { owner: 11, success: false, message, .. }
                 if message.contains("outcome is unknown")
         ));
         assert!(responses.try_recv().is_err());
@@ -857,7 +1089,7 @@ mod tests {
         let mut session = Session::default();
         assert!(
             session
-                .command(selection(1), &mut transport, &mut None, &events)
+                .command(selection(1), &mut transport, &mut HashMap::new(), &events)
                 .await
                 .is_err()
         );
@@ -938,6 +1170,7 @@ mod tests {
                     description: String::new(),
                     action_type: None,
                     query: None,
+                    ..Default::default()
                 },
                 TarragonAction {
                     name: "open".into(),
@@ -945,6 +1178,7 @@ mod tests {
                     description: String::new(),
                     action_type: None,
                     query: None,
+                    ..Default::default()
                 },
             ],
         };
@@ -962,13 +1196,13 @@ mod tests {
         let (sender, receiver) = async_channel::unbounded();
         let input = SearchInput::new("term".into());
         let mut session = Session {
-            acknowledged: Some((input.id, "q-1".into())),
+            acknowledged: HashMap::from([("q-1".into(), input.id)]),
             ..Default::default()
         };
         handle_message(
             message.to_string().as_bytes(),
             &mut session,
-            Some(&input),
+            &HashMap::from([(input.id, input)]),
             &sender,
         );
         let TarragonEvent::Results(snapshot) = receiver.try_recv().unwrap() else {
@@ -989,8 +1223,19 @@ mod tests {
         let mut lines = BufReader::new(peer).lines();
         let (events, received) = async_channel::unbounded();
         let mut session = Session::default();
-        let mut current = None;
+        let mut current = HashMap::new();
         for text in ["a", "ab", "a"] {
+            for id in current.keys().copied().collect::<Vec<_>>() {
+                session
+                    .command(
+                        TarragonCommand::Search(SearchChange::Forget(id)),
+                        &mut transport,
+                        &mut current,
+                        &events,
+                    )
+                    .await
+                    .unwrap();
+            }
             let input = SearchInput::new(text.into());
             session
                 .command(
@@ -1004,15 +1249,15 @@ mod tests {
             let line = lines.next_line().await.unwrap().unwrap();
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(request["text"], text);
-            assert_eq!(request["query_stream"], "search");
+            assert!(request.get("query_stream").is_none());
         }
         let mut deliver = |message: serde_json::Value| {
             handle_message(
                 &serde_json::to_vec(&message).unwrap(),
                 &mut session,
-                current.as_ref(),
+                &current,
                 &events,
-            );
+            )
         };
         let update = |id, text, state| {
             let snapshot =
@@ -1020,7 +1265,10 @@ mod tests {
             json!({"type":"update", "query_id":id, "payload":STANDARD.encode(snapshot.to_string())})
         };
         for (id, text) in [("old", "a"), ("middle", "ab")] {
-            deliver(json!({"type":"ack","query_id":id}));
+            assert_eq!(
+                deliver(json!({"type":"ack","query_id":id})).as_deref(),
+                Some(id)
+            );
             deliver(update(id, text, "done"));
         }
         deliver(update("new", "a", "pending")); // Not acknowledged yet.
@@ -1035,7 +1283,7 @@ mod tests {
             let TarragonEvent::Results(snapshot) = received.try_recv().unwrap() else {
                 panic!("missing current snapshot");
             };
-            assert_eq!(snapshot.submission, current.as_ref().unwrap().id);
+            assert!(current.contains_key(&snapshot.submission));
             assert_eq!(snapshot.pending(), state == "pending");
             assert!(snapshot.list.is_empty());
         }
@@ -1045,26 +1293,36 @@ mod tests {
     fn scoped_error_finishes_only_its_query_and_the_session_accepts_another() {
         let first = SearchInput::new("too large".into());
         let mut session = Session {
-            acknowledged: Some((first.id, "q".into())),
+            acknowledged: HashMap::from([("q".into(), first.id)]),
             ..Default::default()
         };
         let (events, received) = async_channel::unbounded();
         let error = br#"{"type":"error","query_id":"q","error":"snapshot too large"}"#;
-        handle_message(error, &mut session, Some(&first), &events);
+        handle_message(
+            error,
+            &mut session,
+            &HashMap::from([(first.id, first.clone())]),
+            &events,
+        );
         assert!(
             matches!(received.try_recv().unwrap(), TarragonEvent::QueryError {submission, ..} if submission == first.id)
         );
-        assert!(session.acknowledged.is_none());
+        assert!(session.acknowledged.is_empty());
         let next = SearchInput::new("small".into());
         session.awaiting_ack.push_back(next.id);
         handle_message(
             br#"{"type":"ack","query_id":"next"}"#,
             &mut session,
-            Some(&next),
+            &HashMap::from([(next.id, next.clone())]),
             &events,
         );
-        handle_message(error, &mut session, Some(&next), &events);
-        assert_eq!(session.acknowledged, Some((next.id, "next".into())));
+        handle_message(
+            error,
+            &mut session,
+            &HashMap::from([(next.id, next.clone())]),
+            &events,
+        );
+        assert_eq!(session.acknowledged.get("next"), Some(&next.id));
         assert!(received.try_recv().is_err());
     }
 
@@ -1072,12 +1330,12 @@ mod tests {
     fn only_the_owning_search_can_clear_the_input_retained_for_reconnect() {
         let first = SearchInput::new("first monitor".into());
         let latest = SearchInput::new("second monitor".into());
-        let mut current = Some(first.clone());
+        let mut current = HashMap::from([(first.id, first.clone())]);
         SearchChange::Submit(latest.clone()).apply(&mut current);
         SearchChange::Forget(first.id).apply(&mut current);
-        assert_eq!(current.as_ref().unwrap().id, latest.id);
+        assert!(current.contains_key(&latest.id));
         SearchChange::Forget(latest.id).apply(&mut current);
-        assert!(current.is_none());
+        assert!(current.is_empty());
     }
 
     #[test]
@@ -1092,15 +1350,16 @@ mod tests {
         let mut session = Session::default();
 
         // No selection in flight: the response is ignored.
-        handle_message(message.as_bytes(), &mut session, None, &sender);
+        handle_message(message.as_bytes(), &mut session, &HashMap::new(), &sender);
         assert!(receiver.try_recv().is_err());
 
         session.pending_selection = Some((17, Instant::now() + IO_TIMEOUT));
-        handle_message(message.as_bytes(), &mut session, None, &sender);
+        handle_message(message.as_bytes(), &mut session, &HashMap::new(), &sender);
         let TarragonEvent::Selection {
             owner,
             success,
             message,
+            ..
         } = receiver.try_recv().unwrap()
         else {
             panic!("expected selection event");
@@ -1113,7 +1372,7 @@ mod tests {
         handle_message(
             br#"{"type":"select_response","success":true}"#,
             &mut session,
-            None,
+            &HashMap::new(),
             &sender,
         );
         assert!(receiver.try_recv().is_err());
@@ -1129,14 +1388,14 @@ mod tests {
         handle_message(
             br#"{"type":"select_response","success":true}"#,
             &mut session,
-            None,
+            &HashMap::new(),
             &events,
         );
         assert!(responses.try_recv().is_err());
         session.disconnected(&events);
         assert!(matches!(
             responses.try_recv().unwrap(),
-            TarragonEvent::Selection { owner: 18, success: false, message }
+            TarragonEvent::Selection { owner: 18, success: false, message, .. }
                 if message.contains("outcome is unknown")
         ));
     }
@@ -1199,7 +1458,7 @@ mod tests {
         handle_message(
             message.to_string().as_bytes(),
             &mut Session::default(),
-            None,
+            &HashMap::new(),
             &sender,
         );
         let TarragonEvent::Status(status) = receiver.try_recv().unwrap() else {

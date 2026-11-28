@@ -14,12 +14,24 @@ use gtk::{Align, Orientation, glib};
 use super::{IslandWindow, Metrics};
 use crate::preview::{HIGHLIGHT_NAMES, PreviewContent, PreviewData};
 use crate::tarragon::{
-    SearchChange, SearchInput, TarragonAction, TarragonPlugin, TarragonPluginState,
-    TarragonSelection, TarragonSnapshot, TarragonStatus,
+    Destination, Navigation, SearchChange, SearchInput, TarragonAction, TarragonPlugin,
+    TarragonPluginState, TarragonSelection, TarragonSnapshot, TarragonStatus,
 };
 
 const SEARCH_RESULTS_MIN_WIDTH: i32 = 340;
 const SEARCH_PREVIEW_MIN_WIDTH: i32 = 260;
+const ROOT_PLACEHOLDER: &str = "Search apps, files, commands, and plugins";
+
+pub(super) struct SavedView {
+    destination: Option<Destination>,
+    text: String,
+    title: String,
+    placeholder: Option<glib::GString>,
+    submission: Option<u64>,
+    snapshot: Option<TarragonSnapshot>,
+    selected: Option<(String, String)>,
+    scroll: f64,
+}
 
 /// Minimum spacing between dispatched queries.
 ///
@@ -118,6 +130,7 @@ pub(super) struct SearchWidgets {
     pub(super) entry: gtk::SearchEntry,
     pub(super) results: gtk::ListBox,
     pub(super) status: gtk::Label,
+    pub(super) title: gtk::Label,
     pub(super) back_button: gtk::Button,
     pub(super) reload_button: gtk::Button,
     pub(super) plugin_toggle: gtk::ToggleButton,
@@ -144,10 +157,11 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
     let header = gtk::Box::new(Orientation::Horizontal, metrics.spacing(9));
     let back_button = icon::icon_button(Icon::Back, metrics.icons);
     back_button.add_css_class("close-button");
-    back_button.set_tooltip_text(Some("Back to dashboard"));
+    back_button.set_tooltip_text(Some("Back to previous view"));
+    back_button.set_sensitive(false);
     let entry = gtk::SearchEntry::new();
     entry.set_hexpand(true);
-    entry.set_placeholder_text(Some("Search apps, files, commands, and plugins"));
+    entry.set_placeholder_text(Some(ROOT_PLACEHOLDER));
     entry.add_css_class("tarragon-search");
     let plugin_toggle = gtk::ToggleButton::with_label("PLUGINS");
     plugin_toggle.add_css_class("search-header-button");
@@ -157,6 +171,9 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
     reload_button.add_css_class("search-reload-button");
     reload_button.set_tooltip_text(Some("Reload TarraGon configuration and plugins"));
     header.append(&back_button);
+    let title = gtk::Label::new(None);
+    title.set_visible(false);
+    header.append(&title);
     header.append(&entry);
     header.append(&plugin_toggle);
     header.append(&reload_button);
@@ -285,6 +302,7 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
         entry,
         results,
         status,
+        title,
         back_button,
         reload_button,
         plugin_toggle,
@@ -558,6 +576,9 @@ impl IslandWindow {
             self.search_status.set_label("READY  //  TYPE TO SEARCH");
         } else {
             self.search_selection.set(None);
+            for view in self.search_parents.borrow_mut().iter_mut() {
+                view.snapshot = None;
+            }
             self.clear_query_results();
             self.search_status
                 .set_label(message.unwrap_or("TARRAGON OFFLINE"));
@@ -565,6 +586,15 @@ impl IslandWindow {
     }
 
     pub fn update_tarragon_results(self: &Rc<Self>, snapshot: &TarragonSnapshot) {
+        if let Some(parent) = self
+            .search_parents
+            .borrow_mut()
+            .iter_mut()
+            .find(|v| v.submission == Some(snapshot.submission))
+        {
+            parent.snapshot = Some(snapshot.clone());
+            return;
+        }
         if !self.search_open.get()
             || self.search_dispatched.get() != Some(snapshot.submission)
             || self.search_entry.text().as_str() != snapshot.input
@@ -672,6 +702,14 @@ impl IslandWindow {
     }
 
     pub fn update_query_error(&self, submission: u64, message: &str) {
+        if let Some(view) = self
+            .search_parents
+            .borrow_mut()
+            .iter_mut()
+            .find(|v| v.submission == Some(submission))
+        {
+            view.snapshot = None;
+        }
         if self.search_dispatched.get() == Some(submission) {
             self.clear_query_results();
             self.render_plugin_list();
@@ -685,11 +723,38 @@ impl IslandWindow {
             .is_some_and(|pending| pending.owner == owner)
     }
 
-    pub fn update_tarragon_selection(self: &Rc<Self>, owner: u64, success: bool, message: &str) {
+    pub fn update_action_progress(&self, owner: u64, message: &str) {
+        if self.owns_tarragon_selection(owner) {
+            self.search_status.set_label(message);
+        }
+    }
+
+    pub fn update_tarragon_selection(
+        self: &Rc<Self>,
+        owner: u64,
+        success: bool,
+        message: &str,
+        next: Option<Navigation>,
+    ) {
         let Some(keep_open) = PendingSelection::complete(&self.search_selection, owner) else {
             return;
         };
-        if success && !keep_open && self.search_open.get() {
+        if success && let Some(next) = next {
+            match next {
+                Navigation::Open {
+                    issuer,
+                    mut destination,
+                    title,
+                    placeholder,
+                } => {
+                    destination.issuer = issuer;
+                    self.open_destination(destination, title.as_deref(), placeholder.as_deref());
+                }
+                Navigation::Back => {
+                    self.search_back();
+                }
+            }
+        } else if success && !keep_open && self.search_open.get() {
             self.close();
         } else if self.search_open.get() {
             self.search_status.set_label(message);
@@ -856,20 +921,18 @@ impl IslandWindow {
     /// Keeping the popover outside the preview layout leaves the preview's
     /// vertical space available for the actual file content.
     pub(super) fn open_search_actions(self: &Rc<Self>, index: i32, anchor: &impl IsA<gtk::Widget>) {
-        let Some(result) = self
-            .search_snapshot
-            .borrow()
-            .as_ref()
-            .and_then(|snapshot| snapshot.list.get(index.max(0) as usize))
-            .cloned()
-        else {
+        let snapshot = self.search_snapshot.borrow();
+        let Some(snapshot) = snapshot.as_ref() else {
             return;
         };
-        let default_name = result.default_action().map(|action| action.name.as_str());
+        let Some(result) = snapshot.list.get(index.max(0) as usize) else {
+            return;
+        };
+        let default = result.default_action();
         let alternatives: Vec<_> = result
             .actions
             .iter()
-            .filter(|action| !action.name.is_empty() && Some(action.name.as_str()) != default_name)
+            .filter(|action| !action.name.is_empty() && default != Some(*action))
             .cloned()
             .collect();
         if alternatives.is_empty() {
@@ -899,9 +962,25 @@ impl IslandWindow {
             text.set_xalign(0.0);
             button.set_child(Some(&text));
             let weak = Rc::downgrade(self);
+            let query_id = snapshot.query_id.clone();
+            let identity = (result.plugin.clone(), result.id.clone());
             button.connect_clicked(move |_| {
                 if let Some(island) = weak.upgrade() {
-                    island.execute_search_action(index, &action);
+                    let index = island
+                        .search_snapshot
+                        .borrow()
+                        .as_ref()
+                        .filter(|s| s.query_id == query_id)
+                        .and_then(|s| {
+                            s.list.iter().position(|r| {
+                                r.plugin == identity.0
+                                    && r.id == identity.1
+                                    && r.actions.contains(&action)
+                            })
+                        });
+                    if let Some(index) = index {
+                        island.execute_search_action(index as i32, &action);
+                    }
                 }
             });
             menu.append(&button);
@@ -1227,6 +1306,14 @@ impl IslandWindow {
         self.search_selection.set(None);
         if self.search_open.replace(false) {
             self.forget_search();
+            for view in self.search_parents.take() {
+                if let Some(id) = view.submission {
+                    (self.actions.search)(SearchChange::Forget(id));
+                }
+            }
+            self.search_back_button.set_sensitive(false);
+            self.search_destination.take();
+            self.set_search_heading("", Some(ROOT_PLACEHOLDER));
             self.record_search_query();
         }
     }
@@ -1254,13 +1341,17 @@ impl IslandWindow {
     }
 
     pub(super) fn schedule_search(self: &Rc<Self>, text: String) {
+        if self.restoring_search.get() {
+            return;
+        }
+        self.search_selection.set(None);
         let generation = self.search_generation.get().wrapping_add(1);
         self.search_generation.set(generation);
         self.forget_search();
         if !self.search_open.get() {
             return;
         }
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && self.search_destination.borrow().is_none() {
             self.clear_query_results();
             if self.search_connected.get() {
                 self.search_status.set_label("READY  //  TYPE TO SEARCH");
@@ -1297,7 +1388,8 @@ impl IslandWindow {
     fn dispatch_search(self: &Rc<Self>, text: String) {
         crate::latency::mark_dispatch();
         self.last_search_dispatch.set(Some(Instant::now()));
-        let input = SearchInput::new(text);
+        let mut input = SearchInput::new(text);
+        input.destination = self.search_destination.borrow().clone();
         self.search_dispatched.set(Some(input.id));
         (self.actions.search)(SearchChange::Submit(input));
     }
@@ -1306,6 +1398,109 @@ impl IslandWindow {
         if let Some(id) = self.search_dispatched.take() {
             (self.actions.search)(SearchChange::Forget(id));
         }
+    }
+
+    fn set_search_heading(&self, title: &str, placeholder: Option<&str>) {
+        self.search_title.set_label(title);
+        self.search_title.set_visible(!title.is_empty());
+        self.search_entry.set_placeholder_text(placeholder);
+    }
+
+    fn set_view_text(&self, text: &str) {
+        self.restoring_search.set(true);
+        self.search_entry.set_text(text);
+        self.restoring_search.set(false);
+        self.search_entry.grab_focus();
+        self.search_entry.set_position(-1);
+    }
+
+    fn open_destination(
+        self: &Rc<Self>,
+        destination: Destination,
+        title: Option<&str>,
+        placeholder: Option<&str>,
+    ) {
+        if destination.plugin.is_empty()
+            || destination
+                .context
+                .as_ref()
+                .is_some_and(|c| c.len() > 4096 || c.contains('\0'))
+        {
+            self.search_status.set_label("Invalid TarraGon destination");
+            return;
+        }
+        let snapshot = self.search_snapshot.take();
+        let selected = self.search_results.selected_row().and_then(|row| {
+            snapshot
+                .as_ref()?
+                .list
+                .get(row.index() as usize)
+                .map(|r| (r.plugin.clone(), r.id.clone()))
+        });
+        self.search_parents.borrow_mut().push(SavedView {
+            destination: self.search_destination.replace(Some(destination.clone())),
+            text: self.search_entry.text().to_string(),
+            title: self.search_title.text().to_string(),
+            placeholder: self.search_entry.placeholder_text(),
+            submission: self.search_dispatched.take(),
+            snapshot,
+            selected,
+            scroll: self.search_results.adjustment().map_or(0., |a| a.value()),
+        });
+        self.search_back_button.set_sensitive(true);
+        self.search_selection.set(None);
+        self.set_search_heading(title.unwrap_or(""), placeholder);
+        self.clear_query_results();
+        self.set_view_text(&destination.text);
+        self.schedule_search(destination.text);
+    }
+
+    pub(super) fn search_back(self: &Rc<Self>) -> bool {
+        let Some(view) = self.search_parents.borrow_mut().pop() else {
+            return false;
+        };
+        self.search_back_button
+            .set_sensitive(!self.search_parents.borrow().is_empty());
+        self.forget_search();
+        self.search_generation
+            .set(self.search_generation.get().wrapping_add(1));
+        self.search_selection.set(None);
+        self.search_destination.replace(view.destination);
+        self.set_search_heading(&view.title, view.placeholder.as_deref());
+        self.set_view_text(&view.text);
+        self.clear_query_results();
+        self.search_dispatched.set(view.submission);
+        self.search_status.set_label("READY");
+        if let Some(snapshot) = view.snapshot {
+            self.update_tarragon_results(&snapshot);
+            if let Some((plugin, id)) = view.selected
+                && let Some(index) = snapshot
+                    .list
+                    .iter()
+                    .position(|r| r.plugin == plugin && r.id == id)
+                && let Some(row) = self.search_results.row_at_index(index as i32)
+            {
+                self.search_results.select_row(Some(&row));
+            }
+            // The restored rows get their scroll range during the next layout.
+            let generation = self.search_generation.get();
+            let weak = Rc::downgrade(self);
+            let laid_out = Cell::new(false);
+            self.search_results.add_tick_callback(move |list, _| {
+                if !laid_out.replace(true) {
+                    return glib::ControlFlow::Continue;
+                }
+                if weak
+                    .upgrade()
+                    .is_some_and(|w| w.search_generation.get() == generation)
+                    && let Some(adjustment) = list.adjustment()
+                {
+                    adjustment.set_value(view.scroll);
+                }
+                glib::ControlFlow::Break
+            });
+        }
+        true
     }
 
     pub(super) fn move_search_selection(&self, offset: i32) {
@@ -1330,39 +1525,67 @@ impl IslandWindow {
     }
 
     pub(super) fn activate_search_result(self: &Rc<Self>, index: i32) {
-        let Some(snapshot) = self.search_snapshot.borrow().clone() else {
-            return;
+        let action = {
+            let snapshot = self.search_snapshot.borrow();
+            let Some(result) = snapshot.as_ref().and_then(|s| s.list.get(index as usize)) else {
+                return;
+            };
+            let Some(action) = result.default_action() else {
+                self.search_status.set_label(if result.actions.is_empty() {
+                    "RESULT HAS NO ACTION"
+                } else {
+                    "SHIFT+ENTER FOR ACTIONS"
+                });
+                return;
+            };
+            action.clone()
         };
-        let Some(result) = snapshot.list.get(index.max(0) as usize) else {
-            return;
-        };
-        let Some(action) = result.default_action() else {
-            self.search_status.set_label("RESULT HAS NO ACTION");
-            return;
-        };
-        self.execute_search_action(index, action);
+        self.execute_search_action(index, &action);
     }
 
     pub(super) fn execute_search_action(self: &Rc<Self>, index: i32, action: &TarragonAction) {
         if !self.search_open.get() || !self.search_connected.get() {
             return;
         }
+        let (query_id, plugin, result_id) = {
+            let snapshot = self.search_snapshot.borrow();
+            let Some(snapshot) = snapshot.as_ref().filter(|s| {
+                Some(s.submission) == self.search_dispatched.get()
+                    && s.input == self.search_entry.text().as_str()
+            }) else {
+                return;
+            };
+            let Some(result) = snapshot.list.get(index as usize) else {
+                return;
+            };
+            (
+                snapshot.query_id.clone(),
+                result.plugin.clone(),
+                result.id.clone(),
+            )
+        };
+        if action.action_type.as_deref() == Some("open") {
+            if let Some(mut destination) = action.destination.clone() {
+                destination.issuer = plugin;
+                self.open_destination(
+                    destination,
+                    action.title.as_deref(),
+                    action.placeholder.as_deref(),
+                );
+            }
+            return;
+        }
         if action.action_type.as_deref() == Some("query_replace") {
             if let Some(query) = action.query.as_deref() {
                 self.record_search_query();
-                self.search_entry.set_text(query);
-                self.search_entry.grab_focus();
+                self.search_destination.take();
+                self.set_view_text(query);
+                self.schedule_search(query.to_owned());
             } else {
                 self.search_status.set_label("QUERY REPLACE HAS NO QUERY");
             }
             return;
         }
-        let Some(snapshot) = self.search_snapshot.borrow().clone() else {
-            return;
-        };
-        let Some(result) = snapshot.list.get(index.max(0) as usize) else {
-            return;
-        };
         let Some(owner) = PendingSelection::begin(
             &self.search_selection,
             self.search_connected.get(),
@@ -1374,10 +1597,18 @@ impl IslandWindow {
         self.search_status.set_label("RUNNING ACTION");
         (self.actions.select)(TarragonSelection {
             owner,
-            query_id: snapshot.query_id,
-            plugin: result.plugin.clone(),
-            result_id: result.id.clone(),
+            query_id,
+            context: self
+                .search_destination
+                .borrow()
+                .as_ref()
+                .filter(|d| d.plugin == plugin)
+                .and_then(|d| d.context.clone()),
+            plugin,
+            result_id,
             action: action.name.clone(),
+            offer_id: action.offer_id.clone(),
+            no_frecency: action.no_frecency,
         });
     }
 }

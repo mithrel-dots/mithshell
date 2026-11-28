@@ -104,12 +104,12 @@ surface leaves clearance for its lower shadow.
 Queries are throttled on the leading edge over a 16 ms window: the first
 keystroke after an idle period is dispatched immediately, and only a burst
 faster than the window (held keys repeating, or a very fast typist) is
-coalesced into its final keystroke. Empty text is handled locally because
-TarraGon does not acknowledge empty queries. Each TarraGon update is a complete
-aggregate snapshot. Mithshell submits interactive input with
-`"query_stream": "search"`, matches acknowledgements to submissions in publish
-order, and renders only the current submission, even when an older search had
-identical text. A query-scoped error ends that search and leaves the session usable.
+coalesced into its final keystroke. Empty root input is handled locally; scoped
+views send literal text, including empty text. Each update replaces that query's
+complete list, even after the first round finishes. Monitors and nested views
+have independent query IDs. Editing or closing a view sends `end` for its ID,
+including when its acknowledgement arrives after close. Live feeds use ordinary
+daemon history, without a `watch:true` reservation.
 
 Use **↑/↓** to select results and **Alt+↑/↓** to recall older/newer search
 queries. Recall refreshes results and leaves the query editable with the cursor
@@ -137,7 +137,8 @@ All normalized results are displayed in TarraGon's order. Each row can show:
 - category or plugin fallback.
 
 Up and Down change selection, Enter runs the selected result's default action,
-Escape returns to the dashboard, and pointer selection is supported. Scrolling
+Escape goes back from a nested view or closes the root launcher. Alt+Left goes
+back without closing the root. Pointer selection is supported. Scrolling
 the result pane does not move the outer island viewport.
 
 ## Preview and metadata
@@ -211,18 +212,18 @@ and intentionally conservative.
 
 ## Actions
 
-Every action advertised by the selected result is rendered in the preview
-pane. A result's explicit default action is used by Enter; if no action is
-marked default, the first action is used. Results without actions remain
-inspectable but cannot be executed.
+Right-click a row or press Shift+Enter for its alternatives. Enter runs the
+producer's default (or its first non-secondary action). A secondary offer is
+always an explicit menu choice, even when it is the only action.
 
 Mithshell sends the exact query ID, plugin, result ID, and action name back to
-TarraGon. Only one selection is accepted at a time because TarraGon's
-`select_response` does not identify the originating query or action and is
-broadcast to every frontend. A successful normal selection closes the launcher;
+TarraGon, including the opaque `offer_id` when present. Each select requests
+progress. Mithshell matches the receipt by `request_id`, then routes progress
+and completion by `action_id`. A successful normal selection closes its invoking view;
 `keep_open` actions and failures remain open and display the daemon or plugin
-message. After five seconds without a response, Mithshell reports that the
-outcome is unknown and reconnects before accepting another action. It never
+message. The five-second deadline applies to the receipt, not playback. After a
+receipt the daemon owns the completion deadline. Losing the connection leaves
+the outcome unknown. Mithshell never
 replays the selection: the backend may already have carried it out.
 
 Result actions may provide a `type` field:
@@ -231,6 +232,9 @@ Result actions may provide a `type` field:
 - `keep_open` performs a normal selection but leaves the launcher open after success.
 - `query_replace` replaces the search query and leaves the launcher open without
   sending a selection request.
+- `open` pushes the current view and queries the destination plugin with its
+  text and optional context. Back restores the parent list and selected row
+  without replaying the query. A successful select may also request Open or Back.
 
 The immediate `{"type":"ok"}` response means only that TarraGon accepted the
 request; Mithshell waits for `select_response` before reporting success.
@@ -270,8 +274,9 @@ and starts or stops affected daemon plugins. It does not necessarily reread
 all metadata for already discovered plugins.
 
 After a disconnect, server `close`, or NATS slow-consumer error, Mithshell
-opens a fresh session and resubmits only the current search. Selections and
-reloads are never replayed.
+opens a fresh session for the remaining views. It resubmits root searches and
+scoped views opened by their own plugin. A cross-plugin destination waits for
+the user's next edit. Selections and reloads are never replayed.
 
 ## Protocol implementation
 
@@ -286,6 +291,7 @@ shutdown.
 Supported requests:
 
 - `query`
+- `end`
 - `select`
 - `status`
 - `reload`
@@ -298,6 +304,7 @@ Supported responses:
 - `status`
 - `reload_response`
 - `select_response`
+- `action_progress`
 - protocol `error` messages
 - receipt `ok` messages
 
@@ -310,7 +317,6 @@ state.
 
 These constraints come from TarraGon's current UI protocol:
 
-- Selection responses cannot be correlated beyond serializing actions.
 - Persistent plugins can remain pending indefinitely; TarraGon has no normal
   response timeout for them.
 - Preview paths have no MIME or trust metadata; Mithshell applies local type,

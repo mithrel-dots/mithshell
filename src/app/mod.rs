@@ -165,7 +165,6 @@ struct Controller {
     phones: RefCell<Vec<crate::state::PhoneState>>,
     visualizer: RefCell<media::VisualizerLevels>,
     tarragon_connected: Cell<bool>,
-    tarragon_search: RefCell<Option<tarragon::SearchInput>>,
     tarragon_connection_error: RefCell<Option<String>>,
     tarragon_snapshot: RefCell<Option<TarragonSnapshot>>,
     tarragon_status: RefCell<Option<TarragonStatus>>,
@@ -564,7 +563,6 @@ impl Controller {
             visualizer: RefCell::new([0; media::VISUALIZER_BARS]),
             tarragon_connected: Cell::new(false),
             tarragon_snapshot: RefCell::new(None),
-            tarragon_search: RefCell::new(None),
             tarragon_connection_error: RefCell::new(None),
             tarragon_status: RefCell::new(None),
             pending_volume: Cell::new(None),
@@ -714,9 +712,6 @@ impl Controller {
                         }
                     }
                     TarragonEvent::Results(snapshot) => {
-                        if !controller.is_current_search(snapshot.submission) {
-                            continue;
-                        }
                         latency::mark_results();
                         for island in controller.islands.borrow().values() {
                             island.update_tarragon_results(&snapshot);
@@ -750,17 +745,28 @@ impl Controller {
                         submission,
                         message,
                     } => {
-                        if controller.is_current_search(submission) {
+                        if controller
+                            .tarragon_snapshot
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|s| s.submission == submission)
+                        {
                             controller.tarragon_snapshot.borrow_mut().take();
-                            for island in controller.islands.borrow().values() {
-                                island.update_query_error(submission, &message);
-                            }
+                        }
+                        for island in controller.islands.borrow().values() {
+                            island.update_query_error(submission, &message);
+                        }
+                    }
+                    TarragonEvent::Progress { owner, message } => {
+                        for island in controller.islands.borrow().values() {
+                            island.update_action_progress(owner, &message);
                         }
                     }
                     TarragonEvent::Selection {
                         owner,
                         success,
                         message,
+                        next,
                     } => {
                         if let Some(island) = controller
                             .islands
@@ -768,7 +774,7 @@ impl Controller {
                             .values()
                             .find(|island| island.owns_tarragon_selection(owner))
                         {
-                            island.update_tarragon_selection(owner, success, &message);
+                            island.update_tarragon_selection(owner, success, &message, next);
                         }
                         if success {
                             info!("TarraGon: {message}");
@@ -779,13 +785,6 @@ impl Controller {
                 }
             }
         });
-    }
-
-    fn is_current_search(&self, submission: u64) -> bool {
-        self.tarragon_search
-            .borrow()
-            .as_ref()
-            .is_some_and(|input| input.id == submission)
     }
 
     /// Routes PAM worker messages back to the lock screen.
@@ -2011,16 +2010,9 @@ impl Controller {
                         .try_send(system::AudioMutation::ToggleMute);
                 }
             });
-            let weak = Rc::downgrade(self);
-            let search = Rc::new(move |change: tarragon::SearchChange| {
-                if let Some(controller) = weak.upgrade() {
-                    change
-                        .clone()
-                        .apply(&mut controller.tarragon_search.borrow_mut());
-                    let _ = controller
-                        .tarragon_sender
-                        .try_send(TarragonCommand::Search(change));
-                }
+            let tarragon_sender = self.tarragon_sender.clone();
+            let search = Rc::new(move |change| {
+                let _ = tarragon_sender.try_send(TarragonCommand::Search(change));
             });
             let tarragon_sender = self.tarragon_sender.clone();
             let weak = Rc::downgrade(self);
@@ -2038,6 +2030,7 @@ impl Controller {
                         selection.owner,
                         false,
                         "TarraGon transport stopped",
+                        None,
                     );
                 }
             });

@@ -323,7 +323,7 @@ impl IslandWindow {
         let weak = Rc::downgrade(self);
         search_back_button.connect_clicked(move |_| {
             if let Some(island) = weak.upgrade() {
-                island.open();
+                island.search_back();
             }
         });
 
@@ -388,6 +388,7 @@ impl IslandWindow {
         let weak = Rc::downgrade(self);
         self.search_plugin_toggle.connect_toggled(move |button| {
             if let Some(island) = weak.upgrade() {
+                island.search_selection.set(None);
                 if button.is_active() {
                     island.search_stack.set_visible_child_name("plugins");
                     // Rendering is skipped while the pane is hidden, so build
@@ -469,8 +470,16 @@ impl IslandWindow {
                 crate::latency::mark_keystroke();
             }
             match key {
+                gdk::Key::Left
+                    if results_active && modifiers.contains(gdk::ModifierType::ALT_MASK) =>
+                {
+                    island.search_back();
+                    glib::Propagation::Stop
+                }
                 gdk::Key::Escape => {
-                    island.close();
+                    if !island.search_back() {
+                        island.close();
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Return | gdk::Key::KP_Enter
@@ -519,7 +528,9 @@ impl IslandWindow {
             if key == gdk::Key::Escape
                 && let Some(island) = weak.upgrade()
             {
-                island.close();
+                if !island.search_back() {
+                    island.close();
+                }
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
