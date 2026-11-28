@@ -37,7 +37,6 @@ pub struct IslandActions {
     pub toggle_mute: UnitAction,
     pub search: SearchAction,
     pub select: SelectionAction,
-    pub tarragon_status: UnitAction,
     pub tarragon_reload: UnitAction,
     pub load_preview: PreviewAction,
     pub media_play_pause: MediaAction,

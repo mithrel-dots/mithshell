@@ -443,7 +443,6 @@ mod tests {
             toggle_mute: Rc::new(|| {}),
             search: Rc::new(|_| {}),
             select: Rc::new(|_: TarragonSelection| {}),
-            tarragon_status: Rc::new(|| {}),
             tarragon_reload: Rc::new(|| {}),
             load_preview: Rc::new(|_, _, _| {}),
             media_play_pause: Rc::new(|_| {}),

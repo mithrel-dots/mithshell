@@ -104,7 +104,6 @@ fn exclusive_outside_click_routes_through_native_input() {
         toggle_mute: Rc::new(|| {}),
         search: Rc::new(|_| {}),
         select: Rc::new(|_: TarragonSelection| {}),
-        tarragon_status: Rc::new(|| {}),
         tarragon_reload: Rc::new(|| {}),
         load_preview: Rc::new(|_, _, _| {}),
         media_play_pause: Rc::new(|_| {}),
@@ -453,7 +452,6 @@ fn dashboard_escape_captures_keys_with_focused_child_controls() {
         toggle_mute: Rc::new(|| {}),
         search: Rc::new(|_| {}),
         select: Rc::new(|_: TarragonSelection| {}),
-        tarragon_status: Rc::new(|| {}),
         tarragon_reload: Rc::new(|| {}),
         load_preview: Rc::new(|_, _, _| {}),
         media_play_pause: Rc::new(|_| {}),
@@ -594,7 +592,6 @@ fn run_weather_regression(exit_lifecycle: bool, search_exit_only: bool) {
         toggle_mute: Rc::new(|| {}),
         search: Rc::new(|_| {}),
         select: Rc::new(|_| {}),
-        tarragon_status: Rc::new(|| {}),
         tarragon_reload: Rc::new(|| {}),
         load_preview: Rc::new(|_, _, _| {}),
         media_play_pause: Rc::new(|_| {}),
@@ -1077,7 +1074,6 @@ fn launcher_test_fixture() -> (gtk::Application, gtk::gdk::Monitor, IslandAction
         toggle_mute: Rc::new(|| {}),
         search: Rc::new(|_| {}),
         select: Rc::new(|_: TarragonSelection| {}),
-        tarragon_status: Rc::new(|| {}),
         tarragon_reload: Rc::new(|| {}),
         load_preview: Rc::new(|_, _, _| {}),
         media_play_pause: Rc::new(|_| {}),
@@ -1641,7 +1637,6 @@ fn circle_integration_real_widgets_and_callbacks() {
         toggle_mute: Rc::new(|| {}),
         search: Rc::new(|_| {}),
         select: Rc::new(|_| {}),
-        tarragon_status: Rc::new(|| {}),
         tarragon_reload: Rc::new(|| {}),
         load_preview: Rc::new(|_, _, _| {}),
         media_play_pause: Rc::new(|_| {}),
@@ -2716,7 +2711,6 @@ fn real_circle_allocations_and_gtk_picking_survive_scale_and_rebuilds() {
                 toggle_mute: Rc::new(|| {}),
                 search: Rc::new(|_| {}),
                 select: Rc::new(|_| {}),
-                tarragon_status: Rc::new(|| {}),
                 tarragon_reload: Rc::new(|| {}),
                 load_preview: Rc::new(|_, _, _| {}),
                 media_play_pause: Rc::new(|_| {}),
@@ -3104,7 +3098,6 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
         toggle_mute: Rc::new(|| {}),
         search: Rc::new(|_| {}),
         select: Rc::new(|_| {}),
-        tarragon_status: Rc::new(|| {}),
         tarragon_reload: Rc::new(|| {}),
         load_preview: Rc::new(|_, _, _| {}),
         media_play_pause: Rc::new(|_| {}),
@@ -3726,7 +3719,6 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
     assert!(configured_peek.width <= legacy_peek.width);
     assert_eq!(animated.compact_date.opacity(), 1.0);
     assert!(animated.dashboard.can_target());
-    assert_eq!(animated.search_stack.transition_duration(), 0);
     assert_eq!(
         animated.compact_visualizer_revealer.transition_duration(),
         0
@@ -3748,7 +3740,6 @@ fn persistent_header_peek_open_geometry_input_and_reversal() {
     motion.duration_scale = 2.0;
     shell.motion = Some(motion);
     animated.update_shell_config(&shell, true);
-    assert_eq!(animated.search_stack.transition_duration(), 320);
     assert_eq!(
         animated.compact_visualizer_revealer.transition_duration(),
         560

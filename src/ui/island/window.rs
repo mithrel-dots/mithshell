@@ -483,9 +483,6 @@ impl IslandWindow {
             search_parents: RefCell::default(),
             search_destination: RefCell::default(),
             restoring_search: Cell::default(),
-            search_stack: search_widgets.stack,
-            search_plugin_toggle: search_widgets.plugin_toggle,
-            search_plugins: search_widgets.plugins,
             search_preview_stack: search_widgets.preview_stack,
             search_preview_picture: search_widgets.preview_picture,
             search_preview_icon: search_widgets.preview_icon,
@@ -529,7 +526,6 @@ impl IslandWindow {
             search_dispatched: Cell::new(None),
             last_search_dispatch: Cell::new(None),
             search_snapshot: RefCell::new(None),
-            search_backend_status: RefCell::new(None),
             search_geometry: Cell::new(Geometry::for_view(
                 View::Compact,
                 metrics,
@@ -816,13 +812,6 @@ impl IslandWindow {
         self.motion_style.load_from_string(&format!(
             ".compact-pill {{ transition-duration: {duration}ms; }}"
         ));
-        self.search_stack
-            .set_transition_duration(crate::ui::motion::auxiliary_duration_ms(
-                self.motion.get(),
-                enabled,
-                160,
-                160,
-            ));
     }
 
     pub fn destroy(&self) {

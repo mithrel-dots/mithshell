@@ -385,30 +385,6 @@ impl IslandWindow {
             }
         });
 
-        let weak = Rc::downgrade(self);
-        self.search_plugin_toggle.connect_toggled(move |button| {
-            if let Some(island) = weak.upgrade() {
-                island.search_selection.set(None);
-                if button.is_active() {
-                    island.search_stack.set_visible_child_name("plugins");
-                    // Rendering is skipped while the pane is hidden, so build
-                    // it now that it is about to be shown.
-                    island.render_plugin_list();
-                    island.show_plugin_summary();
-                    (island.actions.tarragon_status)();
-                } else {
-                    island.search_stack.set_visible_child_name("results");
-                    let snapshot = island.search_snapshot.borrow().clone();
-                    if let Some(snapshot) = snapshot {
-                        island.update_tarragon_results(&snapshot);
-                    } else {
-                        island.search_status.set_label("READY  //  TYPE TO SEARCH");
-                    }
-                    island.search_entry.grab_focus();
-                }
-            }
-        });
-
         // Invalidate the previous submission synchronously, even if the text
         // changes back before GTK's delayed `search-changed` signal would fire.
         // `schedule_search` owns the throttle for outgoing queries.
@@ -459,8 +435,7 @@ impl IslandWindow {
             {
                 return glib::Propagation::Proceed;
             }
-            let results_active = island.search_open.get()
-                && island.search_stack.visible_child_name().as_deref() == Some("results");
+            let results_active = island.search_open.get();
             // t0: capture the moment a text-mutating key arrives, before the
             // entry's own search-delay and the debounce timer run.
             if island.search_open.get()

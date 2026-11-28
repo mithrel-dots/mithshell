@@ -717,28 +717,7 @@ scale.control-scale slider {
   letter-spacing: 1px;
 }
 
-.search-header-button {
-  min-height: 38px;
-  padding: 0 14px;
-  color: @ms_on_surface_variant;
-  background: alpha(@ms_on_surface, 0.06);
-  border: 0;
-  border-radius: 16px;
-  box-shadow: none;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.8px;
-}
-
-.search-header-button:hover,
-.search-header-button:checked {
-  color: @ms_on_primary;
-  background: @ms_primary;
-}
-
 .search-results,
-.plugin-list,
 .search-results-scroll,
 .search-results-scroll > viewport {
   background: transparent;
@@ -880,44 +859,6 @@ scale.control-scale slider {
   color: @ms_on_primary;
   background: @ms_primary;
 }
-
-.plugin-row {
-  min-height: 62px;
-  padding: 10px 13px;
-  margin: 2px 0;
-  background: alpha(@ms_surface_low, 0.72);
-  border: 1px solid alpha(@ms_outline_variant, 0.2);
-  border-radius: 14px;
-}
-
-.plugin-icon {
-  color: @ms_primary;
-  -gtk-icon-size: 25px;
-}
-
-.plugin-name {
-  color: @ms_on_surface;
-  font-family: "Inter", sans-serif;
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.plugin-description {
-  color: @ms_on_surface_variant;
-  font-family: "Inter", sans-serif;
-  font-size: 12px;
-}
-
-.plugin-metadata,
-.plugin-state {
-  color: alpha(@ms_on_surface_variant, 0.7);
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.plugin-state.available { color: @ms_primary; }
-.plugin-state.error { color: @ms_error; }
 
 .search-result-plugin {
   font-family: "JetBrains Mono", monospace;
@@ -1232,7 +1173,6 @@ button.lock-power-button:disabled {
 .scale-medium .search-content { padding: 24px; }
 .scale-medium .tarragon-search { min-height: 55px; border-radius: 23px; font-size: 19px; }
 .scale-medium .search-status { font-size: 13px; }
-.scale-medium .search-header-button { min-height: 46px; padding: 0 17px; border-radius: 19px; font-size: 13px; }
 .scale-medium .search-result { min-height: 53px; padding: 6px 13px; border-radius: 16px; }
 .scale-medium .search-result-icon { -gtk-icon-size: 27px; }
 .scale-medium .search-result-title { font-size: 17px; }
@@ -1248,12 +1188,6 @@ button.lock-power-button:disabled {
 .scale-medium .search-preview-error { font-size: 12px; }
 .scale-medium .search-action-menu-list { min-width: 225px; padding: 6px; }
 .scale-medium .search-action-menu-item { padding: 8px 12px; font-size: 14px; }
-.scale-medium .plugin-row { min-height: 74px; padding: 12px 16px; border-radius: 17px; }
-.scale-medium .plugin-icon { -gtk-icon-size: 30px; }
-.scale-medium .plugin-name { font-size: 17px; }
-.scale-medium .plugin-description { font-size: 14px; }
-.scale-medium .plugin-metadata,
-.scale-medium .plugin-state { font-size: 12px; }
 .scale-medium .osd-content { padding: 0 20px; }
 .scale-medium .osd-icon { -gtk-icon-size: 20px; font-size: 26px; }
 .scale-medium .osd-title { min-width: 82px; font-size: 13px; }
@@ -1341,7 +1275,6 @@ button.lock-power-button:disabled {
 .scale-large .search-content { padding: 29px; }
 .scale-large .tarragon-search { min-height: 66px; border-radius: 28px; font-size: 23px; }
 .scale-large .search-status { font-size: 16px; }
-.scale-large .search-header-button { min-height: 55px; padding: 0 20px; border-radius: 23px; font-size: 16px; }
 .scale-large .search-result { min-height: 62px; padding: 7px 16px; border-radius: 19px; }
 .scale-large .search-result-icon { -gtk-icon-size: 32px; }
 .scale-large .search-result-title { font-size: 20px; }
@@ -1357,12 +1290,6 @@ button.lock-power-button:disabled {
 .scale-large .search-preview-error { font-size: 14px; }
 .scale-large .search-action-menu-list { min-width: 270px; padding: 7px; }
 .scale-large .search-action-menu-item { padding: 9px 14px; font-size: 17px; }
-.scale-large .plugin-row { min-height: 90px; padding: 14px 19px; border-radius: 20px; }
-.scale-large .plugin-icon { -gtk-icon-size: 36px; }
-.scale-large .plugin-name { font-size: 20px; }
-.scale-large .plugin-description { font-size: 17px; }
-.scale-large .plugin-metadata,
-.scale-large .plugin-state { font-size: 14px; }
 .scale-large .osd-content { padding: 0 25px; }
 .scale-large .osd-icon { -gtk-icon-size: 25px; font-size: 32px; }
 .scale-large .osd-title { min-width: 99px; font-size: 16px; }

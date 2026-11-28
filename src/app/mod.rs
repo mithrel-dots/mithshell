@@ -719,9 +719,6 @@ impl Controller {
                         *controller.tarragon_snapshot.borrow_mut() = Some(snapshot);
                     }
                     TarragonEvent::Status(status) => {
-                        for island in controller.islands.borrow().values() {
-                            island.update_tarragon_status(&status);
-                        }
                         *controller.tarragon_status.borrow_mut() = Some(status);
                     }
                     TarragonEvent::Reload { success, message } => {
@@ -2035,10 +2032,6 @@ impl Controller {
                 }
             });
             let tarragon_sender = self.tarragon_sender.clone();
-            let tarragon_status = Rc::new(move || {
-                let _ = tarragon_sender.try_send(TarragonCommand::Status);
-            });
-            let tarragon_sender = self.tarragon_sender.clone();
             let tarragon_reload = Rc::new(move || {
                 let _ = tarragon_sender.try_send(TarragonCommand::Reload);
             });
@@ -2166,7 +2159,6 @@ impl Controller {
                     toggle_mute,
                     search,
                     select,
-                    tarragon_status,
                     tarragon_reload,
                     load_preview,
                     media_play_pause,
@@ -2199,9 +2191,6 @@ impl Controller {
             );
             if let Some(snapshot) = self.tarragon_snapshot.borrow().as_ref() {
                 island.update_tarragon_results(snapshot);
-            }
-            if let Some(status) = self.tarragon_status.borrow().as_ref() {
-                island.update_tarragon_status(status);
             }
             island.update_notification_history(self.notifications.borrow().as_slice());
             let now = SystemTime::now();

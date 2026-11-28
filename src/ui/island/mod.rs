@@ -44,7 +44,7 @@ use notification::{CurrentNotification, NotificationToasts, PendingNotification,
 use crate::config::{IconStyle, LauncherPresentation, NotificationConfig};
 use crate::media::VisualizerLevels;
 use crate::state::{HyprlandSnapshot, MediaState, WeatherState};
-use crate::tarragon::{TarragonSnapshot, TarragonStatus};
+use crate::tarragon::TarragonSnapshot;
 use crate::ui::icon::{self, Icon};
 
 const WINDOW_WIDTH: i32 = 860;
@@ -225,9 +225,6 @@ pub struct IslandWindow {
     search_parents: RefCell<Vec<search::SavedView>>,
     search_destination: RefCell<Option<crate::tarragon::Destination>>,
     restoring_search: Cell<bool>,
-    search_stack: gtk::Stack,
-    search_plugin_toggle: gtk::ToggleButton,
-    search_plugins: gtk::ListBox,
     search_preview_stack: gtk::Stack,
     search_preview_picture: gtk::Picture,
     /// Single-child slot switching between a chrome glyph and a foreign image.
@@ -274,7 +271,6 @@ pub struct IslandWindow {
     /// Timestamp for leading-edge query throttling.
     last_search_dispatch: Cell<Option<Instant>>,
     search_snapshot: RefCell<Option<TarragonSnapshot>>,
-    search_backend_status: RefCell<Option<TarragonStatus>>,
     search_geometry: Cell<Geometry>,
     search_animation_generation: Cell<u64>,
     osd_active: Cell<bool>,

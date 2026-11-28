@@ -241,29 +241,8 @@ request; Mithshell waits for `select_response` before reporting success.
 
 ## Plugin inventory
 
-The `PLUGINS` toggle requests TarraGon status and lists every discovered
-plugin. The summary includes discovered, enabled, connected, and on-call
-counts. Each row displays all status metadata exposed by TarraGon:
-
-- name, description, icon, and source;
-- enabled state;
-- lifecycle (`daemon`, `on_demand_persistent`, or `on_call`);
-- transport connection state;
-- prefix and whether it is required;
-- general-suggestion eligibility;
-- capabilities.
-
-When a query exists, inventory rows additionally show aggregate state:
-
-- `pending`;
-- `done`, result count, and elapsed milliseconds;
-- `empty` and elapsed milliseconds;
-- `error` and the plugin error message.
-
-An enabled `on_call` plugin is shown as available even though it is normally not
-connected between invocations. An enabled, disconnected
-`on_demand_persistent` plugin is shown as idle because TarraGon starts it on a
-matching query.
+Search for `@plugins` (or your configured prefix) to browse and manage plugins
+through TarraGon's built-in Plugins plugin.
 
 ## Reload and lifecycle
 

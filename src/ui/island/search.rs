@@ -1,4 +1,4 @@
-//! The TarraGon launcher view: results, plugin inventory, previews, and
+//! The TarraGon launcher view: results, previews, and
 //! the dispatch/throttle pipeline feeding them.
 
 use super::*;
@@ -14,8 +14,8 @@ use gtk::{Align, Orientation, glib};
 use super::{IslandWindow, Metrics};
 use crate::preview::{HIGHLIGHT_NAMES, PreviewContent, PreviewData};
 use crate::tarragon::{
-    Destination, Navigation, SearchChange, SearchInput, TarragonAction, TarragonPlugin,
-    TarragonPluginState, TarragonSelection, TarragonSnapshot, TarragonStatus,
+    Destination, Navigation, SearchChange, SearchInput, TarragonAction, TarragonSelection,
+    TarragonSnapshot,
 };
 
 const SEARCH_RESULTS_MIN_WIDTH: i32 = 340;
@@ -133,9 +133,6 @@ pub(super) struct SearchWidgets {
     pub(super) title: gtk::Label,
     pub(super) back_button: gtk::Button,
     pub(super) reload_button: gtk::Button,
-    pub(super) plugin_toggle: gtk::ToggleButton,
-    pub(super) stack: gtk::Stack,
-    pub(super) plugins: gtk::ListBox,
     pub(super) preview_stack: gtk::Stack,
     pub(super) preview_picture: gtk::Picture,
     pub(super) preview_icon: gtk::Box,
@@ -163,9 +160,6 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
     entry.set_hexpand(true);
     entry.set_placeholder_text(Some(ROOT_PLACEHOLDER));
     entry.add_css_class("tarragon-search");
-    let plugin_toggle = gtk::ToggleButton::with_label("PLUGINS");
-    plugin_toggle.add_css_class("search-header-button");
-    plugin_toggle.set_tooltip_text(Some("Show loaded TarraGon plugins"));
     let reload_button = icon::icon_button(Icon::Refresh, metrics.icons);
     reload_button.add_css_class("close-button");
     reload_button.add_css_class("search-reload-button");
@@ -175,7 +169,6 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
     title.set_visible(false);
     header.append(&title);
     header.append(&entry);
-    header.append(&plugin_toggle);
     header.append(&reload_button);
     root.append(&header);
 
@@ -280,22 +273,8 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
     result_page.append(&results_scroller);
     result_page.append(&preview);
 
-    let plugins = gtk::ListBox::new();
-    plugins.add_css_class("plugin-list");
-    plugins.set_selection_mode(gtk::SelectionMode::None);
-    let plugin_scroller = gtk::ScrolledWindow::new();
-    plugin_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    plugin_scroller.set_vexpand(true);
-    plugin_scroller.set_child(Some(&plugins));
-
-    let stack = gtk::Stack::new();
-    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-    stack.set_transition_duration(160);
-    stack.set_vexpand(true);
-    stack.add_named(&result_page, Some("results"));
-    stack.add_named(&plugin_scroller, Some("plugins"));
-    stack.set_visible_child_name("results");
-    root.append(&stack);
+    result_page.set_vexpand(true);
+    root.append(&result_page);
 
     SearchWidgets {
         root,
@@ -305,9 +284,6 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
         title,
         back_button,
         reload_button,
-        plugin_toggle,
-        stack,
-        plugins,
         preview_stack,
         preview_picture,
         preview_icon,
@@ -378,93 +354,6 @@ fn search_result_row(
     plugin.add_css_class("search-result-plugin");
     plugin.set_valign(Align::Center);
     content.append(&plugin);
-    row.set_child(Some(&content));
-    row
-}
-
-fn plugin_status_row(
-    plugin: &TarragonPlugin,
-    query: Option<&TarragonPluginState>,
-    metrics: Metrics,
-) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.add_css_class("plugin-row");
-    let content = gtk::Box::new(Orientation::Horizontal, metrics.spacing(11));
-    let icon = icon::foreign_image(Some(plugin.icon.as_str()), Icon::Addon);
-    icon.add_css_class("plugin-icon");
-    content.append(&icon);
-
-    let details = gtk::Box::new(Orientation::Vertical, metrics.spacing(2));
-    details.set_hexpand(true);
-    let name = gtk::Label::new(Some(&plugin.name));
-    name.add_css_class("plugin-name");
-    name.set_halign(Align::Start);
-    let description = gtk::Label::new(Some(&plugin.description));
-    description.add_css_class("plugin-description");
-    description.set_halign(Align::Start);
-    description.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    description.set_visible(!plugin.description.is_empty());
-    let mut metadata = vec![plugin.lifecycle.clone()];
-    if !plugin.prefix.is_empty() {
-        metadata.push(format!("prefix {}", plugin.prefix));
-    }
-    if plugin.require_prefix {
-        metadata.push("prefix required".into());
-    }
-    if plugin.provides_general_suggestions {
-        metadata.push("general".into());
-    }
-    if !plugin.source.is_empty() {
-        metadata.push(plugin.source.clone());
-    }
-    if !plugin.capabilities.is_empty() {
-        metadata.push(plugin.capabilities.join(", "));
-    }
-    let metadata = gtk::Label::new(Some(&metadata.join("  //  ")));
-    metadata.add_css_class("plugin-metadata");
-    metadata.set_halign(Align::Start);
-    metadata.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    details.append(&name);
-    details.append(&description);
-    details.append(&metadata);
-    content.append(&details);
-
-    let availability = if !plugin.enabled {
-        "DISABLED".to_owned()
-    } else if let Some(query) = query {
-        match query.state.as_str() {
-            "pending" => "PENDING".into(),
-            "done" => format!("{} RESULTS  //  {:.1} MS", query.count, query.elapsed_ms),
-            "empty" => format!("EMPTY  //  {:.1} MS", query.elapsed_ms),
-            "error" => {
-                if query.error.is_empty() {
-                    "ERROR".into()
-                } else {
-                    format!("ERROR  //  {}", query.error)
-                }
-            }
-            state => state.to_uppercase(),
-        }
-    } else if plugin.lifecycle == "on_call" {
-        "ON CALL".into()
-    } else if plugin.connected {
-        "CONNECTED".into()
-    } else if plugin.lifecycle == "on_demand_persistent" {
-        "IDLE".into()
-    } else {
-        "DISCONNECTED".into()
-    };
-    let state = gtk::Label::new(Some(&availability));
-    state.add_css_class("plugin-state");
-    if query.is_some_and(|query| query.state == "error") || !plugin.enabled {
-        state.add_css_class("error");
-    } else if plugin.connected || plugin.lifecycle == "on_call" {
-        state.add_css_class("available");
-    }
-    state.set_valign(Align::Center);
-    state.set_max_width_chars(30);
-    state.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    content.append(&state);
     row.set_child(Some(&content));
     row
 }
@@ -570,7 +459,6 @@ impl IslandWindow {
     pub fn update_tarragon_connection(&self, connected: bool, message: Option<&str>) {
         self.search_connected.set(connected);
         self.search_entry.set_sensitive(connected);
-        self.search_plugin_toggle.set_sensitive(connected);
         self.search_results.set_sensitive(connected);
         if connected {
             self.search_status.set_label("READY  //  TYPE TO SEARCH");
@@ -666,29 +554,13 @@ impl IslandWindow {
             status = format!("NO RESULTS  //  {completed} PLUGINS COMPLETE");
         }
         self.search_status.set_label(&status);
-        self.render_plugin_list();
         crate::latency::mark_build();
-    }
-
-    pub fn update_tarragon_status(self: &Rc<Self>, status: &TarragonStatus) {
-        *self.search_backend_status.borrow_mut() = Some(status.clone());
-        self.render_plugin_list();
-        if self.search_plugin_toggle.is_active() {
-            self.show_plugin_summary();
-        } else if self.search_open.get() {
-            let snapshot = self.search_snapshot.borrow().clone();
-            if let Some(snapshot) = snapshot {
-                self.update_tarragon_results(&snapshot);
-            } else {
-                self.search_status.set_label("READY  //  TYPE TO SEARCH");
-            }
-        }
     }
 
     pub fn update_tarragon_reload(&self, success: bool, message: &str) {
         if self.search_open.get() {
             self.search_status.set_label(if success {
-                "TARRAGON RELOADED  //  REFRESHING STATUS"
+                "TARRAGON RELOADED"
             } else {
                 message
             });
@@ -712,7 +584,6 @@ impl IslandWindow {
         }
         if self.search_dispatched.get() == Some(submission) {
             self.clear_query_results();
-            self.render_plugin_list();
             self.search_status.set_label(message);
         }
     }
@@ -759,52 +630,6 @@ impl IslandWindow {
         } else if self.search_open.get() {
             self.search_status.set_label(message);
         }
-    }
-
-    pub(super) fn render_plugin_list(&self) {
-        // The plugin pane is a separate stack page. Rebuilding roughly seven
-        // widgets per plugin on every streamed snapshot is invisible work when
-        // the pane is not on screen, and TarraGon sends one snapshot per plugin
-        // completion.
-        if !self.search_open.get() || !self.search_plugin_toggle.is_active() {
-            return;
-        }
-        clear_list_box(&self.search_plugins);
-        let status = self.search_backend_status.borrow();
-        let Some(status) = status.as_ref() else {
-            return;
-        };
-        let snapshot = self.search_snapshot.borrow();
-        for plugin in &status.plugins {
-            let query_state = snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.plugins.get(&plugin.name));
-            self.search_plugins
-                .append(&plugin_status_row(plugin, query_state, self.metrics));
-        }
-    }
-
-    pub(super) fn show_plugin_summary(&self) {
-        let status = self.search_backend_status.borrow();
-        let Some(status) = status.as_ref() else {
-            self.search_status.set_label("LOADING PLUGIN STATUS");
-            return;
-        };
-        let enabled = status
-            .plugins
-            .iter()
-            .filter(|plugin| plugin.enabled)
-            .count();
-        let on_call = status
-            .plugins
-            .iter()
-            .filter(|plugin| plugin.enabled && plugin.lifecycle == "on_call")
-            .count();
-        self.search_status.set_label(&format!(
-            "{} DISCOVERED  //  {enabled} ENABLED  //  {} CONNECTED  //  {on_call} ON CALL",
-            status.plugins.len(),
-            status.connected.len()
-        ));
     }
 
     pub(super) fn clear_search_preview(&self) {
@@ -1074,8 +899,6 @@ impl IslandWindow {
         self.weather_open.set(false);
         self.search_open.set(true);
         self.embed_current_notification_for_search();
-        self.search_plugin_toggle.set_active(false);
-        self.search_stack.set_visible_child_name("results");
         self.search_history.borrow_mut().reset_navigation();
         self.search_entry.set_text("");
         clear_list_box(&self.search_results);
@@ -1088,7 +911,6 @@ impl IslandWindow {
                 } else {
                     "READY  //  TYPE TO SEARCH"
                 });
-            (self.actions.tarragon_status)();
         }
         self.reconcile_view();
         if self.launcher_presentation == crate::config::LauncherPresentation::Independent {
@@ -1296,7 +1118,6 @@ impl IslandWindow {
             .set(self.search_generation.get().wrapping_add(1));
         self.search_snapshot.borrow_mut().take();
         clear_list_box(&self.search_results);
-        clear_list_box(&self.search_plugins);
         if self.search_preview_key.borrow().is_some() {
             self.clear_search_preview();
         }

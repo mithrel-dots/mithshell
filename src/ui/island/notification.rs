@@ -271,7 +271,6 @@ impl IslandWindow {
                 toggle_mute: Rc::new(|| {}),
                 search: Rc::new(|_| {}),
                 select: Rc::new(|_| {}),
-                tarragon_status: Rc::new(|| {}),
                 tarragon_reload: Rc::new(|| {}),
                 load_preview: Rc::new(|_, _, _| {}),
                 media_play_pause: Rc::new(|_| {}),

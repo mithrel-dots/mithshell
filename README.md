@@ -471,8 +471,8 @@ around 20% down the monitor, clamped to remain on-screen. It includes the
 complete ranked result list, path-based
 image previews, Tree-sitter highlighted and scrollable source previews, cached
 video thumbnails, file/media metadata, score and frecency metadata, every
-result action, aggregate plugin progress/errors/timings, loaded-plugin
-inventory, status refresh, and daemon reload. Result and plugin metadata come
+result action, aggregate plugin progress/errors/timings, and daemon reload.
+Use TarraGon's `@plugins` query to browse the plugin inventory. Result and plugin metadata come
 directly from TarraGon, so newly installed plugins work without Mithshell
 changes.
 
