@@ -1,0 +1,38 @@
+{
+  "compact": {
+    "x": 1812,
+    "y": 9,
+    "width": 216,
+    "height": 46
+  },
+  "dashboard": {
+    "x": 1568,
+    "y": 9,
+    "width": 704,
+    "height": 580
+  },
+  "volume-osd": {
+    "x": 1709,
+    "y": 9,
+    "width": 423,
+    "height": 52
+  },
+  "notification": {
+    "x": 3476,
+    "y": 91,
+    "width": 352,
+    "height": 128
+  },
+  "launcher": {
+    "x": 1510,
+    "y": 432,
+    "width": 820,
+    "height": 620
+  },
+  "launcher-detached": {
+    "x": 1455,
+    "y": 785,
+    "width": 930,
+    "height": 670
+  }
+}
