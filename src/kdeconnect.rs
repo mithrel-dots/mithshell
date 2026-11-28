@@ -6,7 +6,6 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, thread};
 use anyhow::{Context, Result};
 use async_channel::Sender;
 use glib::variant::ToVariant;
-use gtk::{gio, glib};
 use log::{debug, warn};
 
 use crate::state::{CellularSignal, PhoneState};
@@ -273,7 +272,14 @@ fn cellular_signal(properties: &Properties) -> Option<CellularSignal> {
 
 /// Called on a worker thread by the row's explicit Ring action.
 pub fn ring(id: &str) -> Result<()> {
+    ring_if(id, &|| true)
+}
+
+pub(crate) fn ring_if(id: &str, allowed: &dyn Fn() -> bool) -> Result<()> {
     let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)?;
+    if !allowed() {
+        return Ok(());
+    }
     call(
         &connection,
         &format!("{ROOT}/devices/{id}/findmyphone"),
