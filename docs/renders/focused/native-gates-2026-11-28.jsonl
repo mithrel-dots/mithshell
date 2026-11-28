@@ -1,0 +1,6 @@
+{"backend": "gtk", "gate": "anime", "ok": true, "evidence": {"poster_px": {"media:1": [217, 301], "media:5": [217, 301], "media:4037": null}, "detached_poster_px": [1256, 1745], "detached_selection": "anime/media:5", "retained_query": "@anime search Cowboy Bebop", "ended_on_close": "fixture-detached-edit"}}
+{"backend": "gtk", "gate": "media", "ok": true, "evidence": {"circle_diameter_px": 42, "hover_diameter_px": 126, "track": "Night Transit", "playback": ["Playing", "Paused", "Playing"], "duplicate_assignment": "rejected", "side_after_reload": "left"}}
+{"backend": "gtk", "gate": "outputs", "ok": false, "error": "timed out waiting for only hotplugged named connector has an island; outputs=['WAYLAND-1', 'PARITY-2'], shell windows=[], mapped islands=[]"}
+{"backend": "gpui", "gate": "anime", "ok": false, "error": "timed out waiting for poster pixels for focused anime/media:1 in preview pane"}
+{"backend": "gpui", "gate": "media", "ok": false, "error": "timed out waiting for right-hand compact circle contains the clipped source sleeve"}
+{"backend": "gpui", "gate": "outputs", "ok": true, "evidence": {"hotplug": "PARITY-2", "targeted_view": "dashboard", "restored": "WAYLAND-1", "retained_battery": 51}}
