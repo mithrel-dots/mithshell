@@ -40,10 +40,9 @@ use anyhow::{Context, Result};
 use async_channel::Sender;
 use gio::prelude::*;
 use glib::variant::ToVariant;
-use gtk::{gio, glib};
 use log::{debug, warn};
 
-use crate::state::{TrayIcon, TrayItem, TrayMenuItem, TrayStatus};
+use crate::state::{TrayIcon, TrayItem, TrayMenuItem, TrayPixmap, TrayStatus, TrayToggle};
 
 const WATCHER_BUS_NAME: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_OBJECT_PATH: &str = "/StatusNotifierWatcher";
@@ -335,7 +334,7 @@ impl WatcherRegistry {
             return;
         }
         let (bus_name, object_path) = split_service(&service, sender);
-        if bus_name.is_empty() {
+        if !gio::dbus_is_name(&bus_name) || !glib::Variant::is_object_path(&object_path) {
             return;
         }
         // Many items (ayatana/appindicator-based ones especially: Spotify,
@@ -360,7 +359,7 @@ impl WatcherRegistry {
 
         let registry = self.clone();
         let watch_service = service.clone();
-        let watch = watch_name_vanished(connection, &bus_name, move |connection| {
+        let watch = watch_owner_loss(connection, &bus_name, move |connection, _, _, _| {
             registry.unregister_item(connection, &watch_service);
         });
         self.item_watches
@@ -397,8 +396,7 @@ impl WatcherRegistry {
     }
 }
 
-/// Subscribes to `NameOwnerChanged` for `bus_name`, invoking `on_vanished`
-/// once its owner disappears.
+/// Reports both disconnects and direct transfers away from the old owner.
 ///
 /// Stands in for `gio::bus_watch_name_on_connection`, whose `WatcherId`
 /// return type is unfortunately unnameable from outside the `gio` crate in
@@ -409,10 +407,10 @@ impl WatcherRegistry {
 /// against what `bus_watch_name_on_connection` returns.
 /// `gio::SignalSubscription` doesn't have that problem, and conveniently
 /// already unsubscribes itself on drop.
-fn watch_name_vanished<F: Fn(&gio::DBusConnection) + 'static>(
+fn watch_owner_loss(
     connection: &gio::DBusConnection,
     bus_name: &str,
-    on_vanished: F,
+    on_loss: impl Fn(&gio::DBusConnection, &str, &str, &str) + 'static,
 ) -> gio::SignalSubscription {
     connection.subscribe_to_signal(
         Some("org.freedesktop.DBus"),
@@ -422,10 +420,10 @@ fn watch_name_vanished<F: Fn(&gio::DBusConnection) + 'static>(
         Some(bus_name),
         gio::DBusSignalFlags::NONE,
         move |signal| {
-            if let Some((_, _, new_owner)) = signal.parameters.get::<(String, String, String)>()
-                && new_owner.is_empty()
+            if let Some((name, old, new)) = signal.parameters.get::<(String, String, String)>()
+                && !old.is_empty()
             {
-                on_vanished(signal.connection);
+                on_loss(signal.connection, &name, &old, &new);
             }
         },
     )
@@ -574,7 +572,6 @@ struct ItemEntry {
     item: TrayItem,
     _properties_sub: gio::SignalSubscription,
     _new_signals_sub: gio::SignalSubscription,
-    _vanish_sub: gio::SignalSubscription,
 }
 
 struct WatcherLink {
@@ -587,6 +584,7 @@ struct HostRegistry {
     connection: gio::DBusConnection,
     events: Sender<Vec<TrayItem>>,
     items: RefCell<HashMap<String, ItemEntry>>,
+    item_watches: RefCell<HashMap<String, gio::SignalSubscription>>,
     watcher_link: RefCell<Option<WatcherLink>>,
     cancellation: gio::Cancellable,
     local_watcher: Rc<WatcherRegistry>,
@@ -603,6 +601,7 @@ impl HostRegistry {
             connection,
             events,
             items: RefCell::new(HashMap::new()),
+            item_watches: RefCell::new(HashMap::new()),
             watcher_link: RefCell::new(None),
             cancellation,
             local_watcher,
@@ -628,28 +627,40 @@ impl HostRegistry {
             return;
         }
         let (bus_name, object_path) = split_service(&service, None);
-        if bus_name.is_empty() {
+        if !gio::dbus_is_name(&bus_name) || !glib::Variant::is_object_path(&object_path) {
             return;
         }
-        let Some(item) = fetch_tray_item(
-            &self.connection,
-            &bus_name,
-            &object_path,
-            &self.cancellation,
-        ) else {
+        // Track the registration even if its owner changes during the first GetAll.
+        self.item_watches
+            .borrow_mut()
+            .entry(service.clone())
+            .or_insert_with(|| {
+                let host = self.clone();
+                watch_owner_loss(&self.connection, &bus_name, move |_, name, old, new| {
+                    host.item_owner_lost(name, old, new);
+                })
+            });
+        let Some(owner) = current_name_owner(&self.connection, &bus_name, &self.cancellation)
+        else {
             return;
         };
+        let Some(mut item) =
+            fetch_tray_item(&self.connection, &owner, &object_path, &self.cancellation)
+        else {
+            return;
+        };
+        item.key = format!("{bus_name}{object_path}");
 
         let prop_host = self.clone();
         let prop_service = service.clone();
         let properties_sub = self.connection.subscribe_to_signal(
-            Some(&bus_name),
+            Some(&owner),
             Some(PROPERTIES_INTERFACE),
             Some("PropertiesChanged"),
             Some(&object_path),
             None,
             gio::DBusSignalFlags::NONE,
-            move |_signal| prop_host.refresh_item(&prop_service),
+            move |_signal| prop_host.refresh_item(&prop_service, false),
         );
 
         // Some items still predate reliable `PropertiesChanged` support and
@@ -658,24 +669,30 @@ impl HostRegistry {
         let new_host = self.clone();
         let new_service = service.clone();
         let new_signals_sub = self.connection.subscribe_to_signal(
-            Some(&bus_name),
-            Some(ITEM_INTERFACE),
+            Some(&owner),
+            None,
             None,
             Some(&object_path),
             None,
             gio::DBusSignalFlags::NONE,
             move |signal| {
-                if signal.signal_name.starts_with("New") {
-                    new_host.refresh_item(&new_service);
+                if matches!(
+                    signal.interface_name,
+                    ITEM_INTERFACE | ITEM_INTERFACE_FALLBACK
+                ) && signal.signal_name.starts_with("New")
+                {
+                    let new_pixels = matches!(signal.signal_name, "NewIcon" | "NewAttentionIcon");
+                    new_host.refresh_item(&new_service, new_pixels);
                 }
             },
         );
 
-        let vanish_host = self.clone();
-        let vanish_service = service.clone();
-        let vanish_sub = watch_name_vanished(&self.connection, &bus_name, move |_connection| {
-            vanish_host.remove_item(&vanish_service);
-        });
+        // Never publish properties fetched from an owner that lost the name.
+        if current_name_owner(&self.connection, &bus_name, &self.cancellation).as_ref()
+            != Some(&owner)
+        {
+            return;
+        }
 
         self.items.borrow_mut().insert(
             service,
@@ -683,13 +700,12 @@ impl HostRegistry {
                 item,
                 _properties_sub: properties_sub,
                 _new_signals_sub: new_signals_sub,
-                _vanish_sub: vanish_sub,
             },
         );
         self.publish_snapshot();
     }
 
-    fn refresh_item(self: &Rc<Self>, service: &str) {
+    fn refresh_item(self: &Rc<Self>, service: &str, new_pixels: bool) {
         if self.cancellation.is_cancelled() {
             return;
         }
@@ -701,32 +717,96 @@ impl HostRegistry {
         else {
             return;
         };
-        let Some(item) = fetch_tray_item(
+        let refreshed = fetch_tray_item(
             &self.connection,
             &bus_name,
             &object_path,
             &self.cancellation,
-        ) else {
-            // The item stopped answering; wait for its bus name to
-            // actually vanish (`_vanish_sub`) rather than dropping it
-            // eagerly here on what might be a transient hiccup.
-            return;
-        };
+        );
         if let Some(entry) = self.items.borrow_mut().get_mut(service) {
-            entry.item = item;
+            let revision = entry.item.icon_revision.wrapping_add(u64::from(new_pixels));
+            if let Some(mut item) = refreshed {
+                item.key.clone_from(&entry.item.key);
+                entry.item = item;
+            } else if !new_pixels {
+                return;
+            }
+            // On a transient GetAll failure the last known path is still usable.
+            entry.item.icon_revision = revision;
         }
         self.publish_snapshot();
     }
 
-    fn remove_item(self: &Rc<Self>, service: &str) {
-        if self.items.borrow_mut().remove(service).is_some() {
+    fn remove_items(&self, services: &[String]) {
+        let before = self.items.borrow().len();
+        for service in services {
+            self.item_watches.borrow_mut().remove(service);
+            self.items.borrow_mut().remove(service);
+        }
+        if self.items.borrow().len() != before {
             self.publish_snapshot();
         }
+    }
+
+    fn item_owner_lost(self: &Rc<Self>, name: &str, old: &str, new: &str) {
+        // Retire every path on this name before waiting for the external watcher.
+        // A queued loss may predate an item we already fetched from a newer owner.
+        let items = self.items.borrow();
+        let retired: Vec<_> = self
+            .item_watches
+            .borrow()
+            .keys()
+            .filter(|service| {
+                service.split('/').next() == Some(name)
+                    && items
+                        .get(*service)
+                        .is_none_or(|entry| entry.item.service == old)
+            })
+            .cloned()
+            .collect();
+        drop(items);
+        if retired.is_empty() {
+            return;
+        }
+        self.remove_items(&retired);
+        if new.is_empty() || self.cancellation.is_cancelled() {
+            return;
+        }
+        let link = self.watcher_link.borrow();
+        if let Some(watcher) = link.as_ref()
+            && self.connection.unique_name().as_deref() != Some(watcher.owner.as_str())
+        {
+            for service in self.external_items(&watcher.owner) {
+                if service.split('/').next() == Some(name) {
+                    self.add_item(service);
+                }
+            }
+        }
+    }
+
+    fn external_items(&self, watcher: &str) -> Vec<String> {
+        self.connection
+            .call_sync(
+                Some(watcher),
+                WATCHER_OBJECT_PATH,
+                PROPERTIES_INTERFACE,
+                "Get",
+                Some(&(WATCHER_INTERFACE, "RegisteredStatusNotifierItems").to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                2_000,
+                Some(&self.cancellation),
+            )
+            .ok()
+            .and_then(|reply| reply.get::<(glib::Variant,)>())
+            .and_then(|(value,)| value.get::<Vec<String>>())
+            .unwrap_or_default()
     }
 
     fn clear(self: &Rc<Self>) {
         let had_items = !self.items.borrow().is_empty();
         self.items.borrow_mut().clear();
+        self.item_watches.borrow_mut().clear();
         *self.watcher_link.borrow_mut() = None;
         if had_items {
             self.publish_snapshot();
@@ -841,7 +921,7 @@ fn on_watcher_appeared(
         gio::DBusSignalFlags::NONE,
         move |signal| {
             if let Some((service,)) = signal.parameters.get::<(String,)>() {
-                unregistered_host.remove_item(&service);
+                unregistered_host.remove_items(&[service]);
             }
         },
     );
@@ -852,25 +932,11 @@ fn on_watcher_appeared(
     });
 
     let existing = if local {
-        Some(host.local_watcher.items.borrow().clone())
+        host.local_watcher.items.borrow().clone()
     } else {
-        connection
-            .call_sync(
-                Some(name_owner),
-                WATCHER_OBJECT_PATH,
-                PROPERTIES_INTERFACE,
-                "Get",
-                Some(&(WATCHER_INTERFACE, "RegisteredStatusNotifierItems").to_variant()),
-                None,
-                gio::DBusCallFlags::NONE,
-                2_000,
-                Some(&host.cancellation),
-            )
-            .ok()
-            .and_then(|reply| reply.get::<(glib::Variant,)>())
-            .and_then(|(value,)| value.get::<Vec<String>>())
+        host.external_items(name_owner)
     };
-    for service in existing.into_iter().flatten() {
+    for service in existing {
         host.add_item(service);
     }
 }
@@ -946,7 +1012,17 @@ fn build_tray_item(
             "NeedsAttention" => TrayStatus::NeedsAttention,
             _ => TrayStatus::Passive,
         });
-    let icon = icon_from_properties(properties);
+    let attention = if status == TrayStatus::NeedsAttention {
+        icon_from_properties(properties, "AttentionIconName", "AttentionIconPixmap")
+    } else {
+        TrayIcon::None
+    };
+    let normal = icon_from_properties(properties, "IconName", "IconPixmap");
+    let (icon, normal_icon) = if attention == TrayIcon::None {
+        (normal, None)
+    } else {
+        (attention, (normal != TrayIcon::None).then_some(normal))
+    };
     let tooltip = tooltip_from_properties(properties)
         .or_else(|| Some(title.clone()).filter(|title| !title.is_empty()));
     let item_is_menu = properties
@@ -967,48 +1043,96 @@ fn build_tray_item(
         title,
         tooltip,
         icon,
+        normal_icon,
+        icon_revision: 0,
         status,
         item_is_menu,
         menu_path,
     }
 }
 
-fn icon_from_properties(properties: &HashMap<String, glib::Variant>) -> TrayIcon {
-    if let Some(name) = properties
-        .get("IconName")
-        .and_then(|value| value.get::<String>())
-        .filter(|name| !name.is_empty())
-    {
+fn icon_from_properties(
+    properties: &HashMap<String, glib::Variant>,
+    name_key: &str,
+    pixmap_key: &str,
+) -> TrayIcon {
+    let name = properties
+        .get(name_key)
+        .and_then(glib::Variant::str)
+        .filter(|s| s.len() < libc::PATH_MAX as usize)
+        .unwrap_or_default()
+        .to_owned();
+    let theme_path = properties
+        .get("IconThemePath")
+        .and_then(glib::Variant::str)
+        .filter(|s| s.len() < libc::PATH_MAX as usize)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let mut remaining_bytes = 8 * 1024 * 1024;
+    let mut pixmaps: Vec<TrayPixmap> = properties
+        .get(pixmap_key)
+        .filter(|v| v.is::<Vec<(i32, i32, Vec<u8>)>>())
+        .into_iter()
+        .flat_map(|v| v.iter().take(32))
+        .filter_map(|variant| {
+            let width = variant.child_get(0);
+            let height = variant.child_get(1);
+            let data = variant.child_value(2);
+            let len = data.size();
+            if !valid_pixmap(width, height, len) || len > remaining_bytes {
+                return None;
+            }
+            remaining_bytes -= len;
+            Some(TrayPixmap {
+                width,
+                height,
+                argb: data.fixed_array::<u8>().ok()?.into(),
+            })
+        })
+        .collect();
+    if name.is_empty() {
+        if pixmaps.is_empty() {
+            return TrayIcon::None;
+        }
+        if pixmaps.len() == 1 {
+            let TrayPixmap {
+                width,
+                height,
+                argb,
+            } = pixmaps.pop().unwrap();
+            return TrayIcon::Pixmap {
+                width,
+                height,
+                argb,
+            };
+        }
+    } else if theme_path.is_none() && pixmaps.is_empty() {
         return TrayIcon::Name(name);
     }
-    if let Some(pixmaps) = properties
-        .get("IconPixmap")
-        .and_then(|value| value.get::<Vec<(i32, i32, Vec<u8>)>>())
-        && let Some((width, height, argb)) = pixmaps
-            .into_iter()
-            .filter(|(width, height, _)| *width > 0 && *height > 0)
-            .max_by_key(|(width, height, _)| width.saturating_mul(*height))
-        && argb.len() as i64 == i64::from(width) * i64::from(height) * 4
-    {
-        return TrayIcon::Pixmap {
-            width,
-            height,
-            argb,
-        };
+    TrayIcon::Sources {
+        name,
+        theme_path,
+        pixmaps,
     }
-    TrayIcon::None
+}
+
+pub(crate) fn valid_pixmap(width: i32, height: i32, byte_len: usize) -> bool {
+    (1..=1024).contains(&width)
+        && (1..=1024).contains(&height)
+        && byte_len == (width * height * 4) as usize
 }
 
 /// The freedesktop tooltip struct is `(icon-name, icon-pixmap, title, text)`;
 /// only the text (falling back to the title) is used here, since the icon
 /// shown is always the item's own icon rather than the tooltip's.
 fn tooltip_from_properties(properties: &HashMap<String, glib::Variant>) -> Option<String> {
-    let (_, _, title, text) =
-        properties
-            .get("ToolTip")?
-            .get::<(String, Vec<(i32, i32, Vec<u8>)>, String, String)>()?;
-    let combined = if text.is_empty() { title } else { text };
-    (!combined.is_empty()).then_some(combined)
+    let tooltip = properties
+        .get("ToolTip")
+        .filter(|v| v.is::<(String, Vec<(i32, i32, Vec<u8>)>, String, String)>())?;
+    [3, 2].into_iter().find_map(|index| {
+        let field = tooltip.child_value(index);
+        field.str().filter(|s| !s.is_empty()).map(str::to_owned)
+    })
 }
 
 // --- User-initiated actions: fresh short-lived connections, mirroring `media::control` ---
@@ -1019,20 +1143,46 @@ fn call_item(
     method: &str,
     params: Option<&glib::Variant>,
 ) -> Result<()> {
+    call_item_if(service, object_path, method, params, &|| true)
+}
+
+pub(crate) fn call_item_if(
+    service: &str,
+    object_path: &str,
+    method: &str,
+    params: Option<&glib::Variant>,
+    allowed: &dyn Fn() -> bool,
+) -> Result<()> {
     let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
         .context("failed to connect to the session D-Bus")?;
-    connection
-        .call_sync(
-            Some(service),
-            object_path,
-            ITEM_INTERFACE,
-            method,
-            params,
-            None,
-            gio::DBusCallFlags::NONE,
-            1_500,
-            None::<&gio::Cancellable>,
-        )
+    let call = |interface| {
+        if !allowed() {
+            return Ok(None);
+        }
+        connection
+            .call_sync(
+                Some(service),
+                object_path,
+                interface,
+                method,
+                params,
+                None,
+                gio::DBusCallFlags::NO_AUTO_START,
+                1_500,
+                None::<&gio::Cancellable>,
+            )
+            .map(Some)
+    };
+    call(ITEM_INTERFACE)
+        .or_else(|error| {
+            if error.matches(gio::DBusError::UnknownMethod)
+                || error.matches(gio::DBusError::UnknownInterface)
+            {
+                call(ITEM_INTERFACE_FALLBACK)
+            } else {
+                Err(error)
+            }
+        })
         .with_context(|| format!("{method} failed for {service}{object_path}"))?;
     Ok(())
 }
@@ -1063,20 +1213,34 @@ pub fn context_menu(service: &str, object_path: &str, x: i32, y: i32) -> Result<
 }
 
 pub fn scroll(service: &str, object_path: &str, delta: i32, horizontal: bool) -> Result<()> {
-    let orientation = if horizontal { "horizontal" } else { "vertical" };
     call_item(
         service,
         object_path,
         "Scroll",
-        Some(&(delta, orientation).to_variant()),
+        Some(&scroll_params(delta, horizontal)),
     )
+}
+
+pub(crate) fn scroll_params(delta: i32, horizontal: bool) -> glib::Variant {
+    (delta, if horizontal { "horizontal" } else { "vertical" }).to_variant()
 }
 
 /// Fetches and parses a `com.canonical.dbusmenu` layout, for a right click
 /// on an item that advertised a `Menu` object path.
 pub fn menu_layout(service: &str, menu_path: &str) -> Result<TrayMenuItem> {
+    submenu_layout(service, menu_path, 0, &|| true)
+}
+
+pub(crate) fn submenu_layout(
+    service: &str,
+    menu_path: &str,
+    parent: i32,
+    allowed: &dyn Fn() -> bool,
+) -> Result<TrayMenuItem> {
+    anyhow::ensure!(allowed(), "tray menu request cancelled");
     let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
         .context("failed to connect to the session D-Bus")?;
+    anyhow::ensure!(allowed(), "tray menu request cancelled");
     // Some clients populate their menu lazily and expect `AboutToShow` on
     // the root before `GetLayout` reflects it; best-effort per spec, so
     // failures here are not fatal to fetching whatever layout exists.
@@ -1085,21 +1249,49 @@ pub fn menu_layout(service: &str, menu_path: &str) -> Result<TrayMenuItem> {
         menu_path,
         MENU_INTERFACE,
         "AboutToShow",
-        Some(&(0i32,).to_variant()),
+        Some(&(parent,).to_variant()),
         None,
-        gio::DBusCallFlags::NONE,
+        gio::DBusCallFlags::NO_AUTO_START,
         1_000,
         None::<&gio::Cancellable>,
     );
+    anyhow::ensure!(allowed(), "tray menu request cancelled");
+    read_layout(&connection, service, menu_path, parent, -1)
+}
+
+#[cfg(feature = "gpui-shell")]
+pub(crate) fn current_menu_row(
+    service: &str,
+    path: &str,
+    entry: &TrayMenuItem,
+    allowed: &dyn Fn() -> bool,
+) -> bool {
+    if !allowed() {
+        return false;
+    }
+    let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) else {
+        return false;
+    };
+    // A menu server can remove, disable, or reuse a row id while it is open.
+    allowed() && read_layout(&connection, service, path, entry.id, 0).is_ok_and(|row| row == *entry)
+}
+
+fn read_layout(
+    connection: &gio::DBusConnection,
+    service: &str,
+    menu_path: &str,
+    parent: i32,
+    depth: i32,
+) -> Result<TrayMenuItem> {
     let reply = connection
         .call_sync(
             Some(service),
             menu_path,
             MENU_INTERFACE,
             "GetLayout",
-            Some(&(0i32, -1i32, Vec::<String>::new()).to_variant()),
+            Some(&(parent, depth, Vec::<String>::new()).to_variant()),
             None,
-            gio::DBusCallFlags::NONE,
+            gio::DBusCallFlags::NO_AUTO_START,
             2_000,
             None::<&gio::Cancellable>,
         )
@@ -1113,8 +1305,21 @@ pub fn menu_layout(service: &str, menu_path: &str) -> Result<TrayMenuItem> {
 /// Sends a `com.canonical.dbusmenu` `Event` call for `event_id` (typically
 /// `"clicked"`) on menu entry `id`.
 pub fn menu_event(service: &str, menu_path: &str, id: i32, event_id: &str) -> Result<()> {
+    menu_event_if(service, menu_path, id, event_id, &|| true)
+}
+
+pub(crate) fn menu_event_if(
+    service: &str,
+    menu_path: &str,
+    id: i32,
+    event_id: &str,
+    allowed: &dyn Fn() -> bool,
+) -> Result<()> {
     let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
         .context("failed to connect to the session D-Bus")?;
+    if !allowed() {
+        return Ok(());
+    }
     connection
         .call_sync(
             Some(service),
@@ -1123,7 +1328,7 @@ pub fn menu_event(service: &str, menu_path: &str, id: i32, event_id: &str) -> Re
             "Event",
             Some(&(id, event_id, "".to_variant(), 0u32).to_variant()),
             None,
-            gio::DBusCallFlags::NONE,
+            gio::DBusCallFlags::NO_AUTO_START,
             1_000,
             None::<&gio::Cancellable>,
         )
@@ -1156,17 +1361,19 @@ fn menu_item_from_raw(node: &RawMenuNode) -> TrayMenuItem {
         .get("visible")
         .and_then(|value| value.get::<bool>())
         .unwrap_or(true);
-    let checked = properties
+    let toggle = properties
         .get("toggle-type")
-        .and_then(|value| value.get::<String>())
-        .filter(|toggle_type| !toggle_type.is_empty())
-        .and_then(|_| {
-            properties
-                .get("toggle-state")
-                .and_then(|value| value.get::<i32>())
-        })
-        .map(|state| state == 1);
-    let children = children
+        .and_then(|v| v.str())
+        .filter(|kind| matches!(*kind, "checkmark" | "radio"))
+        .map(|kind| TrayToggle {
+            radio: kind == "radio",
+            checked: match properties.get("toggle-state").and_then(|v| v.get::<i32>()) {
+                Some(1) => Some(true),
+                Some(0) => Some(false),
+                _ => None,
+            },
+        });
+    let children: Vec<_> = children
         .iter()
         .filter_map(|child| child.get::<RawMenuNode>())
         .map(|child| menu_item_from_raw(&child))
@@ -1177,7 +1384,9 @@ fn menu_item_from_raw(node: &RawMenuNode) -> TrayMenuItem {
         enabled,
         visible,
         separator,
-        checked,
+        toggle,
+        submenu: !children.is_empty()
+            || properties.get("children-display").and_then(|v| v.str()) == Some("submenu"),
         children,
     }
 }
@@ -1334,7 +1543,12 @@ mod tests {
         }
         let mut bus = PrivateBus(
             Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(concat!(
+                    "--config-file=",
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/scripts/test-session-bus.conf"
+                ))
+                .args(["--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("private dbus-daemon must be installed"),
@@ -1595,6 +1809,63 @@ mod tests {
     }
 
     #[test]
+    fn retains_name_and_sized_pixmap_fallbacks_while_ignoring_malformed_sizes() {
+        let properties = HashMap::from([
+            ("IconName".to_owned(), "app-icon".to_variant()),
+            (
+                "IconThemePath".to_owned(),
+                "/opt/example/icons".to_variant(),
+            ),
+            (
+                "IconPixmap".to_owned(),
+                vec![
+                    (i32::MAX, i32::MAX, vec![0u8]),
+                    (32, 32, vec![64u8; 32 * 32 * 4]),
+                    (16, 16, vec![128u8; 16 * 16 * 4]),
+                ]
+                .to_variant(),
+            ),
+        ]);
+        let icon = build_tray_item(":1.42", DEFAULT_ITEM_PATH, &properties).icon;
+        assert_eq!(icon.name(), Some("app-icon"));
+        assert_eq!(
+            icon.theme_path(),
+            Some(std::path::Path::new("/opt/example/icons"))
+        );
+        for (requested, selected) in [(10, 16), (16, 16), (20, 32), (64, 32)] {
+            assert_eq!(icon.pixmap(requested).unwrap().0, selected);
+        }
+        assert!(!valid_pixmap(-1, 1, 0));
+        assert!(!valid_pixmap(i32::MAX, i32::MAX, 0));
+        assert!(!valid_pixmap(1025, 1, 4 * 1025));
+        assert!(valid_pixmap(1024, 1, 4 * 1024));
+    }
+
+    #[test]
+    fn limits_pixmap_alternatives_and_reads_only_the_tooltip_text() {
+        let sizes = vec![(1, 1, vec![255u8; 4]); 33];
+        let mut properties = HashMap::from([
+            ("IconPixmap".into(), sizes.to_variant()),
+            ("ToolTip".into(), ("", &sizes, "Title", "Text").to_variant()),
+        ]);
+        let TrayIcon::Sources { pixmaps, .. } =
+            icon_from_properties(&properties, "IconName", "IconPixmap")
+        else {
+            panic!("expected sized pixmaps");
+        };
+        assert_eq!(pixmaps.len(), 32);
+        assert_eq!(
+            tooltip_from_properties(&properties).as_deref(),
+            Some("Text")
+        );
+        properties.insert("ToolTip".into(), ("", &sizes, "Title", "").to_variant());
+        assert_eq!(
+            tooltip_from_properties(&properties).as_deref(),
+            Some("Title")
+        );
+    }
+
+    #[test]
     fn parses_a_menu_layout_with_a_separator_and_a_submenu() {
         let root_properties: HashMap<String, glib::Variant> =
             HashMap::from([("label".to_owned(), "Root".to_variant())]);
@@ -1603,6 +1874,8 @@ mod tests {
         let child_properties: HashMap<String, glib::Variant> = HashMap::from([
             ("label".to_owned(), "_Open".to_variant()),
             ("enabled".to_owned(), false.to_variant()),
+            ("toggle-type".to_owned(), "radio".to_variant()),
+            ("toggle-state".to_owned(), (-1i32).to_variant()),
         ]);
         let submenu_properties: HashMap<String, glib::Variant> =
             HashMap::from([("label".to_owned(), "More".to_variant())]);
@@ -1624,5 +1897,12 @@ mod tests {
         let open = &parsed.children[1].children[0];
         assert_eq!(open.label, "Open");
         assert!(!open.enabled);
+        assert_eq!(
+            open.toggle,
+            Some(TrayToggle {
+                radio: true,
+                checked: None
+            })
+        );
     }
 }
