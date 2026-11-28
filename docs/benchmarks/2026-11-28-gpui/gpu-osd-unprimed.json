@@ -1,0 +1,102 @@
+{
+  "nsys_version": "NVIDIA Nsight Systems version 2026.5.2.323-265239015215v0",
+  "profiling_flags": [
+    "--trace=vulkan",
+    "--vulkan-gpu-workload=individual",
+    "--sample=none",
+    "--cpuctxsw=none",
+    "--gpuctxsw=false",
+    "--gpu-metrics-devices=none",
+    "--wait=primary"
+  ],
+  "sha256": {
+    "gtk": "e20be306b5c52cab4d532426dc3892f8388d79f0dc4fd24f83b0972a66100993",
+    "gpui": "fb414f023fefdc63e6b082ff8349444b133bd33b572bc8a1a6bc9174692ff76a",
+    "nsys": "04e5e94cef3edd4717b166cd66f62b28ee6f888610352ed7e0a712bb1c6d25d2"
+  },
+  "runs": [
+    {
+      "trial": "1-gtk",
+      "backend": "gtk",
+      "start_utc_ns": 1795888534145245572,
+      "end_utc_ns": 1795888542145310851,
+      "elapsed_s": 8.000167343,
+      "updates": 64,
+      "actual_osd_hz": 7.999832660500387,
+      "positive_periods": 0,
+      "clipped_gpu_ns": null,
+      "gpu_workload_ms_per_s": null,
+      "possible_incomplete_vulkan_trace": true,
+      "daemon_api_calls_in_window": 0,
+      "daemon_submit_calls_in_window": 0,
+      "daemon_present_calls_in_window": 0,
+      "daemon_positive_periods_entire_capture": 3,
+      "unavailable": "no positive daemon GPU periods intersect the OSD interval"
+    },
+    {
+      "trial": "2-gpui",
+      "backend": "gpui",
+      "start_utc_ns": 1795888616684513592,
+      "end_utc_ns": 1795888624684577770,
+      "elapsed_s": 8.000165369,
+      "updates": 64,
+      "actual_osd_hz": 7.999834634418293,
+      "positive_periods": 384,
+      "clipped_gpu_ns": 951016,
+      "gpu_workload_ms_per_s": 0.11887454272946792,
+      "possible_incomplete_vulkan_trace": true,
+      "daemon_api_calls_in_window": 3487,
+      "daemon_submit_calls_in_window": 128,
+      "daemon_present_calls_in_window": 64,
+      "daemon_positive_periods_entire_capture": 510
+    },
+    {
+      "trial": "3-gtk",
+      "backend": "gtk",
+      "start_utc_ns": 1795888644608741522,
+      "end_utc_ns": 1795888652608801903,
+      "elapsed_s": 8.000161462,
+      "updates": 64,
+      "actual_osd_hz": 7.999838541258682,
+      "positive_periods": 0,
+      "clipped_gpu_ns": null,
+      "gpu_workload_ms_per_s": null,
+      "possible_incomplete_vulkan_trace": true,
+      "daemon_api_calls_in_window": 0,
+      "daemon_submit_calls_in_window": 0,
+      "daemon_present_calls_in_window": 0,
+      "daemon_positive_periods_entire_capture": 3,
+      "unavailable": "no positive daemon GPU periods intersect the OSD interval"
+    },
+    {
+      "trial": "4-gpui",
+      "backend": "gpui",
+      "start_utc_ns": 1795888672163861691,
+      "end_utc_ns": 1795888680163919747,
+      "elapsed_s": 8.000159237,
+      "updates": 64,
+      "actual_osd_hz": 7.9998407661694895,
+      "positive_periods": 384,
+      "clipped_gpu_ns": 993351,
+      "gpu_workload_ms_per_s": 0.12416640351430044,
+      "possible_incomplete_vulkan_trace": true,
+      "daemon_api_calls_in_window": 3486,
+      "daemon_submit_calls_in_window": 128,
+      "daemon_present_calls_in_window": 64,
+      "daemon_positive_periods_entire_capture": 510
+    }
+  ],
+  "metric": "Summed positive daemon GPU spans matched to a Vulkan queue submit and clipped to the warmed OSD interval. Overlapping spans add. No qualifying rows means unavailable, not zero GPU work.",
+  "coverage": {
+    "gtk": {
+      "runs": 2,
+      "runs_with_positive_gpu_periods": 0,
+      "pooled_gpu_workload_ms_per_s_in_covered_runs": null
+    },
+    "gpui": {
+      "runs": 2,
+      "runs_with_positive_gpu_periods": 2,
+      "pooled_gpu_workload_ms_per_s_in_covered_runs": 0.12152047210785194
+    }
+  }
+}

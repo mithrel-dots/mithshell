@@ -1,0 +1,49 @@
+{
+  "date": "2026-11-28",
+  "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "notes": "One offline release build per backend with an empty target on the same NVMe; followed by a no-change invocation and a rebuild after removing only the application artifacts. Builds ran serially with no competing build jobs, -j 12 and the same release flags. Filesystem caches not flushed; system libraries preinstalled.",
+  "builds": [
+    {
+      "backend": "gtk",
+      "revision": "e816bbba1b319e84116a5fe9bcde917dfe263522",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "-j",
+        "12",
+        "--bin",
+        "mithshell"
+      ],
+      "clean_target_s": 82.022,
+      "warm_dependencies_s": 55.052,
+      "no_change_s": 0.159,
+      "binary_bytes": 21506088
+    },
+    {
+      "backend": "gpui",
+      "revision": "74ba29f7f2ac82b71f876de1f2e0cd5d5d963e14",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "-j",
+        "12",
+        "--bin",
+        "mithshell",
+        "--no-default-features",
+        "--features",
+        "gpui-shell"
+      ],
+      "clean_target_s": 155.814,
+      "warm_dependencies_s": 117.058,
+      "no_change_s": 2.457,
+      "binary_bytes": 26549528
+    }
+  ]
+}
