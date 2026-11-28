@@ -1,8 +1,8 @@
 //! Lock screen backend: PAM authentication and logind integration.
 //!
-//! The UI half lives in [`crate::ui::lock`]. This module owns everything
-//! that must not run on the GTK main thread.
+//! Shared by compositor-enforced lock frontends. PAM runs off the UI thread.
 
+mod intent;
 pub mod logind;
 mod pam;
 
@@ -22,6 +22,7 @@ use async_channel::{Receiver, Sender};
 use log::info;
 use zeroize::Zeroizing;
 
+pub use intent::LockIntent;
 pub use pam::Outcome;
 
 /// Process-wide IDs must never repeat, even when a lock session is replaced
@@ -78,11 +79,6 @@ impl AuthRequest {
             .ok()
             .filter(|answer| !answer.is_empty())
     }
-
-    #[cfg(test)]
-    pub(crate) fn test_conversation(&self) -> (u64, &Receiver<AuthAnswer>, &Receiver<AuthAnswer>) {
-        (self.generation, &self.initial, &self.answers)
-    }
 }
 
 /// The session owns this handle. Dropping it cancels prompt waits and
@@ -111,6 +107,49 @@ impl Drop for AuthReply {
 pub struct AuthPrompt {
     pub message: String,
     pub echo: bool,
+}
+
+/// The frontend's authority to answer one PAM conversation. Dropping it
+/// revokes outstanding answers, including a prefill still queued for NSS.
+pub struct AuthAttempt {
+    generation: u64,
+    answers: AuthReply,
+    prompt: Option<AuthPrompt>,
+}
+
+impl AuthAttempt {
+    pub fn begin(answer: AuthAnswer) -> (AuthRequest, Self) {
+        let generation = next_auth_generation();
+        let (request, answers) = AuthRequest::new(generation, answer);
+        (
+            request,
+            Self {
+                generation,
+                answers,
+                prompt: None,
+            },
+        )
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn prompt(&self) -> Option<&AuthPrompt> {
+        self.prompt.as_ref()
+    }
+
+    pub fn set_prompt(&mut self, prompt: AuthPrompt) -> bool {
+        if self.prompt.is_some() {
+            return false;
+        }
+        self.prompt = Some(prompt);
+        true
+    }
+
+    pub fn answer(&mut self, answer: impl FnOnce() -> AuthAnswer) -> bool {
+        self.prompt.take().is_some() && self.answers.try_send(answer())
+    }
 }
 
 /// A message from the authentication worker for a given attempt.
