@@ -6,14 +6,10 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::atomic::{AtomicU64, Ordering},
-    thread,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result};
-use async_channel::Sender;
-use gtk::prelude::*;
-use log::warn;
 use material_colors::{
     color::Argb,
     dynamic_color::Variant,
@@ -21,7 +17,6 @@ use material_colors::{
     scheme::Scheme,
     theme::ThemeBuilder,
 };
-use notify::{Event, EventKind, RecursiveMode, Watcher, event::ModifyKind};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -32,41 +27,9 @@ use crate::{
     state::Palette,
 };
 
-/// Assembles a `Palette` from any `lookup(names, fallback) -> hex` closure,
-/// shared between the file-parsing and GTK style-context backends so the
-/// role-to-name mapping (and its fallback chain) only has to be written
-/// once.
-fn build_gtk_palette(
-    mode: ThemeMode,
-    source: &str,
-    lookup: impl Fn(&[&str], &str) -> String,
-) -> Palette {
-    let on_primary = lookup(&["accent_fg_color", "theme_selected_fg_color"], "#ffffff");
-    let outline = lookup(&["borders", "unfocused_borders"], "#79747e");
-    let accent = lookup(&["accent_color"], DEFAULT_SOURCE_COLOR);
-    Palette {
-        source: source.to_owned(),
-        mode,
-        primary: lookup(
-            &["accent_color", "theme_selected_bg_color"],
-            DEFAULT_SOURCE_COLOR,
-        ),
-        on_primary: on_primary.clone(),
-        primary_container: lookup(&["accent_bg_color", "accent_color"], DEFAULT_SOURCE_COLOR),
-        on_primary_container: on_primary,
-        secondary: accent.clone(),
-        tertiary: accent,
-        surface: lookup(&["window_bg_color", "theme_bg_color"], "#141318"),
-        surface_container_low: lookup(&["view_bg_color", "theme_base_color"], "#1d1b20"),
-        surface_container: lookup(&["headerbar_bg_color", "window_bg_color"], "#211f26"),
-        surface_container_high: lookup(&["popover_bg_color", "headerbar_bg_color"], "#2b2930"),
-        on_surface: lookup(&["window_fg_color", "theme_fg_color"], "#e6e0e9"),
-        on_surface_variant: lookup(&["insensitive_fg_color", "view_fg_color"], "#cac4d0"),
-        outline: outline.clone(),
-        outline_variant: outline,
-        error: lookup(&["error_color"], "#ffb4ab"),
-    }
-}
+pub(crate) mod css;
+#[cfg(feature = "gpui-shell")]
+pub(crate) mod desktop;
 
 const OVERRIDE_FILE: &str = "theme.toml";
 const PALETTE_FILE: &str = "palette.json";
@@ -98,17 +61,22 @@ pub struct ThemeOverride {
     pub mode: ThemeMode,
 }
 
-/// Generates a palette per `config.engine`. The GTK engine touches GTK
-/// widgets and must be called from the main thread; the Material engine does
-/// not depend on GTK and is safe to call from a background thread.
 pub fn generate(config: &ThemeConfig) -> Result<Palette> {
-    match config.engine {
-        PaletteEngine::Material => generate_material(config),
-        PaletteEngine::Gtk => Ok(generate_gtk()),
+    if config.engine == PaletteEngine::Gtk {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        let path = gtk_user_css_path()?;
+        match fs::read_to_string(&path)
+            .ok()
+            .and_then(|css| gtk_palette_from_css(&css))
+        {
+            Some(palette) => return Ok(palette),
+            None if !WARNED.swap(true, Ordering::Relaxed) => log::warn!(
+                "theme.engine = \"gtk\": no usable @define-color in {}; using material",
+                path.display()
+            ),
+            None => {}
+        }
     }
-}
-
-fn generate_material(config: &ThemeConfig) -> Result<Palette> {
     let source = source_color(&config.source)?;
     let theme = ThemeBuilder::with_source(source)
         .variant(variant(config.variant))
@@ -120,111 +88,95 @@ fn generate_material(config: &ThemeConfig) -> Result<Palette> {
     Ok(palette(source, config.mode, scheme))
 }
 
-/// Builds a palette from the active GTK theme's standard named colors (the
-/// same `@accent_color`/`@window_bg_color`/... convention libadwaita and
-/// most modern GTK4 themes ship in their `gtk.css`), so mithshell follows
-/// the system theme instead of generating its own scheme.
-///
-/// Prefers directly parsing `$XDG_CONFIG_HOME/gtk-4.0/gtk.css` -- the
-/// common target external palette generators (matugen, wallust, ...) write
-/// to -- since GTK itself only reads that file once at process startup and
-/// never re-resolves a `StyleContext` color lookup when it changes on
-/// disk. Falls back to a live GTK style context lookup when that file is
-/// absent or doesn't define any of the roles we need.
-pub fn generate_gtk() -> Palette {
-    let mode = current_gtk_mode();
-    if let Some(palette) = generate_gtk_from_file(mode) {
-        return palette;
-    }
-    generate_gtk_from_style_context(mode)
-}
-
-fn current_gtk_mode() -> ThemeMode {
-    gtk::Settings::default()
-        .map(|settings| {
-            if settings.is_gtk_application_prefer_dark_theme() {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            }
+/// Role map over the named colours matugen/wallust write into gtk.css.
+/// Mode follows the window background's luminance. `None` if no role matched.
+fn gtk_palette_from_css(css: &str) -> Option<Palette> {
+    let raw = css::Sheet::parse(css, false).names;
+    let colors: HashMap<_, _> = raw
+        .keys()
+        .filter_map(|name| {
+            Some((
+                name.as_str(),
+                normalize_hex(&resolve_alias(&raw, name, 0)?)?,
+            ))
         })
-        .unwrap_or_default()
-}
-
-fn generate_gtk_from_file(mode: ThemeMode) -> Option<Palette> {
-    let path = gtk_user_css_path().ok()?;
-    let css = fs::read_to_string(&path).ok()?;
-    let colors = parse_named_colors(&css);
-    if colors.is_empty() {
-        return None;
-    }
-    Some(build_gtk_palette(mode, "gtk-theme", |names, fallback| {
-        names
-            .iter()
-            .find_map(|name| colors.get(*name).and_then(|value| normalize_hex(value)))
-            .unwrap_or_else(|| fallback.to_owned())
-    }))
-}
-
-/// Reads the current theme's palette from a live `StyleContext`.
-///
-/// `StyleContext::lookup_color` has been deprecated since GTK 4.10 with no
-/// direct replacement for resolving a named color to RGBA outside of a
-/// stylesheet; it remains the only way to do this when there's no `gtk.css` to
-/// parse directly, and continues to function correctly. `ui::island::weather`
-/// relies on the same call.
-#[allow(deprecated)]
-fn generate_gtk_from_style_context(mode: ThemeMode) -> Palette {
-    let widget = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    let context = widget.style_context();
-    build_gtk_palette(mode, "gtk-theme", |names, fallback| {
-        names
-            .iter()
-            .find_map(|name| context.lookup_color(name))
-            .map(|rgba| {
-                hex(Argb::new(
-                    255,
-                    (rgba.red() * 255.0).round() as u8,
-                    (rgba.green() * 255.0).round() as u8,
-                    (rgba.blue() * 255.0).round() as u8,
-                ))
-            })
-            .unwrap_or_else(|| fallback.to_owned())
-    })
-}
-
-/// Minimal `@define-color <name> <value>;` extractor -- not a CSS parser.
-/// Handles the flat `#rrggbb`/`#rgb` and single-level `@other-name` alias
-/// forms that matugen/wallust-style gtk4 templates emit; anything else
-/// (functions like `alpha()`, gradients, ...) is left unresolved so the
-/// caller's fallback chain takes over instead.
-fn parse_named_colors(css: &str) -> HashMap<String, String> {
-    let mut raw = HashMap::new();
-    for statement in css.split(';') {
-        let Some(rest) = statement.trim().strip_prefix("@define-color") else {
-            continue;
-        };
-        let Some((name, value)) = rest.trim().split_once(char::is_whitespace) else {
-            continue;
-        };
-        let (name, value) = (name.trim(), value.trim());
-        if !name.is_empty() && !value.is_empty() {
-            raw.insert(name.to_owned(), value.to_owned());
-        }
-    }
-
-    let mut resolved = HashMap::with_capacity(raw.len());
-    for name in raw.keys() {
-        if let Some(value) = resolve_alias(&raw, name, 0) {
-            resolved.insert(name.clone(), value);
-        }
-    }
-    resolved
+        .collect();
+    let find = |names: &[&str]| names.iter().find_map(|name| colors.get(name).cloned());
+    let found_surface = find(&["window_bg_color", "theme_bg_color"]);
+    let mut used = found_surface.is_some();
+    let surface = found_surface.unwrap_or_else(|| "#141318".to_owned());
+    let luma = (1..7)
+        .step_by(2)
+        .map(|i| u32::from_str_radix(&surface[i..i + 2], 16).unwrap_or(0))
+        .zip([299, 587, 114])
+        .map(|(c, w)| c * w)
+        .sum::<u32>();
+    let light = luma > 128_000;
+    // Fallbacks are (dark, light) so a missing role never pairs light text with a light surface.
+    let mut get = |names: &[&str], dark: &str, bright: &str| {
+        let color = find(names);
+        used |= color.is_some();
+        color.unwrap_or_else(|| (if light { bright } else { dark }).to_owned())
+    };
+    let on_primary = get(
+        &["accent_fg_color", "theme_selected_fg_color"],
+        "#ffffff",
+        "#ffffff",
+    );
+    let outline = get(&["borders", "unfocused_borders"], "#79747e", "#79747e");
+    let accent = get(
+        &["accent_color"],
+        DEFAULT_SOURCE_COLOR,
+        DEFAULT_SOURCE_COLOR,
+    );
+    let palette = Palette {
+        source: "gtk-theme".to_owned(),
+        mode: if light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        },
+        primary: get(
+            &["accent_color", "theme_selected_bg_color"],
+            DEFAULT_SOURCE_COLOR,
+            DEFAULT_SOURCE_COLOR,
+        ),
+        on_primary: on_primary.clone(),
+        primary_container: get(
+            &["accent_bg_color", "accent_color"],
+            DEFAULT_SOURCE_COLOR,
+            DEFAULT_SOURCE_COLOR,
+        ),
+        on_primary_container: on_primary,
+        secondary: accent.clone(),
+        tertiary: accent,
+        surface,
+        surface_container_low: get(&["view_bg_color", "theme_base_color"], "#1d1b20", "#f7f2fa"),
+        surface_container: get(
+            &["headerbar_bg_color", "window_bg_color"],
+            "#211f26",
+            "#f3edf7",
+        ),
+        surface_container_high: get(
+            &["popover_bg_color", "headerbar_bg_color"],
+            "#2b2930",
+            "#ece6f0",
+        ),
+        on_surface: get(&["window_fg_color", "theme_fg_color"], "#e6e0e9", "#1d1b20"),
+        on_surface_variant: get(
+            &["insensitive_fg_color", "view_fg_color"],
+            "#cac4d0",
+            "#49454f",
+        ),
+        outline: outline.clone(),
+        outline_variant: outline,
+        error: get(&["error_color"], "#ffb4ab", "#b3261e"),
+    };
+    used.then_some(palette)
 }
 
 fn resolve_alias(raw: &HashMap<String, String>, name: &str, depth: u8) -> Option<String> {
-    const MAX_ALIAS_DEPTH: u8 = 8;
-    if depth > MAX_ALIAS_DEPTH {
+    if depth > 8 {
         return None;
     }
     let value = raw.get(name)?;
@@ -235,72 +187,22 @@ fn resolve_alias(raw: &HashMap<String, String>, name: &str, depth: u8) -> Option
 }
 
 fn normalize_hex(value: &str) -> Option<String> {
-    let value = value.trim();
-    if !value.starts_with('#') || !value[1..].chars().all(|ch| ch.is_ascii_hexdigit()) {
+    let digits = value.trim().strip_prefix('#')?;
+    if !digits.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return None;
     }
-    match value.len() {
-        7 => Some(value.to_ascii_lowercase()),
-        4 => {
-            let mut expanded = String::with_capacity(7);
-            expanded.push('#');
-            for ch in value[1..].chars() {
-                expanded.push(ch);
-                expanded.push(ch);
-            }
-            Some(expanded.to_ascii_lowercase())
-        }
+    match digits.len() {
+        6 => Some(format!("#{}", digits.to_ascii_lowercase())),
+        3 => Some(format!(
+            "#{}",
+            digits
+                .chars()
+                .flat_map(|c| [c, c])
+                .collect::<String>()
+                .to_ascii_lowercase()
+        )),
         _ => None,
     }
-}
-
-/// Excludes reads and metadata changes to prevent palette regeneration from
-/// triggering itself by reading the watched stylesheet.
-fn changes_content(kind: EventKind) -> bool {
-    match kind {
-        EventKind::Access(_) | EventKind::Other => false,
-        EventKind::Modify(ModifyKind::Metadata(_)) => false,
-        // `Any` is what a backend reports when it cannot classify an event;
-        // treat it as a possible write rather than miss a real palette change.
-        EventKind::Any | EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => true,
-    }
-}
-
-/// Watches the GTK stylesheet's parent directory so atomic replacements are
-/// detected as well as in-place writes. Signals possible palette changes.
-pub fn watch_gtk_css(sender: Sender<()>) -> Option<thread::JoinHandle<()>> {
-    let path = gtk_user_css_path().ok()?;
-    let watch_dir = path.parent()?.to_path_buf();
-    Some(thread::spawn(move || {
-        if let Err(error) = fs::create_dir_all(&watch_dir) {
-            warn!("failed to create {}: {error}", watch_dir.display());
-            return;
-        }
-        let target = path.clone();
-        let mut watcher = match notify::recommended_watcher(move |event: notify::Result<Event>| {
-            let Ok(event) = event else {
-                return;
-            };
-            if changes_content(event.kind) && event.paths.iter().any(|changed| changed == &target) {
-                let _ = sender.send_blocking(());
-            }
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                warn!("failed to start a watcher for {}: {error}", path.display());
-                return;
-            }
-        };
-        if let Err(error) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
-            warn!("failed to watch {}: {error}", watch_dir.display());
-            return;
-        }
-        // Keep the watcher (and this thread) alive for the process lifetime;
-        // nothing ever unparks it.
-        loop {
-            thread::park();
-        }
-    }))
 }
 
 pub fn load_override() -> Result<Option<ThemeOverride>> {
@@ -410,8 +312,31 @@ fn source_color(source: &ThemeSource) -> Result<Argb> {
             .with_context(|| format!("invalid source color `{value}`")),
         ThemeSource::Image { path } => {
             let path = expand_home(path.clone());
-            let mut image = ImageReader::open(&path)
-                .with_context(|| format!("failed to read theme image {}", path.display()))?;
+            let read_error = || format!("failed to read theme image {}", path.display());
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .with_context(read_error)?;
+            let metadata = file.metadata().with_context(read_error)?;
+            anyhow::ensure!(
+                metadata.is_file() && metadata.len() <= 256 * 1024 * 1024,
+                "{}: expected a regular image file of at most 256 MiB",
+                read_error()
+            );
+            let mut reader = image::ImageReader::new(std::io::BufReader::new(file));
+            if let Ok(format) = image::ImageFormat::from_path(&path) {
+                reader.set_format(format);
+            }
+            let mut reader = reader.with_guessed_format().with_context(read_error)?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            reader.limits(limits);
+            // material-colors' reader panics on decode errors, even in release.
+            let decoded = reader.decode().with_context(read_error)?;
+            let mut image = material_colors::image::Image::new(decoded.into_rgba8());
             image.resize(128, 128, FilterType::Lanczos3);
             Ok(ImageReader::extract_color(&image))
         }
@@ -489,6 +414,15 @@ mod tests {
     }
 
     #[test]
+    fn light_gtk_css_without_foreground_gets_dark_text() {
+        let p = gtk_palette_from_css("@define-color window_bg_color #fafafa;").unwrap();
+        assert_eq!(p.mode, ThemeMode::Light);
+        assert_eq!(p.on_surface, "#1d1b20");
+        let d = gtk_palette_from_css("@define-color window_bg_color #101010;").unwrap();
+        assert_eq!(d.on_surface, "#e6e0e9");
+    }
+
+    #[test]
     fn generates_expected_material_roles() {
         let palette = generate(&ThemeConfig::default()).unwrap();
         assert!(palette.primary.starts_with('#'));
@@ -497,103 +431,44 @@ mod tests {
     }
 
     #[test]
+    fn gtk_css_maps_a_matugen_palette_and_rejects_unusable_files() {
+        let css = "/* matugen */\n@define-color accent_color #FFB59A;\n@define-color accent_bg_color @accent_color;\n@define-color window_bg_color #1A110E; @define-color window_fg_color #F1DFD9;\nbutton { color: blue; }";
+        let palette = gtk_palette_from_css(css).unwrap();
+        assert_eq!(palette.primary, "#ffb59a");
+        assert_eq!(palette.primary_container, "#ffb59a");
+        assert_eq!(palette.surface, "#1a110e");
+        assert_eq!(palette.on_surface, "#f1dfd9");
+        assert_eq!(palette.mode, ThemeMode::Dark);
+        let light = gtk_palette_from_css("@define-color window_bg_color #fff;").unwrap();
+        assert_eq!(light.mode, ThemeMode::Light);
+        assert!(gtk_palette_from_css("button { opacity: 0.5; }").is_none());
+        assert!(gtk_palette_from_css("@define-color a @b; @define-color b @a;").is_none());
+    }
+
+    #[test]
     fn formats_argb_as_css_rgb() {
         assert_eq!(hex(Argb::new(255, 10, 132, 255)), "#0a84ff");
     }
 
     #[test]
-    fn reading_the_watched_file_is_not_a_content_change() {
-        use notify::event::{AccessKind, AccessMode, DataChange, MetadataKind, ModifyKind};
-
-        // The regeneration this watcher drives reads gtk.css, so treating a
-        // read as a change makes the watcher retrigger itself forever.
-        assert!(!changes_content(EventKind::Access(AccessKind::Open(
-            AccessMode::Read
-        ))));
-        assert!(!changes_content(EventKind::Access(AccessKind::Read)));
-        assert!(!changes_content(EventKind::Access(AccessKind::Close(
-            AccessMode::Read
-        ))));
-        assert!(!changes_content(EventKind::Modify(ModifyKind::Metadata(
-            MetadataKind::AccessTime
-        ))));
-
-        // Real rewrites, including the temp-file-then-rename tools normally
-        // use, still have to get through.
-        assert!(changes_content(EventKind::Modify(ModifyKind::Data(
-            DataChange::Content
-        ))));
-        assert!(changes_content(EventKind::Modify(ModifyKind::Name(
-            notify::event::RenameMode::To
-        ))));
-        assert!(changes_content(EventKind::Create(
-            notify::event::CreateKind::File
-        )));
-        assert!(changes_content(EventKind::Remove(
-            notify::event::RemoveKind::File
-        )));
-        assert!(changes_content(EventKind::Any));
-    }
-
-    #[test]
-    fn parses_define_color_statements_across_lines_and_semicolons() {
-        let css = "\
-@define-color accent_color #d9b9ff;
-@define-color window_bg_color #16111b; @define-color window_fg_color #e9dfee;
-";
-        let colors = parse_named_colors(css);
+    fn image_source_reports_decode_errors_and_preserves_extracted_color() {
+        let (fd, path) = glib::file_open_tmp(Some("mithshell-theme-XXXXXX")).unwrap();
+        let mut file = fs::File::from(fd);
+        let source = ThemeSource::Image { path: path.clone() };
+        // PPM without an extension tests content-based format detection.
+        file.write_all(b"P6\n1 1\n255\n\x10\x98\x44").unwrap();
+        assert_eq!(hex(source_color(&source).unwrap()), "#109844");
+        for invalid in [
+            &b"\x89PNG\r\n\x1a\ntruncated"[..],
+            &b"P6\n8193 1\n255\n"[..],
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(source_color(&source).is_err());
+        }
+        fs::remove_file(&path).unwrap();
         assert_eq!(
-            colors.get("accent_color").map(String::as_str),
-            Some("#d9b9ff")
+            source_color(&source).unwrap_err().to_string(),
+            format!("failed to read theme image {}", path.display())
         );
-        assert_eq!(
-            colors.get("window_bg_color").map(String::as_str),
-            Some("#16111b")
-        );
-        assert_eq!(
-            colors.get("window_fg_color").map(String::as_str),
-            Some("#e9dfee")
-        );
-    }
-
-    #[test]
-    fn resolves_simple_aliases() {
-        let css = "\
-@define-color accent_bg_color #d9b9ff;
-@define-color theme_selected_bg_color @accent_bg_color;
-";
-        let colors = parse_named_colors(css);
-        assert_eq!(
-            colors.get("theme_selected_bg_color").map(String::as_str),
-            Some("#d9b9ff")
-        );
-    }
-
-    #[test]
-    fn normalize_hex_rejects_functional_values() {
-        // parse_named_colors only resolves plain hex/alias forms; functions
-        // like alpha() are still stored as their literal text, but
-        // normalize_hex (used at lookup time) rejects them so the caller's
-        // fallback chain takes over instead of a garbage color.
-        assert_eq!(normalize_hex("alpha(@accent_bg_color, 0.5)"), None);
-    }
-
-    #[test]
-    fn ignores_alias_cycles_instead_of_recursing_forever() {
-        let css = "\
-@define-color a @b;
-@define-color b @a;
-";
-        let colors = parse_named_colors(css);
-        assert_eq!(colors.get("a"), None);
-        assert_eq!(colors.get("b"), None);
-    }
-
-    #[test]
-    fn normalizes_short_and_long_hex_forms() {
-        assert_eq!(normalize_hex("#ABC"), Some("#aabbcc".to_owned()));
-        assert_eq!(normalize_hex("#D9B9FF"), Some("#d9b9ff".to_owned()));
-        assert_eq!(normalize_hex("rgba(1, 2, 3, 0.5)"), None);
-        assert_eq!(normalize_hex("#zzzzzz"), None);
     }
 }
