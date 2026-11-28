@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -106,6 +106,64 @@ pub enum TarragonCommand {
     Select(TarragonSelection),
     Status,
     Reload,
+    #[cfg(feature = "gpui-shell")]
+    ScopedAction(ActionPermit, Box<TarragonCommand>),
+}
+
+#[cfg(feature = "gpui-shell")]
+#[derive(Default)]
+pub(crate) struct ActionGate(std::sync::Mutex<(u64, bool)>);
+
+#[cfg(feature = "gpui-shell")]
+impl ActionGate {
+    pub(crate) fn set_locked(&self, locked: bool) {
+        let mut state = self.0.lock().unwrap();
+        if state.1 != locked {
+            state.0 = state
+                .0
+                .checked_add(1)
+                .expect("shell action generation exhausted");
+            state.1 = locked;
+        }
+    }
+
+    pub(crate) fn scope(self: &Arc<Self>, command: TarragonCommand) -> TarragonCommand {
+        TarragonCommand::ScopedAction(self.permit(), Box::new(command))
+    }
+
+    pub(crate) fn permit(self: &Arc<Self>) -> ActionPermit {
+        let generation = self.0.lock().unwrap().0;
+        ActionPermit(self.clone(), generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_for_test() -> ActionPermit {
+        Arc::new(Self::default()).permit()
+    }
+}
+
+#[cfg(feature = "gpui-shell")]
+#[derive(Clone)]
+pub struct ActionPermit(Arc<ActionGate>, u64);
+
+#[cfg(feature = "gpui-shell")]
+impl std::fmt::Debug for ActionPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ActionPermit")
+    }
+}
+
+#[cfg(feature = "gpui-shell")]
+impl ActionPermit {
+    /// Claim a local dispatch step. Never hold the gate across a service call.
+    pub(crate) fn is_current(&self) -> bool {
+        self.if_current(|| ()).is_some()
+    }
+
+    pub(crate) fn if_current<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        let state = self.0.0.lock().unwrap();
+        (*state == (self.1, false)).then(effect)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +171,8 @@ pub struct SearchInput {
     pub id: u64,
     pub text: String,
     pub destination: Option<Destination>,
+    #[cfg(feature = "gpui-shell")]
+    pub(crate) permit: Option<ActionPermit>,
 }
 
 impl SearchInput {
@@ -122,7 +182,21 @@ impl SearchInput {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             text,
             destination: None,
+            #[cfg(feature = "gpui-shell")]
+            permit: None,
         }
+    }
+
+    fn can_replay(&self) -> bool {
+        #[cfg(feature = "gpui-shell")]
+        if self
+            .permit
+            .as_ref()
+            .is_some_and(|permit| !permit.is_current())
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -141,6 +215,9 @@ impl SearchChange {
                 None
             }
             Self::Submit(input) => {
+                if !input.can_replay() {
+                    return None;
+                }
                 let id = input.id;
                 Some(current.entry(id).or_insert(input))
             }
@@ -410,22 +487,30 @@ impl Session {
         }
     }
 
-    async fn query(&mut self, transport: &mut Transport, input: &SearchInput) -> Result<()> {
-        transport
-            .send(Request::Query {
-                client_id: CLIENT_ID,
-                text: &input.text,
-                plugin: input.destination.as_ref().map(|d| d.plugin.as_str()),
-                context: input
-                    .destination
-                    .as_ref()
-                    .and_then(|d| d.context.as_deref()),
-                ui_features: &["navigation", "action_offers"],
-            })
-            .await?;
+    async fn query(&mut self, transport: &mut Transport, input: &SearchInput) -> Result<bool> {
+        let request = Request::Query {
+            client_id: CLIENT_ID,
+            text: &input.text,
+            plugin: input.destination.as_ref().map(|d| d.plugin.as_str()),
+            context: input
+                .destination
+                .as_ref()
+                .and_then(|d| d.context.as_deref()),
+            ui_features: &["navigation", "action_offers"],
+        };
+        #[cfg(feature = "gpui-shell")]
+        if let Some(permit) = &input.permit {
+            if !transport.send_action(request, permit).await? {
+                return Ok(false);
+            }
+        } else {
+            transport.send(request).await?;
+        }
+        #[cfg(not(feature = "gpui-shell"))]
+        transport.send(request).await?;
         self.awaiting_ack.push_back(input.id);
         crate::latency::mark_write();
-        Ok(())
+        Ok(true)
     }
 
     /// Returns true only if this command produced input on the wire.
@@ -437,6 +522,11 @@ impl Session {
         events: &Sender<TarragonEvent>,
     ) -> Result<bool> {
         let write_deadline = Instant::now() + IO_TIMEOUT;
+        #[cfg(feature = "gpui-shell")]
+        let (command, permit) = match command {
+            TarragonCommand::ScopedAction(permit, command) => (*command, Some(permit)),
+            command => (command, None),
+        };
         let request = match command {
             TarragonCommand::Search(change) => {
                 if let SearchChange::Forget(id) = change {
@@ -459,8 +549,12 @@ impl Session {
                 let Some(input) = change.apply(current) else {
                     return Ok(false);
                 };
-                timeout_at(write_deadline, self.query(transport, input)).await??;
-                return Ok(true);
+                let id = input.id;
+                let sent = timeout_at(write_deadline, self.query(transport, input)).await??;
+                if !sent {
+                    current.remove(&id);
+                }
+                return Ok(sent);
             }
             TarragonCommand::Select(ref selection) => {
                 if self.pending_selection.is_some() {
@@ -491,7 +585,20 @@ impl Session {
             TarragonCommand::Reload => Request::Reload {
                 client_id: CLIENT_ID,
             },
+            #[cfg(feature = "gpui-shell")]
+            TarragonCommand::ScopedAction(..) => return Ok(false),
         };
+        #[cfg(feature = "gpui-shell")]
+        if let Some(permit) = permit {
+            if timeout_at(write_deadline, transport.send_action(request, &permit)).await?? {
+                return Ok(true);
+            }
+            if let TarragonCommand::Select(selection) = command {
+                self.pending_selection = None;
+                selection_failure(events, selection.owner, "Action cancelled by session lock");
+            }
+            return Ok(false);
+        }
         timeout_at(write_deadline, transport.send(request)).await??;
         Ok(true)
     }
@@ -509,6 +616,54 @@ fn selection_failure(events: &Sender<TarragonEvent>, owner: u64, message: &str) 
 pub fn start_listener(
     event_sender: Sender<TarragonEvent>,
 ) -> (Sender<TarragonCommand>, thread::JoinHandle<()>) {
+    spawn_listener(event_sender, Arc::default())
+}
+
+#[cfg(feature = "gpui-shell")]
+pub(crate) struct Listener {
+    pub(crate) sender: Sender<TarragonCommand>,
+    worker: thread::JoinHandle<()>,
+    deadline: Arc<OnceLock<Instant>>,
+}
+
+#[cfg(feature = "gpui-shell")]
+impl Listener {
+    pub(crate) fn start(events: Sender<TarragonEvent>) -> Self {
+        let deadline = Arc::default();
+        let (sender, worker) = spawn_listener(events, Arc::clone(&deadline));
+        Self {
+            sender,
+            worker,
+            deadline,
+        }
+    }
+
+    pub(crate) fn begin_shutdown(&self) -> Instant {
+        let deadline = *self.deadline.get_or_init(|| Instant::now() + IO_TIMEOUT);
+        self.sender.close();
+        deadline
+    }
+
+    pub(crate) fn shutdown(self) {
+        let deadline = self.begin_shutdown();
+        // Join on a separate thread: even runtime or thread-local teardown must fit the budget.
+        let (done, joined) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(self.sender);
+            let _ = done.send(self.worker.join());
+        });
+        match joined.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => log::warn!("TarraGon worker panicked during shutdown"),
+            Err(_) => log::warn!("TarraGon shutdown deadline expired"),
+        }
+    }
+}
+
+fn spawn_listener(
+    event_sender: Sender<TarragonEvent>,
+    deadline: Arc<OnceLock<Instant>>,
+) -> (Sender<TarragonCommand>, thread::JoinHandle<()>) {
     let (command_sender, command_receiver) = async_channel::unbounded();
     let handle = thread::spawn(move || {
         let mut current = HashMap::new();
@@ -524,8 +679,9 @@ pub fn start_listener(
                 &command_receiver,
                 &event_sender,
                 &mut current,
-                retry,
+                open_transport(retry),
                 &mut last_error,
+                &deadline,
             ));
             match outcome {
                 Ok(()) => break,
@@ -546,23 +702,28 @@ pub fn start_listener(
     (command_sender, handle)
 }
 
+async fn open_transport(retry: bool) -> Result<Transport> {
+    if retry {
+        sleep(RETRY_DELAY).await;
+    }
+    timeout(IO_TIMEOUT, Transport::open())
+        .await
+        .context("session handshake timed out")?
+}
+
 async fn run(
     commands: &Receiver<TarragonCommand>,
     events: &Sender<TarragonEvent>,
     current: &mut HashMap<u64, SearchInput>,
-    retry: bool,
+    open: impl Future<Output = Result<Transport>>,
     last_error: &mut Option<String>,
+    shutdown: &OnceLock<Instant>,
 ) -> Result<()> {
-    let open = async {
-        if retry {
-            sleep(RETRY_DELAY).await;
-        }
-        timeout(IO_TIMEOUT, Transport::open())
-            .await
-            .context("session handshake timed out")?
-    };
     tokio::pin!(open);
     let mut transport = loop {
+        if shutdown.get().is_some() {
+            return Ok(());
+        }
         tokio::select! {
             biased;
             cmd = commands.recv() => match cmd {
@@ -577,16 +738,31 @@ async fn run(
 
     let mut session = Session::default();
     *last_error = None;
-    let result = run_session(&mut transport, &mut session, commands, events, current).await;
-    session.disconnected(events);
-    // Opening another plugin is not consent to replay it after losing its session.
-    current.retain(|_, input| {
-        input
-            .destination
-            .as_ref()
-            .is_none_or(|d| d.issuer == d.plugin)
-    });
-    transport.close().await;
+    let result = run_session(
+        &mut transport,
+        &mut session,
+        commands,
+        events,
+        current,
+        shutdown,
+    )
+    .await;
+    if shutdown.get().is_none() {
+        session.disconnected(events);
+        // Opening another plugin is not consent to replay it after losing its session.
+        current.retain(|_, input| {
+            input.can_replay()
+                && input
+                    .destination
+                    .as_ref()
+                    .is_none_or(|d| d.issuer == d.plugin)
+        });
+    }
+    let deadline = shutdown
+        .get()
+        .copied()
+        .unwrap_or_else(|| Instant::now() + IO_TIMEOUT);
+    transport.close(deadline).await;
     result
 }
 
@@ -596,6 +772,7 @@ async fn run_session(
     commands: &Receiver<TarragonCommand>,
     events: &Sender<TarragonEvent>,
     current: &mut HashMap<u64, SearchInput>,
+    shutdown: &OnceLock<Instant>,
 ) -> Result<()> {
     timeout(
         IO_TIMEOUT,
@@ -604,7 +781,11 @@ async fn run_session(
         }),
     )
     .await??;
+    current.retain(|_, input| input.can_replay());
     for input in current.values() {
+        if shutdown.get().is_some() {
+            return Ok(());
+        }
         timeout(IO_TIMEOUT, session.query(transport, input)).await??;
     }
     let _ = events.try_send(TarragonEvent::Connection {
@@ -613,17 +794,19 @@ async fn run_session(
     });
     let idle = Duration::from_secs(30);
     let mut keepalive = Instant::now() + idle;
-    loop {
+    while shutdown.get().is_none() {
         let selection_deadline = session.pending_selection.map(|(_, deadline)| deadline);
         // Race the entire turn so unrelated traffic (including blocked writes) can't extend it.
         let turn = async {
             tokio::select! {
-                cmd = commands.recv() => {
-                    let Ok(cmd) = cmd else { return Ok(false); };
-                    if session.command(cmd, transport, current, events).await? {
-                        keepalive = Instant::now() + idle;
+                cmd = commands.recv() => match cmd {
+                    Ok(cmd) if shutdown.get().is_none() => {
+                        if session.command(cmd, transport, current, events).await? {
+                            keepalive = Instant::now() + idle;
+                        }
                     }
-                }
+                    _ => return Ok(false),
+                },
                 data = transport.receive() => {
                     if let Some(closed) = handle_message(&data?, session, current, events) {
                         timeout(IO_TIMEOUT, transport.send(Request::End { query_id: &closed })).await??;
@@ -649,6 +832,7 @@ async fn run_session(
             }
         }
     }
+    Ok(())
 }
 
 fn handle_message(
@@ -804,6 +988,210 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "gpui-shell")]
+    fn scoped_query(gate: &Arc<ActionGate>, text: &str) -> SearchInput {
+        SearchInput {
+            permit: Some(gate.permit()),
+            ..SearchInput::new(text.into())
+        }
+    }
+
+    #[cfg(feature = "gpui-shell")]
+    #[tokio::test]
+    async fn query_waiting_for_its_first_unix_write_is_retired_by_lock() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        let (mut transport, mut peer) = unix_pair();
+        let Transport::Unix { writer, .. } = &mut transport else {
+            unreachable!()
+        };
+        writer.writable().await.unwrap();
+        let padding = [b' '; 4096];
+        let mut filled = 0;
+        loop {
+            match writer.try_write(&padding) {
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert!(filled > 0);
+        let gate = Arc::new(ActionGate::default());
+        let stale = scoped_query(&gate, "synthetic withheld query");
+        let mut session = Session::default();
+        {
+            let mut blocked = std::pin::pin!(session.query(&mut transport, &stale));
+            assert!(futures_util::poll!(&mut blocked).is_pending());
+            gate.set_locked(true);
+            gate.set_locked(false);
+            let mut received = vec![0; filled];
+            peer.read_exact(&mut received).await.unwrap();
+            assert!(received.iter().all(|byte| *byte == b' '));
+            assert!(!blocked.await.unwrap());
+        }
+        let fresh = scoped_query(&gate, "fresh 🙂e\u{301}");
+        assert!(session.query(&mut transport, &fresh).await.unwrap());
+        let mut lines = BufReader::new(peer).lines();
+        let line = timeout(IO_TIMEOUT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let query: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(query["text"], fresh.text);
+        assert_eq!(session.awaiting_ack, [fresh.id]);
+    }
+
+    #[cfg(feature = "gpui-shell")]
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_replays_only_live_queries_and_still_cleans_up_while_locked() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let gate = Arc::new(ActionGate::default());
+        let stale = scoped_query(&gate, "synthetic offline query");
+        let queued = scoped_query(&gate, "synthetic still queued");
+        let (commands, receiver) = async_channel::unbounded();
+        let (events, received) = async_channel::unbounded();
+        let (transport, peer) = unix_pair();
+        let (read, mut write) = peer.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let (open, pending) = tokio::sync::oneshot::channel();
+        let mut current = HashMap::new();
+        let mut last_error = None;
+        let shutdown = OnceLock::new();
+        {
+            let mut worker = std::pin::pin!(run(
+                &receiver,
+                &events,
+                &mut current,
+                async { Ok(pending.await.unwrap()) },
+                &mut last_error,
+                &shutdown,
+            ));
+            commands
+                .try_send(TarragonCommand::Search(SearchChange::Submit(stale)))
+                .unwrap();
+            assert!(futures_util::poll!(&mut worker).is_pending());
+            commands
+                .try_send(TarragonCommand::Search(SearchChange::Submit(queued)))
+                .unwrap();
+            gate.set_locked(true);
+            gate.set_locked(false);
+            let forgotten = scoped_query(&gate, "synthetic already forgotten");
+            let fresh = scoped_query(&gate, "fresh café 🙂");
+            for input in [forgotten.clone(), fresh.clone()] {
+                commands
+                    .try_send(TarragonCommand::Search(SearchChange::Submit(input)))
+                    .unwrap();
+            }
+            commands
+                .try_send(TarragonCommand::Search(SearchChange::Forget(forgotten.id)))
+                .unwrap();
+            assert!(open.send(transport).is_ok());
+            let (outcome, ()) = tokio::join!(worker, async {
+                let expected = |line: String, kind: &str| {
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["type"], kind);
+                    request
+                };
+                expected(lines.next_line().await.unwrap().unwrap(), "status");
+                let query = expected(lines.next_line().await.unwrap().unwrap(), "query");
+                assert_eq!(query["text"], fresh.text);
+                assert!(matches!(
+                    received.recv().await.unwrap(),
+                    TarragonEvent::Connection {
+                        connected: true,
+                        ..
+                    }
+                ));
+
+                gate.set_locked(true);
+                commands
+                    .try_send(TarragonCommand::Search(SearchChange::Forget(fresh.id)))
+                    .unwrap();
+                write
+                    .write_all(b"{\"type\":\"ack\",\"query_id\":\"fresh\"}\n")
+                    .await
+                    .unwrap();
+                let end = expected(lines.next_line().await.unwrap().unwrap(), "end");
+                assert_eq!(end["query_id"], "fresh");
+                commands.close();
+                expected(lines.next_line().await.unwrap().unwrap(), "detach");
+            });
+            outcome.unwrap();
+        }
+        assert!(current.is_empty());
+    }
+
+    #[cfg(feature = "gpui-shell")]
+    #[tokio::test]
+    async fn lock_retires_unsent_actions_even_after_the_gate_reopens() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (mut transport, peer) = unix_pair();
+        let mut wire = BufReader::new(peer).lines();
+        let gate = Arc::new(ActionGate::default());
+        let mut session = Session::default();
+        let mut queries = HashMap::new();
+        let (events, received) = async_channel::unbounded();
+        let on_wire = gate.scope(selection(1));
+        let stale_select = gate.scope(selection(2));
+        let stale_reload = gate.scope(TarragonCommand::Reload);
+        assert!(
+            session
+                .command(on_wire, &mut transport, &mut queries, &events)
+                .await
+                .unwrap()
+        );
+        gate.set_locked(true);
+        assert!(
+            wire.next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("\"request_id\":\"1\"")
+        );
+        session.pending_selection = None;
+        assert!(
+            !session
+                .command(stale_reload, &mut transport, &mut queries, &events)
+                .await
+                .unwrap()
+        );
+        gate.set_locked(false);
+        assert!(
+            !session
+                .command(stale_select, &mut transport, &mut queries, &events)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            TarragonEvent::Selection {
+                owner: 2,
+                success: false,
+                ..
+            }
+        ));
+        assert!(
+            session
+                .command(
+                    gate.scope(selection(3)),
+                    &mut transport,
+                    &mut queries,
+                    &events
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            wire.next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("\"request_id\":\"3\"")
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn live_queries_and_a_slow_offer_share_one_session() {
         use serde_json::{Value, json};
@@ -830,13 +1218,15 @@ mod tests {
         }
         let mut current = HashMap::new();
         let mut session = Session::default();
+        let shutdown = OnceLock::new();
         let (result, ()) = tokio::join!(
             run_session(
                 &mut transport,
                 &mut session,
                 &receiver,
                 &events,
-                &mut current
+                &mut current,
+                &shutdown
             ),
             async {
                 for (kind, input) in [
@@ -970,9 +1360,16 @@ mod tests {
         let (events, responses) = async_channel::unbounded();
         commands.try_send(selection(7)).unwrap();
         commands.close();
-        run(&receiver, &events, &mut HashMap::new(), true, &mut None)
-            .await
-            .unwrap();
+        run(
+            &receiver,
+            &events,
+            &mut HashMap::new(),
+            std::future::pending(),
+            &mut None,
+            &OnceLock::new(),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             responses.try_recv().unwrap(),
             TarragonEvent::Selection {
@@ -1015,6 +1412,7 @@ mod tests {
         let (events, responses) = async_channel::unbounded();
         let mut session = Session::default();
         let mut current = HashMap::new();
+        let shutdown = OnceLock::new();
         commands.try_send(selection(11)).unwrap();
 
         let (result, ()) = tokio::join!(
@@ -1023,7 +1421,8 @@ mod tests {
                 &mut session,
                 &receiver,
                 &events,
-                &mut current
+                &mut current,
+                &shutdown
             ),
             async {
                 for kind in ["status", "select"] {
@@ -1073,7 +1472,7 @@ mod tests {
         ));
         assert!(responses.try_recv().is_err());
 
-        transport.close().await;
+        transport.close(Instant::now() + IO_TIMEOUT).await;
         let line = lines.next_line().await.unwrap().unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
