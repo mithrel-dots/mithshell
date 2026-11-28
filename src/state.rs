@@ -38,6 +38,9 @@ pub struct HyprlandMonitor {
     pub active_workspace: WorkspaceRef,
     #[serde(rename = "specialWorkspace", default)]
     pub special_workspace: WorkspaceRef,
+    /// Logical insets reported by Hyprland: left, top, right, bottom.
+    #[serde(default, skip_serializing)]
+    pub reserved: [i32; 4],
     #[serde(default, skip_deserializing)]
     pub fullscreen: bool,
 }
@@ -153,6 +156,15 @@ pub struct MediaState {
 }
 
 impl MediaState {
+    /// Browsing a player must not replace discovery's playing-first source.
+    pub(crate) fn player_for_service(&self, selected: Option<&str>) -> Option<&MediaPlayer> {
+        let by_service = |service: &str| self.players.iter().find(|p| p.service == service);
+        selected
+            .and_then(by_service)
+            .or_else(|| by_service(&self.service))
+            .or_else(|| self.players.first())
+    }
+
     pub(crate) fn from_player(active: MediaPlayer, players: Vec<MediaPlayer>) -> Self {
         Self {
             player: active.player,
@@ -413,12 +425,10 @@ impl NotificationTimeout {
 /// A `org.kde.StatusNotifierItem` tray icon, as tracked by `tray::start_listener`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrayItem {
-    /// Stable UI identity (`service` D-Bus name + object path joined), used
-    /// to key widgets/popovers across snapshots and to route click actions
-    /// back to the right item.
+    /// Stable placement key: the registered D-Bus name plus the object path.
     pub key: String,
-    /// The item's D-Bus service (bus) name, addressed for `Activate`/
-    /// `Scroll`/... method calls.
+    /// The unique bus owner addressed for actions. Never send an old click
+    /// to a new process that acquired the same well-known registration name.
     pub service: String,
     /// The item's D-Bus object path, on `service`.
     pub object_path: String,
@@ -426,12 +436,22 @@ pub struct TrayItem {
     pub title: String,
     pub tooltip: Option<String>,
     pub icon: TrayIcon,
+    /// Normal artwork to try if the advertised attention icon cannot be loaded.
+    pub normal_icon: Option<TrayIcon>,
+    /// Changes when the peer signals new pixels, even at the same path.
+    pub icon_revision: u64,
     pub status: TrayStatus,
     pub item_is_menu: bool,
     /// Object path of a `com.canonical.dbusmenu` menu on `service`, when the
     /// item advertises one. Absent items fall back to the `ContextMenu`
     /// method on right click instead.
     pub menu_path: Option<String>,
+}
+
+impl TrayItem {
+    pub(crate) fn icon_choices(&self) -> impl Iterator<Item = &TrayIcon> {
+        std::iter::once(&self.icon).chain(&self.normal_icon)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,7 +465,7 @@ pub enum TrayStatus {
 /// than a `gdk::Texture`) so it can cross the thread boundary from the
 /// listener thread; the UI converts it to a paintable when applying a
 /// snapshot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TrayIcon {
     /// A themed icon name (`IconName`), resolved through the regular icon
     /// theme -- most well-behaved items report one of these.
@@ -453,13 +473,62 @@ pub enum TrayIcon {
     /// Raw pixel data (`IconPixmap`), for items that ship their own bitmap.
     /// `argb` is 32-bit ARGB, network (big-endian) byte order, i.e. each
     /// pixel is the four bytes `[A, R, G, B]`, per the `org.kde.StatusNotifierItem`
-    /// spec -- the largest reported size wins.
+    /// spec.
     Pixmap {
         width: i32,
         height: i32,
-        argb: Vec<u8>,
+        argb: std::sync::Arc<[u8]>,
+    },
+    /// SNI may supply an application-specific theme directory and multiple
+    /// bitmap sizes in addition to (or instead of) a resolvable name.
+    Sources {
+        name: String,
+        theme_path: Option<std::path::PathBuf>,
+        pixmaps: Vec<TrayPixmap>,
     },
     None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrayPixmap {
+    pub width: i32,
+    pub height: i32,
+    pub argb: std::sync::Arc<[u8]>,
+}
+
+impl TrayIcon {
+    pub(crate) fn name(&self) -> Option<&str> {
+        match self {
+            Self::Name(name) | Self::Sources { name, .. } if !name.is_empty() => Some(name),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(feature = "gpui-shell", test))]
+    pub(crate) fn theme_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Sources { theme_path, .. } => theme_path.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pixmap(&self, size: i32) -> Option<(i32, i32, &[u8])> {
+        match self {
+            Self::Pixmap {
+                width,
+                height,
+                argb,
+            } => Some((*width, *height, argb)),
+            Self::Sources { pixmaps, .. } => pixmaps
+                .iter()
+                .min_by_key(|p| {
+                    let side = p.width.max(p.height);
+                    (side < size, side.abs_diff(size))
+                })
+                .map(|p| (p.width, p.height, p.argb.as_ref())),
+            _ => None,
+        }
+    }
 }
 
 /// One entry of a `com.canonical.dbusmenu` layout, fetched on demand when a
@@ -471,9 +540,16 @@ pub struct TrayMenuItem {
     pub enabled: bool,
     pub visible: bool,
     pub separator: bool,
-    /// `Some(true/false)` for a checkmark/radio entry; `None` for a plain one.
-    pub checked: Option<bool>,
+    pub toggle: Option<TrayToggle>,
+    pub submenu: bool,
     pub children: Vec<TrayMenuItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayToggle {
+    pub radio: bool,
+    /// None is DBusMenu's indeterminate state (-1).
+    pub checked: Option<bool>,
 }
 
 /// A single desktop notification, as received through

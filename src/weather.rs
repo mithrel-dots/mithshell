@@ -57,7 +57,7 @@ pub fn start_poller(
     generation: u64,
     provider: WeatherProvider,
     city: Option<String>,
-    sender: Sender<(u64, WeatherState)>,
+    sender: Sender<(u64, Option<WeatherState>)>,
 ) -> Poller {
     start_poller_with(generation, provider, city, sender, WeatherProvider::fetch)
 }
@@ -66,7 +66,7 @@ fn start_poller_with(
     generation: u64,
     provider: WeatherProvider,
     city: Option<String>,
-    sender: Sender<(u64, WeatherState)>,
+    sender: Sender<(u64, Option<WeatherState>)>,
     fetch: impl Fn(WeatherProvider, Option<&str>) -> Result<WeatherState> + Send + 'static,
 ) -> Poller {
     let (commands, receiver) = mpsc::channel();
@@ -102,7 +102,7 @@ fn start_poller_with(
             }
             let sleep_for = match result {
                 Ok(state) => {
-                    if sender.send_blocking((*generation, state)).is_err() {
+                    if sender.send_blocking((*generation, Some(state))).is_err() {
                         return;
                     }
                     POLL_INTERVAL
@@ -112,6 +112,10 @@ fn start_poller_with(
                         "failed to fetch weather from {}: {error:#}",
                         provider.name()
                     );
+                    // `None` lets the UI replace "fetching" with "unavailable".
+                    if sender.send_blocking((*generation, None)).is_err() {
+                        return;
+                    }
                     RETRY_INTERVAL
                 }
             };
@@ -298,6 +302,16 @@ mod tests {
         exits
             .recv_timeout(timeout)
             .expect("drop must interrupt the interval wait");
+    }
+
+    #[test]
+    fn failed_fetch_is_reported_as_none() {
+        let (events, receiver) = async_channel::unbounded();
+        let _poller = start_poller_with(1, WeatherProvider::Wttr, None, events, |_, _| {
+            anyhow::bail!("offline")
+        });
+        let got = receiver.recv_blocking().unwrap();
+        assert_eq!((got.0, got.1.is_none()), (1, true));
     }
 
     #[test]

@@ -3,19 +3,21 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
+    sync::{Arc, Weak},
     thread,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use async_channel::Sender;
-use log::{debug, warn};
+use log::debug;
 
 use crate::state::{ActiveWindow, HyprlandClient, HyprlandMonitor, HyprlandSnapshot, Workspace};
 
 #[derive(Debug)]
 pub enum HyprlandUpdate {
-    Snapshot(HyprlandSnapshot),
+    /// Only the listener owns the strong reference, until refresh or disconnect.
+    Snapshot(HyprlandSnapshot, Weak<()>),
     Unavailable(String),
 }
 
@@ -61,9 +63,9 @@ pub fn start_listener(sender: Sender<HyprlandUpdate>) -> thread::JoinHandle<()> 
             let result = connect_events().and_then(|stream| {
                 run_events(
                     stream,
-                    || {
+                    |focus| {
                         let snapshot = snapshot().context("failed to refresh Hyprland snapshot")?;
-                        let _ = sender.send_blocking(HyprlandUpdate::Snapshot(snapshot));
+                        let _ = sender.send_blocking(HyprlandUpdate::Snapshot(snapshot, focus));
                         Ok(())
                     },
                     || sender.is_closed(),
@@ -72,21 +74,17 @@ pub fn start_listener(sender: Sender<HyprlandUpdate>) -> thread::JoinHandle<()> 
             if sender.is_closed() {
                 return;
             }
-            match result {
-                Ok(()) => {
-                    warn!("Hyprland event socket disconnected; reconnecting");
-                    thread::sleep(Duration::from_secs(1));
-                }
-                Err(error) => {
-                    if sender
-                        .send_blocking(HyprlandUpdate::Unavailable(format!("{error:#}")))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    thread::sleep(Duration::from_secs(2));
-                }
+            let (reason, delay) = match result {
+                Ok(()) => ("Hyprland event socket disconnected".into(), 1),
+                Err(error) => (format!("{error:#}"), 2),
+            };
+            if sender
+                .send_blocking(HyprlandUpdate::Unavailable(reason))
+                .is_err()
+            {
+                return;
             }
+            thread::sleep(Duration::from_secs(delay));
         }
     })
 }
@@ -103,7 +101,7 @@ const MAX_BURST_EVENTS: usize = 256;
 
 fn run_events(
     stream: UnixStream,
-    mut refresh: impl FnMut() -> Result<()>,
+    mut refresh: impl FnMut(Weak<()>) -> Result<()>,
     closed: impl Fn() -> bool,
 ) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -113,7 +111,8 @@ fn run_events(
     if closed() {
         return Ok(());
     }
-    refresh()?;
+    let mut focus = Arc::new(());
+    refresh(Arc::downgrade(&focus))?;
     while !closed() {
         match events.read_until(b'\n', &mut line) {
             Ok(0) => return Ok(()),
@@ -134,10 +133,17 @@ fn run_events(
         }
         line.clear();
 
+        // Revoke focus before a possibly blocked refresh, even for queued UI updates.
+        focus = Arc::new(());
         events.get_ref().set_nonblocking(true)?;
         let pending = drain_pending_events(&mut events, &mut line);
-        // Publish even if the drain hit EOF. Events arriving during refresh stay queued.
-        refresh()?;
+        // Keep the final snapshot for workspace UI, but EOF cannot vouch for new popups.
+        let current = if matches!(pending, Ok(true)) {
+            Arc::downgrade(&focus)
+        } else {
+            Weak::new()
+        };
+        refresh(current)?;
         if !pending.context("failed to drain Hyprland events")? {
             return Ok(());
         }
@@ -164,22 +170,32 @@ fn drain_pending_events(
 }
 
 pub fn switch_workspace(monitor: &str, workspace: i64) -> Result<()> {
+    switch_workspace_if(monitor, workspace, &|| true)
+}
+
+pub(crate) fn switch_workspace_if(
+    monitor: &str,
+    workspace: i64,
+    allowed: &dyn Fn() -> bool,
+) -> Result<()> {
     dispatch(
         &format!("hl.dsp.focus({{ monitor = {} }})", lua_string(monitor)),
         &format!("focusmonitor {monitor}"),
+        allowed,
     )?;
     dispatch(
         &format!("hl.dsp.focus({{ workspace = '{workspace}' }})"),
         &format!("workspace {workspace}"),
+        allowed,
     )?;
     Ok(())
 }
 
-fn dispatch(lua: &str, legacy: &str) -> Result<()> {
-    if request(&format!("dispatch {lua}")).is_ok() {
+fn dispatch(lua: &str, legacy: &str, allowed: &dyn Fn() -> bool) -> Result<()> {
+    if request_if(&format!("dispatch {lua}"), allowed).is_ok() {
         return Ok(());
     }
-    request(&format!("dispatch {legacy}")).map(|_| ())
+    request_if(&format!("dispatch {legacy}"), allowed).map(|_| ())
 }
 
 fn lua_string(value: &str) -> String {
@@ -193,9 +209,19 @@ fn query_json<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
 }
 
 fn request(request: &str) -> Result<String> {
+    request_if(request, &|| true)?.context("Hyprland request cancelled")
+}
+
+fn request_if(request: &str, allowed: &dyn Fn() -> bool) -> Result<Option<String>> {
+    if !allowed() {
+        return Ok(None);
+    }
     let path = socket_path(".socket.sock")?;
     let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("failed to connect to {}", path.display()))?;
+    if !allowed() {
+        return Ok(None);
+    }
     stream
         .write_all(request.as_bytes())
         .with_context(|| format!("failed to write Hyprland request `{request}`"))?;
@@ -210,7 +236,7 @@ fn request(request: &str) -> Result<String> {
     if response.starts_with("error") {
         bail!("Hyprland rejected `{request}`: {response}");
     }
-    Ok(response)
+    Ok(Some(response))
 }
 
 fn socket_path(socket_name: &str) -> Result<PathBuf> {
@@ -238,6 +264,12 @@ fn refreshing_event(line: &[u8]) -> bool {
         b"movewindow>>",
         b"movewindowv2>>",
         b"fullscreen>>",
+        b"monitoradded>>",
+        b"monitoraddedv2>>",
+        b"monitorremoved>>",
+        b"monitorremovedv2>>",
+        b"openlayer>>",
+        b"closelayer>>",
         b"createworkspace>>",
         b"createworkspacev2>>",
         b"destroyworkspace>>",
@@ -260,6 +292,10 @@ mod tests {
         assert!(refreshing_event(b"activespecialv2>>-99,special:magic,DP-1"));
         assert!(refreshing_event(b"createworkspacev2>>3,3"));
         assert!(refreshing_event(b"fullscreen>>1"));
+        assert!(refreshing_event(b"monitoraddedv2>>2,DP-2,Example monitor"));
+        assert!(refreshing_event(b"monitorremoved>>DP-2"));
+        assert!(refreshing_event(b"openlayer>>waybar"));
+        assert!(refreshing_event(b"closelayer>>waybar"));
         assert!(!refreshing_event(b"mousemove>>300,200"));
     }
 
@@ -268,11 +304,15 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         let mut peer = Some(peer);
         let mut snapshots = 0;
+        let mut previous = Weak::new();
         let reads = Cell::new(0);
         run_events(
             stream,
-            || {
+            |focus| {
                 snapshots += 1;
+                assert_eq!(previous.strong_count(), 0);
+                assert_eq!(focus.strong_count(), usize::from(snapshots < 3));
+                previous = focus;
                 match snapshots {
                     1 => peer
                         .as_mut()
@@ -307,7 +347,7 @@ mod tests {
         let mut snapshots = 0;
         run_events(
             stream,
-            || {
+            |_| {
                 snapshots += 1;
                 Ok(())
             },
@@ -320,6 +360,7 @@ mod tests {
     #[test]
     fn detects_only_the_fullscreen_bit_on_visible_workspaces() {
         let monitor = HyprlandMonitor {
+            reserved: [0; 4],
             id: 1,
             name: "DP-1".into(),
             focused: true,
