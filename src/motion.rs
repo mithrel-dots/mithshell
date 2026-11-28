@@ -146,6 +146,9 @@ pub mod duration {
 /// Includes the two-segment emphasized path for persistent container transforms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Easing {
+    /// CSS default: cubic-bezier(0.25, 0.1, 0.25, 1)
+    #[cfg(feature = "gpui-shell")]
+    CssEase,
     /// Material's two-segment emphasized path, not the single-bezier fallback.
     Emphasized,
     /// cubic-bezier(0.2, 0, 0, 1)
@@ -192,6 +195,8 @@ impl Easing {
             return bezier((low + high) * 0.5, start.1, a.1, b.1, end.1);
         }
         let (x1, y1, x2, y2) = match self {
+            #[cfg(feature = "gpui-shell")]
+            Self::CssEase => (0.25, 0.1, 0.25, 1.0),
             Self::Emphasized => unreachable!("sampled using the two-segment path"),
             Self::Standard => (0.2, 0.0, 0.0, 1.0),
             Self::StandardDecelerate => (0.0, 0.0, 0.0, 1.0),

@@ -107,9 +107,8 @@ pub struct PreviewImage {
 }
 
 fn preview_image(path: &Path, size: (i32, i32)) -> Result<PreviewImage, String> {
-    let pixbuf =
-        gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, size.0.max(1), size.1.max(1), true)
-            .map_err(|error| format!("cannot decode image preview: {error}"))?;
+    let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(path, size.0.max(1), size.1.max(1), true)
+        .map_err(|error| format!("cannot decode image preview: {error}"))?;
     Ok(PreviewImage {
         width: pixbuf.width(),
         height: pixbuf.height(),

@@ -111,13 +111,9 @@ fmt-check:
 lint:
     cargo clippy --all-targets -- -D warnings
 
-[doc("Run formatting, Clippy, Rust tests, Broadway regressions, and release build")]
-check: fmt-check lint test test-gtk build
+[doc("Run formatting, Clippy, Rust tests, and release build")]
+check: fmt-check lint test build
     @echo "All checks passed."
-
-[doc("Run GTK regressions on private Broadway displays and session buses")]
-test-gtk:
-    python3 scripts/run-ui-regressions-gtk.py
 
 # --- Development -------------------------------------------------------------
 

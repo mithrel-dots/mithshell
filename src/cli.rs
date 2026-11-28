@@ -16,7 +16,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the long-lived GTK shell.
+    /// Run the long-lived shell.
     Daemon {
         /// Read configuration from this path instead of the XDG default.
         #[arg(long)]
@@ -79,13 +79,10 @@ pub enum Command {
     /// Lock the session behind a PAM password prompt.
     Lock,
 
-    /// Force-unlock a locked session without authenticating.
+    /// Refused: the GPUI lock never accepts a same-user IPC unlock.
     ///
-    /// A same-user, same-machine escape hatch: send this from a different
-    /// TTY or SSH session logged in as the same user as the locked
-    /// session. The IPC socket is already restricted to this user by
-    /// filesystem permissions and a peer-credential check, so reaching the
-    /// daemon at all already proves that.
+    /// Unlock with the password at the lock screen, or recover the verified
+    /// session through login1 (`loginctl unlock-session`) from another TTY.
     Unlock,
 
     /// Reload the TOML configuration.

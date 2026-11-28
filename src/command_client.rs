@@ -9,13 +9,13 @@ use crate::{
     ipc::{self, IpcCommand, MonitorTarget, OsdKind, Request, Response},
 };
 
-pub(super) fn generate_completions(shell: clap_complete::Shell) {
+pub(crate) fn generate_completions(shell: clap_complete::Shell) {
     let mut command = Cli::command();
     let name = command.get_name().to_owned();
     clap_complete::generate(shell, &mut command, name, &mut std::io::stdout());
 }
 
-pub(super) fn run(socket_path: PathBuf, command: Command) -> Result<()> {
+pub(crate) fn run(socket_path: PathBuf, command: Command) -> Result<()> {
     let is_latency = matches!(command, Command::Latency { .. });
     let is_palette = matches!(
         command,

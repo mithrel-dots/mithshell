@@ -14,13 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
-use gtk::{
-    gio::{
-        self,
-        prelude::{SocketExt, UnixSocketAddressExt},
-    },
-    glib,
-};
+use gio::prelude::{SocketExt, UnixSocketAddressExt};
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -171,6 +165,11 @@ impl IncomingRequest {
 }
 
 impl RequestLifetime {
+    #[cfg(feature = "gpui-shell")]
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         !self.respond_to.is_closed()
             && self
@@ -388,11 +387,11 @@ async fn handle_connection(
                     },
                 })
                 .await
-                .context("GTK command loop is not running")?;
+                .context("shell command loop is not running")?;
             responses
                 .recv()
                 .await
-                .context("GTK command loop did not answer")?
+                .context("shell command loop did not answer")?
         } else {
             Response::error(format!(
                 "unsupported protocol version {}; expected {PROTOCOL_VERSION}",
@@ -571,6 +570,8 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    #[cfg(feature = "gpui-shell")]
+    use crate::gpui_shell::run;
 
     struct SocketFixture(PathBuf);
 
@@ -801,7 +802,7 @@ mod tests {
         assert_eq!(cli.await.unwrap().unwrap(), Response::ok("running"));
 
         let cli = tokio::task::spawn_blocking(move || {
-            crate::app::run(crate::cli::Cli {
+            run(crate::cli::Cli {
                 socket: Some(path),
                 command: crate::cli::Command::Status { json: false },
             })
