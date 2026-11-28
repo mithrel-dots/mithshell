@@ -1,0 +1,136 @@
+{
+  "nsys_version": "NVIDIA Nsight Systems version 2026.5.2.323-265239015215v0",
+  "profiling_flags": [
+    "--trace=vulkan",
+    "--vulkan-gpu-workload=individual",
+    "--sample=none",
+    "--cpuctxsw=none",
+    "--gpuctxsw=false",
+    "--gpu-metrics-devices=none",
+    "--wait=primary"
+  ],
+  "sha256": {
+    "gtk": "e20be306b5c52cab4d532426dc3892f8388d79f0dc4fd24f83b0972a66100993",
+    "gpui": "fb414f023fefdc63e6b082ff8349444b133bd33b572bc8a1a6bc9174692ff76a",
+    "nsys": "04e5e94cef3edd4717b166cd66f62b28ee6f888610352ed7e0a712bb1c6d25d2"
+  },
+  "runs": [
+    {
+      "trial": "1-gtk",
+      "backend": "gtk",
+      "pixel_preflight": {
+        "volume_values": [
+          10,
+          90,
+          10
+        ],
+        "crop": "1760,9 320x44",
+        "reversible_changed_pixels": 1817
+      },
+      "start_utc_ns": 1795890064120684924,
+      "end_utc_ns": 1795890072120752396,
+      "elapsed_s": 8.000165549,
+      "updates": 64,
+      "actual_osd_hz": 7.999834454425738,
+      "positive_periods": 64,
+      "clipped_gpu_ns": 1273226,
+      "gpu_workload_ms_per_s": 0.15914995661047915,
+      "possible_incomplete_vulkan_trace": true,
+      "daemon_api_calls_in_window": 4244,
+      "daemon_submit_calls_in_window": 64,
+      "daemon_present_calls_in_window": 64,
+      "daemon_positive_periods_entire_capture": 92
+    },
+    {
+      "trial": "2-gpui",
+      "backend": "gpui",
+      "pixel_preflight": {
+        "volume_values": [
+          10,
+          90,
+          10
+        ],
+        "crop": "1760,9 320x44",
+        "reversible_changed_pixels": 1321
+      },
+      "start_utc_ns": 1795890091776022176,
+      "end_utc_ns": 1795890099776083199,
+      "elapsed_s": 8.000158627,
+      "updates": 64,
+      "actual_osd_hz": 7.999841376145254,
+      "positive_periods": 378,
+      "clipped_gpu_ns": 1087904,
+      "gpu_workload_ms_per_s": 0.13598530363240507,
+      "possible_incomplete_vulkan_trace": true,
+      "daemon_api_calls_in_window": 3487,
+      "daemon_submit_calls_in_window": 128,
+      "daemon_present_calls_in_window": 64,
+      "daemon_positive_periods_entire_capture": 600
+    },
+    {
+      "trial": "3-gtk",
+      "backend": "gtk",
+      "pixel_preflight": {
+        "volume_values": [
+          10,
+          90,
+          10
+        ],
+        "crop": "1760,9 320x44",
+        "reversible_changed_pixels": 1817
+      },
+      "start_utc_ns": 1795890119809847185,
+      "end_utc_ns": 1795890127809907854,
+      "elapsed_s": 8.000159508,
+      "updates": 64,
+      "actual_osd_hz": 7.999840495180288,
+      "positive_periods": 64,
+      "clipped_gpu_ns": 915267,
+      "gpu_workload_ms_per_s": 0.1144060939140965,
+      "possible_incomplete_vulkan_trace": true,
+      "daemon_api_calls_in_window": 4237,
+      "daemon_submit_calls_in_window": 64,
+      "daemon_present_calls_in_window": 64,
+      "daemon_positive_periods_entire_capture": 91
+    },
+    {
+      "trial": "4-gpui",
+      "backend": "gpui",
+      "pixel_preflight": {
+        "volume_values": [
+          10,
+          90,
+          10
+        ],
+        "crop": "1760,9 320x44",
+        "reversible_changed_pixels": 1335
+      },
+      "start_utc_ns": 1795890147493990157,
+      "end_utc_ns": 1795890155494049818,
+      "elapsed_s": 8.000157053,
+      "updates": 64,
+      "actual_osd_hz": 7.999842950083145,
+      "positive_periods": 384,
+      "clipped_gpu_ns": 1104649,
+      "gpu_workload_ms_per_s": 0.13807841429634993,
+      "possible_incomplete_vulkan_trace": true,
+      "daemon_api_calls_in_window": 3470,
+      "daemon_submit_calls_in_window": 128,
+      "daemon_present_calls_in_window": 64,
+      "daemon_positive_periods_entire_capture": 600
+    }
+  ],
+  "metric": "Summed positive daemon GPU spans matched to a Vulkan queue submit and clipped to the warmed OSD interval. Overlapping spans add. No qualifying rows means unavailable, not zero GPU work.",
+  "coverage": {
+    "gtk": {
+      "runs": 2,
+      "runs_with_positive_gpu_periods": 2,
+      "pooled_gpu_workload_ms_per_s_in_covered_runs": 0.13677803370891856
+    },
+    "gpui": {
+      "runs": 2,
+      "runs_with_positive_gpu_periods": 2,
+      "pooled_gpu_workload_ms_per_s_in_covered_runs": 0.1370318588614247
+    }
+  }
+}

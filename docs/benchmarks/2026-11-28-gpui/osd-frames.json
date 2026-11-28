@@ -1,0 +1,51 @@
+{
+  "sequence": "dashboard",
+  "binaries": {
+    "gtk": {
+      "size_bytes": 21506088,
+      "sha256": "e20be306b5c52cab4d532426dc3892f8388d79f0dc4fd24f83b0972a66100993"
+    },
+    "gpui": {
+      "size_bytes": 26549528,
+      "sha256": "fb414f023fefdc63e6b082ff8349444b133bd33b572bc8a1a6bc9174692ff76a"
+    }
+  },
+  "results": {
+    "gtk": {
+      "pixels": {
+        "changed_10_to_90": 1989,
+        "changed_10_to_10": 0,
+        "repeatable_changed_pixels": 1989,
+        "changed_10_to_final_75": 1793,
+        "ok": true,
+        "changed_compact_to_dashboard": 157611
+      },
+      "wire": {
+        "updates": 64,
+        "damaged_buffer_commits": 64,
+        "frame_callbacks": 64,
+        "presented": 64,
+        "discarded": 0,
+        "ok": true
+      }
+    },
+    "gpui": {
+      "pixels": {
+        "changed_10_to_90": 2905,
+        "changed_10_to_10": 1640,
+        "repeatable_changed_pixels": 1308,
+        "changed_10_to_final_75": 1243,
+        "ok": true,
+        "changed_compact_to_dashboard": 239310
+      },
+      "wire": {
+        "updates": 64,
+        "damaged_buffer_commits": 64,
+        "frame_callbacks": 64,
+        "presented": 0,
+        "discarded": 0,
+        "ok": true
+      }
+    }
+  }
+}
