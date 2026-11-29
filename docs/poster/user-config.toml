@@ -1,0 +1,37 @@
+[shell]
+monitors = ["*"]
+top_margin = 2
+exclusive_zone = 36
+scale = 1.9
+
+[media]
+max_width_factor = 1.8
+
+[theme]
+engine = "gtk"
+
+[notifications]
+position = "pill"
+
+[lock]
+blur_radius = 2
+blur_downscale = 6
+dim = 0.2
+
+[circles]
+left = "tray"
+right = "media"
+
+[battery]
+wave = true
+tint = true
+orientation = "vertical"
+
+[launcher]
+presentation = "integrated"
+
+[voice]
+enabled = true
+position = "top-left"
+animation = "slide"
+margin = 12
