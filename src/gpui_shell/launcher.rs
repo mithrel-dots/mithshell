@@ -44,8 +44,8 @@ use session::{Change, Session};
 const SEARCH: &str = "box.island-surface.search-content";
 
 // Widths in rem-scaled px: the list keeps its width, the preview adds to it.
-pub(super) const BASE_WIDTH: f32 = 520.;
-pub(super) const WIDE_WIDTH: f32 = 860.;
+pub(super) const BASE_WIDTH: f32 = 832.;
+pub(super) const WIDE_WIDTH: f32 = 1172.;
 const LIST_WIDTH: f32 = BASE_WIDTH - 40.;
 
 // GPUI's implicit AT click synthesizes pointer input at the center of a node.
