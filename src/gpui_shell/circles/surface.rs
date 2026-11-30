@@ -121,6 +121,11 @@ pub(super) struct Circle {
     border_transition: styles::ColorTransition,
     inhibition: history::Inhibition,
     menu_changes: Option<Subscription>,
+    /// Set while the pill is the launcher; the whole surface fades and stops taking input.
+    hidden: bool,
+    /// Whole-surface opacity, and its fade toward `hidden` (start value, start time, curve).
+    veil: f32,
+    veil_fade: Option<(f32, Instant, Profile)>,
 }
 
 impl Circle {
@@ -209,6 +214,9 @@ impl Circle {
                         focus: cx.focus_handle(),
                         menu_changes: None,
                         tray_scroll: Default::default(),
+                        hidden: false,
+                        veil: 1.,
+                        veil_fade: None,
                     };
                     view.attach_layer(window, cx);
                     view
@@ -250,11 +258,41 @@ impl Circle {
             self.layer
                 .request(layers::Role::Resting, self.native_size, window, cx);
         } else {
+            self.sync_input(window);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_hidden(&mut self, hidden: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if hidden {
+            self.event(Event::Dismiss, window, cx);
+            self.event(Event::Pointer(false), window, cx);
+        }
+        self.sync_input(window);
+        // Same curves as the pill's morph into and out of the launcher.
+        let transition = if hidden {
+            Transition::LauncherOpen
+        } else {
+            Transition::LauncherClose
+        };
+        let enabled = window.is_visible() && !cx.reduce_motion();
+        let profile = transition.resolve(self.settings.motion, enabled, self.settings.animation_ms);
+        self.veil_fade = Some((self.veil, Instant::now(), profile));
+        cx.notify();
+    }
+
+    fn sync_input(&self, window: &mut Window) {
+        if self.locked || self.hidden {
+            window.set_input_region(Some(&[]));
+        } else {
             window.set_input_region(Some(&input(
                 local_frame(self.place, self.side, self.frame).1,
             )));
         }
-        cx.notify();
     }
 
     pub(super) fn role(&mut self, raised: bool, window: &Window, cx: &mut Context<Self>) {
@@ -330,7 +368,8 @@ impl Circle {
     }
 
     pub(super) fn event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locked && !matches!(event, Event::Dismiss | Event::Pointer(false)) {
+        if (self.locked || self.hidden) && !matches!(event, Event::Dismiss | Event::Pointer(false))
+        {
             return;
         }
         let previous = self.mode();
@@ -431,16 +470,16 @@ impl Circle {
             window.set_input_region(Some(&[]));
             return;
         };
-        let (native_size, local) = local_frame(self.place, self.side, frame);
+        let (native_size, _) = local_frame(self.place, self.side, frame);
         // Origin changes can leave output coordinates equal while parameters
         // relative to the layer change (scale change, output reconfiguration).
         if native_size != self.native_size || self.frame != frame {
             if native_size != self.native_size {
                 window.resize(native_size);
             }
-            window.set_input_region(Some(&input(local)));
             self.native_size = native_size;
             self.frame = frame;
+            self.sync_input(window);
         }
         if self.full != self.full_active() {
             self.full = self.full_active();
@@ -513,6 +552,16 @@ impl Render for Circle {
                 window.request_animation_frame();
             }
         }
+        if let Some((from, start, profile)) = self.veil_fade {
+            let target = if self.hidden { 0. } else { 1. };
+            let elapsed = start.elapsed();
+            self.veil = from + (target - from) * profile.progress(elapsed) as f32;
+            if profile.is_complete(elapsed) {
+                self.veil_fade = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
         let (_, frame) = local_frame(self.place, self.side, self.frame);
         let expanded = self.mode() > Mode::Compact;
         let surface = if expanded {
@@ -569,6 +618,7 @@ impl Render for Circle {
         div()
             .size_full()
             .relative()
+            .opacity(self.veil)
             .track_focus(&self.focus)
             .child(
                 canvas(
