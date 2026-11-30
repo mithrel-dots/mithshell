@@ -47,6 +47,8 @@ const SEARCH: &str = "box.island-surface.search-content";
 pub(super) const BASE_WIDTH: f32 = 832.;
 pub(super) const WIDE_WIDTH: f32 = 1172.;
 const LIST_WIDTH: f32 = BASE_WIDTH - 40.;
+/// The list narrows to this while the preview is open, giving the pane over half the box.
+const PREVIEW_LIST_WIDTH: f32 = 480.;
 
 // GPUI's implicit AT click synthesizes pointer input at the center of a node.
 // Dispatch to the named control even when the pointer is elsewhere.
@@ -568,13 +570,17 @@ impl SearchView {
                     cx.notify();
                 }
             }
-            "up" | "down" if key.modifiers == Modifiers::alt() && self.session.connected() => {
+            "up" | "down"
+                if key.modifiers == Modifiers::alt()
+                    && self.session.connected()
+                    && self.session.page.entry.marked.is_none() =>
+            {
                 if let Some(query) = self
                     .session
                     .history
                     .recall(key.key == "up", &self.session.page.entry.text)
                 {
-                    self.session.page.entry = input::Entry::from_text(&query);
+                    self.session.page.entry.set_text(&query);
                     self.schedule_query(window, cx);
                     window.focus(&self.focus, cx);
                 }
@@ -973,10 +979,11 @@ impl Render for SearchView {
                             .id("result-listbox")
                             .role(Role::ListBox)
                             .aria_label("Search results")
-                            // Hosts and the detached window alike keep the list fixed and
-                            // reveal the pane beside it, so toggling never reflows the rows.
+                            // The list narrows as the pane fades in so the preview gets the larger share.
                             .flex_none()
-                            .w(rems(LIST_WIDTH / 16.))
+                            .w(rems(
+                                (LIST_WIDTH - (LIST_WIDTH - PREVIEW_LIST_WIDTH) * pane_level) / 16.,
+                            ))
                             .min_w_0()
                             .h_full()
                             .child(
