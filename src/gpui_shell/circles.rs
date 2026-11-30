@@ -122,6 +122,7 @@ pub(super) struct Circles {
     windows: [Option<LayerHandle<Circle>>; 2],
     selected_service: Option<String>,
     raised: bool,
+    hidden: bool,
     full_active: bool,
     refresh_pending: bool,
     _model_changes: Subscription,
@@ -166,6 +167,7 @@ impl Circles {
                 windows: Default::default(),
                 selected_service: None,
                 raised: false,
+                hidden: false,
                 full_active: false,
                 refresh_pending: false,
                 _model_changes: subscription,
@@ -280,7 +282,14 @@ impl Circles {
                 cx.weak_entity(),
                 cx,
             ) {
-                Ok(window) => Some(window),
+                Ok(window) => {
+                    if self.hidden {
+                        let _ = window
+                            .get()
+                            .update(cx, |view, window, cx| view.set_hidden(true, window, cx));
+                    }
+                    Some(window)
+                }
                 Err(error) => {
                     log::warn!(
                         "cannot open {module:?} circle on {}: {error:#}",
@@ -315,6 +324,19 @@ impl Circles {
         if self.raised != raised {
             self.raised = raised;
             self.schedule_refresh(cx);
+        }
+    }
+
+    /// Fade the circles out while the pill is the launcher, and back in after.
+    pub(super) fn set_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        for handle in self.windows.iter().flatten() {
+            let _ = handle
+                .get()
+                .update(cx, |view, window, cx| view.set_hidden(hidden, window, cx));
         }
     }
 

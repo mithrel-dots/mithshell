@@ -131,6 +131,7 @@ impl Island {
             circles.update(cx, |host, cx| {
                 host.place(central, usable, self.layout.scale, cx);
                 host.set_raised(self.layer.desired() != layers::Role::Resting, cx);
+                host.set_hidden(self.content.stage() == Stage::Search, cx);
             });
         }
     }
