@@ -238,7 +238,6 @@ impl Locker {
         // Claim and arm before capture so a restart takes the recovery path.
         let capture = self.sleep.is_none()
             && self.error.is_none()
-            && self.authority_error.is_none()
             && self.presentation.backdrop.blur_downscale != 0;
         let recovering = self.claim_and_arm()?;
         if capture && !recovering && Instant::now() < deadline {
