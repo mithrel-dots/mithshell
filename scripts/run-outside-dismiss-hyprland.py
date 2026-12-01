@@ -154,6 +154,12 @@ xwayland {
     env["WAYLAND_DISPLAY"] = "parent"
     with (runtime / "hyprland.log").open("w") as log, ExitStack() as nested_cleanup:
         compositor_env = env.copy()
+        if "MITHSHELL_TEST_PEER_SESSION" in os.environ:
+            session = os.environ["MITHSHELL_TEST_PEER_SESSION"]
+            compositor_env.pop("XDG_SESSION_ID", None)
+            if session:
+                compositor_env["XDG_SESSION_ID"] = session
+            compositor_env["XDG_SEAT"] = "seat0"
         if shim:
             compositor_env["LD_PRELOAD"] = str(shim)
         compositor = private_compositor(nested_cleanup, ["Hyprland", "-c", str(config)],

@@ -2,7 +2,8 @@
 
 use std::{
     cell::{Cell, RefCell},
-    io,
+    fs::File,
+    io::{self, Read as _},
     os::{
         fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
@@ -195,6 +196,7 @@ impl TrustedUnlock {
 #[derive(Debug)]
 struct CompositorPeer {
     pid: u32,
+    uid: u32,
     process: OwnedFd,
     bound: AtomicBool,
 }
@@ -209,6 +211,56 @@ impl CompositorPeer {
         // SAFETY: status is one writable pollfd; this never waits.
         (unsafe { libc::poll(&mut status, 1, 0) }) == 0
     }
+
+    fn session_environment(&self) -> Result<(String, Option<String>)> {
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        ensure!(self.is_alive(), "the Wayland peer process has exited");
+        let mut bytes = Vec::new();
+        File::open(format!("/proc/{}/environ", self.pid))
+            .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+            .context("cannot read the Wayland peer environment")?;
+        // A live kernel-pinned peer before and after the read rules out PID reuse.
+        ensure!(self.is_alive(), "the Wayland peer process has exited");
+        ensure!(
+            bytes.len() as u64 <= LIMIT,
+            "oversized Wayland peer environment"
+        );
+        parse_session_environment(&bytes)
+    }
+}
+
+fn parse_session_environment(bytes: &[u8]) -> Result<(String, Option<String>)> {
+    let variable = |key: &[u8]| -> Result<Option<String>> {
+        let mut values = bytes
+            .split(|&byte| byte == 0)
+            .filter_map(|entry| entry.strip_prefix(key));
+        let first = values.next();
+        ensure!(
+            values.next().is_none(),
+            "ambiguous Wayland peer session environment"
+        );
+        first
+            .map(|value| {
+                let value = std::str::from_utf8(value)
+                    .context("invalid Wayland peer session environment")?;
+                ensure!(
+                    !value.is_empty()
+                        && value.len() <= 255
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                    "invalid Wayland peer session environment"
+                );
+                Ok(value.to_owned())
+            })
+            .transpose()
+    };
+    let id = variable(b"XDG_SESSION_ID=")?.context("Wayland peer has no XDG_SESSION_ID")?;
+    ensure!(
+        id != "auto" && id != "self" && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "Wayland peer must name a concrete logind session"
+    );
+    Ok((id, variable(b"XDG_SEAT=")?))
 }
 
 fn compositor_peer(socket: BorrowedFd<'_>) -> Result<CompositorPeer> {
@@ -271,6 +323,7 @@ fn compositor_peer(socket: BorrowedFd<'_>) -> Result<CompositorPeer> {
     );
     let peer = CompositorPeer {
         pid: credentials.pid as u32,
+        uid: credentials.uid,
         process,
         bound: AtomicBool::new(true),
     };
@@ -282,6 +335,7 @@ fn compositor_peer(socket: BorrowedFd<'_>) -> Result<CompositorPeer> {
 struct SessionIdentity {
     path: String,
     started: u64,
+    from_peer_environment: bool,
 }
 
 #[derive(Debug)]
@@ -1094,13 +1148,40 @@ async fn graphical_session(
         )
     };
     let (compositor, daemon) = futures_util::join!(lookup(peer.pid), lookup(process::id()));
-    let path =
-        session_path_from_reply(compositor.context("logind cannot map the compositor PID")?)?;
-    let daemon = session_path_from_reply(daemon.context("logind cannot map the shell PID")?)?;
-    ensure!(
-        path == daemon,
-        "shell and compositor belong to different logind sessions"
-    );
+    let no_pid_session = |error: &glib::Error| {
+        gio::DBusError::remote_error(error).as_deref()
+            == Some("org.freedesktop.login1.NoSessionForPID")
+    };
+    let (path, environment) = match compositor {
+        Err(error) if no_pid_session(&error) => {
+            let environment = peer.session_environment()?;
+            let reply = connection
+                .call_future(
+                    Some(owner),
+                    MANAGER_PATH,
+                    MANAGER_INTERFACE,
+                    "GetSession",
+                    Some(&(environment.0.as_str(),).to_variant()),
+                    None,
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    AUTHORITY_TIMEOUT_MS,
+                )
+                .await
+                .context("logind cannot resolve the Wayland peer's XDG_SESSION_ID")?;
+            (session_path_from_reply(reply)?, Some(environment))
+        }
+        result => (
+            session_path_from_reply(result.context("logind cannot map the compositor PID")?)?,
+            None,
+        ),
+    };
+    match daemon {
+        Err(error) if environment.is_some() && no_pid_session(&error) => {}
+        result => ensure!(
+            path == session_path_from_reply(result.context("logind cannot map the shell PID")?)?,
+            "shell and compositor belong to different logind sessions"
+        ),
+    }
     let reply = connection
         .call_future(
             Some(owner),
@@ -1125,13 +1206,40 @@ async fn graphical_session(
                 == Some(false),
         "the compositor does not belong to a local Wayland logind session"
     );
+    if let Some((id, seat)) = &environment {
+        let property = |name| properties.get(name).and_then(glib::Variant::str);
+        ensure!(
+            property("Id") == Some(id.as_str())
+                && property("Class") == Some("user")
+                && matches!(property("State"), Some("active" | "online")),
+            "the Wayland peer's XDG_SESSION_ID does not identify a live user session"
+        );
+        ensure!(
+            properties
+                .get("User")
+                .and_then(glib::Variant::get::<(u32, glib::variant::ObjectPath)>)
+                .is_some_and(|(uid, _)| uid == peer.uid),
+            "logind session UID differs from the verified Wayland peer UID"
+        );
+        ensure!(
+            seat.as_ref().is_none_or(|seat| properties
+                .get("Seat")
+                .and_then(glib::Variant::get::<(String, glib::variant::ObjectPath)>)
+                .is_some_and(|(name, _)| name == *seat)),
+            "logind session seat differs from the Wayland peer's XDG_SEAT"
+        );
+    }
     let started = properties
         .get("TimestampMonotonic")
         .and_then(glib::Variant::get::<u64>)
         .filter(|time| *time != 0)
         .context("logind session has no stable creation timestamp")?;
     ensure!(peer.is_alive(), "the Wayland peer process has exited");
-    Ok(SessionIdentity { path, started })
+    Ok(SessionIdentity {
+        path,
+        started,
+        from_peer_environment: environment.is_some(),
+    })
 }
 
 fn resolve_lock_only_session(connection: &gio::DBusConnection, owner: &str) -> Result<String> {
@@ -1234,6 +1342,7 @@ mod tests {
         let original = SessionIdentity {
             path: "/session/a".into(),
             started: 1,
+            from_peer_environment: false,
         };
         let target = UnlockTarget::default();
         target.0.lock().unwrap().active = Some(original.clone());
@@ -1251,6 +1360,28 @@ mod tests {
         drop(state);
         target.clear();
         assert!(target.0.lock().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn peer_environment_requires_a_concrete_unambiguous_session() {
+        assert_eq!(
+            parse_session_environment(b"OTHER=\xff\0XDG_SESSION_ID=c3\0XDG_SEAT=seat0\0").unwrap(),
+            ("c3".into(), Some("seat0".into()))
+        );
+        assert_eq!(
+            parse_session_environment(b"XDG_SESSION_ID=3\0").unwrap(),
+            ("3".into(), None)
+        );
+        for invalid in [
+            &b""[..],
+            b"XDG_SESSION_ID=auto\0",
+            b"XDG_SESSION_ID=self\0",
+            b"XDG_SESSION_ID=../3\0",
+            b"XDG_SESSION_ID=3\0XDG_SESSION_ID=4\0",
+            b"XDG_SESSION_ID=3\0XDG_SEAT=\xff\0",
+        ] {
+            assert!(parse_session_environment(invalid).is_err());
+        }
     }
 
     #[test]
