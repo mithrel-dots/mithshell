@@ -14,8 +14,8 @@ use std::{
 };
 
 use gpui::{
-    App, Global, IntoElement, ObjectFit, Pixels, RenderImage, RenderOnce, Rgba, Role, SharedString,
-    StyledImage, Task, Window, div, font, img, prelude::*, px,
+    App, FontId, Global, GlyphId, IntoElement, ObjectFit, Pixels, RenderImage, RenderOnce, Rgba,
+    Role, StyledImage, Task, Window, canvas, div, font, img, prelude::*,
 };
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, RgbaImage};
 
@@ -84,7 +84,7 @@ impl NativeIcon {
 }
 
 #[derive(Default)]
-struct GlyphFonts(HashMap<char, Option<SharedString>>);
+struct GlyphFonts(HashMap<char, Option<(FontId, GlyphId)>>);
 impl Global for GlyphFonts {}
 
 /// Finding a glyph's font loads installed families until one has it. Pay for that
@@ -95,47 +95,22 @@ pub(super) fn warm_glyph_fonts(cx: &mut App) {
     }
 }
 
-pub(super) fn glyph_font(ch: char, cx: &mut App) -> Option<SharedString> {
-    if let Some(family) = cx.default_global::<GlyphFonts>().0.get(&ch) {
-        return family.clone();
+pub(super) fn glyph_font(ch: char, cx: &mut App) -> Option<(FontId, GlyphId)> {
+    if let Some(glyph) = cx.default_global::<GlyphFonts>().0.get(&ch) {
+        return *glyph;
     }
     let text = cx.text_system();
     let names = text.all_font_names();
-    let family = ["Symbols Nerd Font", "Symbols Nerd Font Mono"]
+    let glyph = ["Symbols Nerd Font", "Symbols Nerd Font Mono"]
         .into_iter()
         .chain(names.iter().map(String::as_str))
-        .find(|name| {
+        .find_map(|name| {
             let face = text.resolve_font(&font(name.to_string()));
-            text.typographic_bounds(face, px(16.), ch)
-                .is_ok_and(|b| b.size.width > px(0.))
-        })
-        .map(|s| SharedString::from(s.to_owned()));
-    cx.global_mut::<GlyphFonts>().0.insert(ch, family.clone());
-    family
+            text.glyph_for_char(face, ch).map(|id| (face, id))
+        });
+    cx.global_mut::<GlyphFonts>().0.insert(ch, glyph);
+    glyph
 }
-
-/// Icon fonts often advertise an advance narrower than the ink (or wider), which
-/// off-centres the glyph in a centred box. Offset by the ink's distance from the advance centre.
-fn glyph_shift(family: &str, ch: char, size: Pixels, cx: &mut App) -> Pixels {
-    let key = (family.to_owned(), ch, f32::from(size).to_bits());
-    if let Some(shift) = cx.default_global::<GlyphShifts>().0.get(&key) {
-        return *shift;
-    }
-    let text = cx.text_system();
-    let measure = || {
-        let face = text.resolve_font(&font(family.to_owned()));
-        let ink = text.typographic_bounds(face, size, ch).ok()?;
-        let advance = text.advance(face, size, ch).ok()?.width;
-        Some(advance / 2. - (ink.origin.x + ink.size.width / 2.))
-    };
-    let shift = measure().unwrap_or_default();
-    cx.default_global::<GlyphShifts>().0.insert(key, shift);
-    shift
-}
-
-#[derive(Default)]
-struct GlyphShifts(HashMap<(String, char, u32), Pixels>);
-impl Global for GlyphShifts {}
 
 struct Loaded {
     image: Option<Arc<RenderImage>>,
@@ -159,12 +134,22 @@ impl RenderOnce for NativeIcon {
             .line_height(size)
             .text_color(self.color);
         if self.glyph
-            && let Some(family) = glyph_font(icon.glyph(), cx)
+            && let Some((font, glyph)) = glyph_font(icon.glyph(), cx)
         {
-            let shift = glyph_shift(&family, icon.glyph(), size, cx);
-            return frame
-                .font_family(family)
-                .child(div().relative().left(shift).child(icon.glyph().to_string()));
+            let color = self.color.into();
+            return frame.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        if let Err(error) =
+                            window.paint_centered_glyph(bounds, font, glyph, size, color)
+                        {
+                            log::debug!("cannot paint {icon:?} glyph: {error}");
+                        }
+                    },
+                )
+                .size_full(),
+            );
         }
         let pixels = (f32::from(self.size) * window.scale_factor())
             .round()
