@@ -350,8 +350,10 @@ It follows the compositor's own `locked`/`unlocked` signals rather than the
 request that triggered them, so a lock the compositor refuses is never
 reported as taken.
 
-Recovery via logind uses the caller's system authorization, not a same-UID
-IPC request. A scoped recovery grant is checked again before release. If
+Recovery via logind uses logind's authorization, not a same-UID IPC request.
+Stock logind lets the session's owner unlock it, so any process running as
+your user, including one in another session such as SSH, can release the lock
+with `loginctl unlock-session`. A scoped recovery grant is checked again before release. If
 login1 is unavailable, the bridge retries with a backoff up to five minutes;
 `mithshell status --json` reports the session and errors under `logind`.
 If an established sleep subscription is lost, the bridge requests protection
@@ -417,7 +419,8 @@ session. While a lock is pending or releasing, shell controls remain blocked.
 
 Restarting the daemon *while locked* does not re-establish mithshell's own lock
 screen: the compositor keeps enforcing the old lock object, so the new process
-starts with no memory of being locked. of protection; it cannot release the previous lock or authorize a new unlock.
+starts with no memory of being locked. Request a lock to restore the lock
+screen; the new process cannot release the previous lock or authorize an unlock.
 
 ### Theming
 
