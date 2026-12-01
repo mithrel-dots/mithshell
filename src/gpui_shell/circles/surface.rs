@@ -80,7 +80,7 @@ fn input(frame: Frame) -> Vec<Bounds<Pixels>> {
 enum Content {
     Tray(Vec<TrayItem>),
     Notifications(Vec<Notification>),
-    Media(Entity<ShellState>),
+    Media(media::Media),
 }
 
 struct Animation {
@@ -138,6 +138,7 @@ impl Circle {
         spec: CircleSpec,
         frame: Frame,
         model: &Entity<ShellState>,
+        selected: Option<&str>,
         tray_ui: &Entity<TrayUi>,
         settings: &Settings,
         owner: WeakEntity<Circles>,
@@ -178,7 +179,7 @@ impl Circle {
                     CircleModule::Notifications => {
                         Content::Notifications(model.read(cx).notifications.clone())
                     }
-                    CircleModule::Media => Content::Media(model.clone()),
+                    CircleModule::Media => Content::Media(media::Media::new(model, selected, cx)),
                     CircleModule::None => unreachable!("only present slots open windows"),
                 };
                 cx.new(|cx: &mut Context<Self>| {
@@ -328,6 +329,7 @@ impl Circle {
         place: Placement,
         spec: CircleSpec,
         model: &Entity<ShellState>,
+        selected: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -342,6 +344,7 @@ impl Circle {
                 items.clone_from(&state.notifications);
                 true
             }
+            Content::Media(media) => media.refresh(state, selected),
             _ => false,
         };
         let inhibition = if self.module == CircleModule::Notifications {
@@ -594,16 +597,17 @@ impl Render for Circle {
                 cx,
             )
             .into_any_element(),
-            Content::Media(model) => {
+            Content::Media(media) => {
                 let expansion = ((self.visual.size.height - self.spec.diameter)
                     / (self.spec.hover.height - self.spec.diameter))
                     .clamp(0., 1.) as f32;
                 media::render(
-                    model,
+                    media,
                     size(px(frame.rect.width as f32), px(frame.rect.height as f32)),
                     self.place.scale,
                     expansion,
                     surface,
+                    &self.settings,
                     window,
                     cx,
                 )

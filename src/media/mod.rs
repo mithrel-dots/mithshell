@@ -275,6 +275,10 @@ fn media_player_from_properties(
         .get("xesam:album")
         .and_then(|value| value.get::<String>())
         .filter(|value| !value.is_empty());
+    let track_id = metadata
+        .get("mpris:trackid")
+        .and_then(|value| value.get::<glib::variant::ObjectPath>())
+        .map(|path| path.as_str().to_owned());
     let art_url = metadata
         .get("mpris:artUrl")
         .and_then(|value| value.get::<String>())
@@ -305,6 +309,7 @@ fn media_player_from_properties(
     Some(MediaPlayer {
         player,
         service: service.to_owned(),
+        track_id,
         title,
         artist,
         album,
@@ -603,6 +608,12 @@ mod tests {
             "mpris:artUrl".to_owned(),
             "https://cdn.example/cover.jpg".to_variant(),
         );
+        metadata.insert(
+            "mpris:trackid".to_owned(),
+            glib::variant::ObjectPath::try_from("/tracks/1")
+                .unwrap()
+                .to_variant(),
+        );
         spotify.insert("Metadata".to_owned(), metadata.to_variant());
         let first = media_player_from_properties(
             "org.mpris.MediaPlayer2.spotify",
@@ -610,6 +621,7 @@ mod tests {
             Some("spotify".into()),
         )
         .unwrap();
+        assert_eq!(first.track_id.as_deref(), Some("/tracks/1"));
         assert_eq!(
             first.art_url.as_deref(),
             Some("https://cdn.example/cover.jpg")

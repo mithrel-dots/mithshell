@@ -191,6 +191,8 @@ pub struct MediaPlayer {
     pub player: String,
     #[serde(skip_serializing)]
     pub service: String,
+    #[serde(skip_serializing)]
+    pub track_id: Option<String>,
     pub title: String,
     pub artist: Option<String>,
     pub album: Option<String>,
