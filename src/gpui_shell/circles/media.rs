@@ -15,7 +15,11 @@ use crate::{
     gpui_shell::{
         Shell, ShellState,
         icons::{self, Icon},
-        island::{Colors, Island, run},
+        island::{
+            Colors, Island,
+            motion::{Profile, Transition},
+            run,
+        },
         styles,
     },
     media::{
@@ -28,51 +32,159 @@ use crate::{
     theme::Generation,
 };
 
+use super::Settings;
+
+pub(super) struct Media {
+    model: Entity<ShellState>,
+    track: Option<Box<MediaPlayer>>,
+    observed_at: Instant,
+}
+
+impl Media {
+    pub(super) fn new(model: &Entity<ShellState>, selected: Option<&str>, cx: &App) -> Self {
+        let state = model.read(cx);
+        Self {
+            model: model.clone(),
+            track: Self::track(state, selected).cloned().map(Box::new),
+            observed_at: state.media_observed_at,
+        }
+    }
+
+    fn track<'a>(state: &'a ShellState, selected: Option<&str>) -> Option<&'a MediaPlayer> {
+        state
+            .media
+            .as_ref()?
+            .player_for_service(selected)
+            .filter(|m| !m.title.trim().is_empty() && !m.service.trim().is_empty())
+    }
+
+    pub(super) fn refresh(&mut self, state: &ShellState, selected: Option<&str>) -> bool {
+        let track = Self::track(state, selected);
+        let changed = self.track.as_deref() != track
+            || track.is_some_and(|track| {
+                track.status == PlaybackStatus::Playing
+                    && self.observed_at != state.media_observed_at
+            });
+        if changed {
+            self.track = track.cloned().map(Box::new);
+        }
+        self.observed_at = state.media_observed_at;
+        changed
+    }
+}
+
 #[derive(Default)]
 struct Artwork {
     request: Option<CoverRequest>,
     generation: Generation,
+    pending: bool,
     texture: Option<Arc<RenderImage>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct CoverRequest {
     service: String,
+    track_id: Option<String>,
     title: String,
-    url: String,
+    artist: Option<String>,
+    album: Option<String>,
+    url: Option<String>,
     size: u32,
 }
 
 impl Artwork {
-    fn change(
-        &mut self,
-        service: &str,
-        title: &str,
-        url: Option<&str>,
-        size: u32,
-    ) -> Option<(u64, Option<Arc<RenderImage>>)> {
-        let old = self
-            .request
-            .as_ref()
-            .map(|r| (r.service.as_str(), r.title.as_str(), r.url.as_str(), r.size));
-        if old == url.map(|u| (service, title, u, size)) {
+    fn change(&mut self, request: &CoverRequest) -> Option<u64> {
+        if self.request.as_ref() == Some(request) {
             return None;
         }
         // Some players rewrite one local file for every track.
-        self.request = url.map(|u| CoverRequest {
-            service: service.to_owned(),
-            title: title.to_owned(),
-            url: u.to_owned(),
-            size,
-        });
-        Some((self.generation.next(), self.texture.take()))
+        self.request = Some(request.clone());
+        self.pending = request.url.is_some();
+        self.texture = None;
+        Some(self.generation.next())
     }
 
     fn finish(&mut self, generation: u64, image: Option<Arc<RenderImage>>) -> bool {
         if !self.generation.accepts(generation) {
             return false;
         }
+        self.pending = false;
         self.texture = image;
         true
+    }
+}
+
+struct Face {
+    key: CoverRequest,
+    icon: Option<String>,
+    image: Option<Arc<RenderImage>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pose {
+    offset: Point<f32>,
+    opacity: f32,
+}
+
+impl Pose {
+    const REST: Self = Self {
+        offset: Point { x: 0., y: 0. },
+        opacity: 1.,
+    };
+
+    fn hidden(offset: Point<f32>) -> Self {
+        Self {
+            offset,
+            opacity: 0.,
+        }
+    }
+
+    fn interpolate(self, to: Self, t: f32) -> Self {
+        Self {
+            offset: self.offset + (to.offset - self.offset) * t,
+            opacity: self.opacity + (to.opacity - self.opacity) * t,
+        }
+    }
+}
+
+struct Switch {
+    from: [Pose; 2],
+    to: [Pose; 2],
+    start: Instant,
+    profile: Profile,
+    finishing: bool,
+}
+
+impl Switch {
+    fn new(
+        mut from: [Pose; 2],
+        outgoing: usize,
+        direction: Point<f32>,
+        reverse: bool,
+        start: Instant,
+        profile: Profile,
+    ) -> Self {
+        if !reverse {
+            from[1 - outgoing] = Pose::hidden(direction * -1.);
+        }
+        let mut to = [Pose::REST; 2];
+        to[outgoing] = Pose::hidden(direction);
+        Self {
+            from,
+            to,
+            start,
+            profile,
+            finishing: false,
+        }
+    }
+
+    fn sample(&self, now: Instant) -> ([Pose; 2], bool) {
+        let elapsed = now - self.start;
+        let t = self.profile.progress(elapsed) as f32;
+        (
+            std::array::from_fn(|i| self.from[i].interpolate(self.to[i], t)),
+            self.profile.is_complete(elapsed),
+        )
     }
 }
 
@@ -80,29 +192,26 @@ impl Artwork {
 struct MediaView {
     art: Artwork,
     loading: Option<gpui::Task<()>>,
+    faces: [Option<Face>; 2],
+    selected: usize,
+    switching: Option<Switch>,
+    scroll_target: Option<(String, Point<f32>)>,
     tick_pending: bool,
     wheel: f32,
 }
 
 impl MediaView {
-    fn update_art(
-        &mut self,
-        service: &str,
-        title: &str,
-        url: Option<&str>,
-        size: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((generation, old)) = self.art.change(service, title, url, size) else {
+    fn update_art(&mut self, key: &CoverRequest, cached: bool, cx: &mut Context<Self>) {
+        let Some(generation) = self.art.change(key) else {
             return;
         };
         self.loading.take();
-        if let Some(old) = old {
-            cx.drop_image(old, Some(window));
+        if cached {
+            self.art.finish(generation, None);
+            return;
         }
-        if let Some(request) = self.art.request.as_ref() {
-            let url = request.url.clone();
+        if let Some(url) = key.url.clone() {
+            let size = key.size;
             let worker = cx.background_executor().spawn(async move {
                 let mut pixels = load_cover(&url, size)?;
                 // GPUI's sprite atlas consumes BGRA, image decoders return RGBA.
@@ -133,6 +242,116 @@ impl MediaView {
         }
     }
 
+    fn drop_face(&mut self, index: usize, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(image) = self.faces[index].take().and_then(|face| face.image) {
+            cx.drop_image(image, window);
+        }
+    }
+
+    fn update_faces(
+        &mut self,
+        track: &MediaPlayer,
+        size: u32,
+        now: Instant,
+        profile: Profile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Pose; 2] {
+        let key = CoverRequest {
+            service: track.service.clone(),
+            track_id: track.track_id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            url: track.art_url.clone(),
+            size,
+        };
+        let mut poses = [Pose::REST; 2];
+        if let Some(switching) = &self.switching {
+            let (sample, complete) = switching.sample(now);
+            if complete || profile.duration.is_zero() {
+                self.switching = None;
+                self.drop_face(1 - self.selected, Some(window), cx);
+            } else {
+                poses = sample;
+            }
+        }
+        let current = self.selected;
+        let other = 1 - current;
+        let matches = |index: usize| {
+            self.faces[index]
+                .as_ref()
+                .is_some_and(|face| face.key == key)
+        };
+        let (same, reverse) = (matches(current), matches(other));
+        self.update_art(&key, same || reverse, cx);
+        if same {
+            self.faces[current]
+                .as_mut()
+                .unwrap()
+                .icon
+                .clone_from(&track.app_icon);
+        } else if reverse || !self.art.pending {
+            let direction = self
+                .scroll_target
+                .as_ref()
+                .filter(|(service, _)| service == &key.service)
+                .map_or_else(Point::default, |(_, direction)| *direction);
+            let no_switch = self.faces[current].as_ref().is_none_or(|face| {
+                CoverRequest {
+                    size,
+                    ..face.key.clone()
+                } == key
+            });
+            if profile.duration.is_zero() || no_switch {
+                self.drop_face(current, Some(window), cx);
+                self.drop_face(other, Some(window), cx);
+                self.switching = None;
+                poses = [Pose::REST; 2];
+                self.faces[current] = Some(Face {
+                    key,
+                    icon: track.app_icon.clone(),
+                    image: self.art.texture.take(),
+                });
+            } else if let Some(switching) = self.switching.as_mut().filter(|_| !reverse) {
+                // Free one of the two layers quickly before revealing a third track.
+                if !switching.finishing {
+                    let remaining = switching
+                        .profile
+                        .duration
+                        .saturating_sub(now - switching.start);
+                    switching.profile.duration = (profile.duration / 4).min(remaining);
+                    switching.from = poses;
+                    switching.start = now;
+                    switching.finishing = true;
+                }
+            } else {
+                if !reverse {
+                    self.faces[other] = Some(Face {
+                        key,
+                        icon: track.app_icon.clone(),
+                        image: self.art.texture.take(),
+                    });
+                }
+                let switching = Switch::new(poses, current, direction, reverse, now, profile);
+                poses = switching.from;
+                self.switching = Some(switching);
+                self.selected = other;
+                self.scroll_target = None;
+            }
+        }
+        if self.faces[self.selected]
+            .as_ref()
+            .is_some_and(|face| face.key.service == track.service && !self.art.pending)
+        {
+            self.scroll_target = None;
+        }
+        if self.switching.is_some() && window.is_visible() {
+            window.request_animation_frame();
+        }
+        poses
+    }
+
     fn schedule_tick(&mut self, delay: Duration, window: &Window, cx: &mut Context<Self>) {
         if self.tick_pending || !window.is_visible() {
             return;
@@ -155,7 +374,7 @@ impl MediaView {
         delta: ScrollDelta,
         model: &Entity<ShellState>,
         island: WindowHandle<Island>,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> bool {
         let Some(media) = model
             .read(cx)
@@ -171,11 +390,8 @@ impl MediaView {
             ScrollDelta::Pixels(p) => point(f32::from(p.x) / 30., f32::from(p.y) / 30.),
             ScrollDelta::Lines(p) => point(p.x / 3., p.y / 3.),
         };
-        let delta = if axis.y.abs() >= axis.x.abs() {
-            -axis.y
-        } else {
-            -axis.x
-        };
+        let vertical = axis.y.abs() >= axis.x.abs();
+        let delta = if vertical { -axis.y } else { -axis.x };
         if !delta.is_finite() || delta == 0. {
             return false;
         }
@@ -199,7 +415,17 @@ impl MediaView {
                 .position(|p| p.service == current.service)
                 .unwrap_or(0);
             let next = (from as isize + steps).rem_euclid(media.players.len() as isize) as usize;
+            if from == next {
+                return true;
+            }
             let service = media.players[next].service.clone();
+            let sign = delta.signum();
+            let direction = if vertical {
+                point(0., sign)
+            } else {
+                point(sign, 0.)
+            };
+            self.scroll_target = Some((service.clone(), direction));
             let _ = island.update(cx, |island, window, cx| {
                 island.select_media_service(&service, window, cx);
             });
@@ -208,27 +434,28 @@ impl MediaView {
     }
 }
 
-pub(in crate::gpui_shell) fn render(
-    model: &Entity<ShellState>,
+#[allow(clippy::too_many_arguments)] // circle render plumbing
+pub(super) fn render(
+    media: &Media,
     frame: Size<Pixels>,
     scale: f32,
     expansion: f32,
     surface: &str,
+    settings: &Settings,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let state = model.read(cx);
-    let Some(track) = selected_player(model, window, cx)
-        .filter(|m| !m.title.trim().is_empty() && !m.service.trim().is_empty())
-        .cloned()
-    else {
+    // Read the snapshot supplied by Circles::refresh to avoid subscribing to the
+    // island's decorative frames or unrelated shell model updates.
+    let Some(track) = media.track.as_deref() else {
         return div().into_any_element();
     };
+    let model = &media.model;
     let p = Progress {
         position_us: track.position_us,
         length_us: track.length_us,
         status: track.status,
-        started_at: Some(state.media_observed_at),
+        started_at: Some(media.observed_at),
     };
     let now = Instant::now();
     let fraction = interpolated_progress(&p, now);
@@ -256,10 +483,56 @@ pub(in crate::gpui_shell) fn render(
         expansion.into(),
     );
     let art_px = px(geo.art.size as f32);
-    let service = track.service.clone();
-    let track_name = track.title.clone();
-    let url = track.art_url.clone();
-    let icon = track.app_icon.clone();
+    let art_origin = point(px(geo.art.x as f32), px(geo.art.y as f32));
+    let tex_size = (expanded_art * window.scale_factor())
+        .round()
+        .clamp(1., 1024.) as u32;
+    let view = window.use_keyed_state(
+        "media-circle-state",
+        cx,
+        |window, cx: &mut Context<MediaView>| {
+            cx.observe_window_visibility(window, |_, _, window, cx| {
+                if window.is_visible() {
+                    cx.notify();
+                }
+            })
+            .detach();
+            cx.on_release(|view, cx| {
+                view.drop_face(0, None, cx);
+                view.drop_face(1, None, cx);
+            })
+            .detach();
+            MediaView::default()
+        },
+    );
+    let profile = Transition::ContentIn.resolve(
+        settings.motion,
+        window.is_visible() && !cx.reduce_motion(),
+        settings.animation_ms,
+    );
+    let poses = view.update(cx, |this, cx| {
+        let poses = this.update_faces(track, tex_size, now, profile, window, cx);
+        if p.status == PlaybackStatus::Playing {
+            if p.length_us.is_some_and(|n| n > 0) && fraction < 1. {
+                this.schedule_tick(Duration::from_millis(50), window, cx);
+            } else if p.length_us.is_none_or(|n| n <= 0) && expansion > 0.7 {
+                this.schedule_tick(Duration::from_secs(1), window, cx);
+            }
+        }
+        poses
+    });
+    let faces = &view.read(cx).faces;
+    let mut images = [None, None];
+    let layers = std::array::from_fn::<_, 2, _>(|i| {
+        faces[i].as_ref().map(|face| {
+            images[i] = face.image.clone();
+            (
+                face.key.title.clone(),
+                face.key.artist.clone(),
+                face.icon.clone(),
+            )
+        })
+    });
     let mut root = div()
         .id("media-circle-content")
         .relative()
@@ -286,47 +559,57 @@ pub(in crate::gpui_shell) fn render(
         .collect::<Vec<_>>();
         let tooltip =
             move |_: &mut Window, cx: &mut App| cx.new(|_| TrackTooltip(lines.clone())).into();
-        let title = div()
+        let mut labels = div()
             .id("track-title")
             .w_full()
-            .truncate()
-            .text_center()
-            .font_family("Noto Sans")
-            .font_weight(FontWeight::BOLD)
-            .text_size(px(title_size))
-            .line_height(px(title_size * 1.2))
-            .map(|d| {
-                styles::apply(
-                    cx,
-                    &format!("{hover} box box label.circle-scaled-text.media-circle-title"),
-                    d,
-                )
-            })
-            .tooltip(tooltip)
-            .child(track.title.clone());
-        let labels = div()
-            .w_full()
-            .child(title)
-            .when_some(track.artist.clone(), |s, artist| {
-                s.child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_center()
-                        .text_size(px(artist_size))
-                        .line_height(px(artist_size * 1.2))
-                        .text_color(muted.opacity(0.65))
-                        .map(|d| styles::apply(cx, &format!("{hover} box box label.circle-scaled-text.dim-label.media-circle-artist"), d))
-                        .child(artist),
-                )
-            });
+            .relative()
+            .h(px((title_size + artist_size) * 1.2))
+            .tooltip(tooltip);
+        for (i, face) in layers.iter().enumerate() {
+            let (title, artist) = match face {
+                Some((title, artist, _)) => (title, artist),
+                None if i == 0 && layers[1].is_none() => (&track.title, &track.artist),
+                None => continue,
+            };
+            let Pose { offset, opacity } = poses[i];
+            labels = labels.child(
+                div()
+                    .absolute()
+                    .left(px(offset.x * 8. * scale))
+                    .top(px(offset.y * 8. * scale))
+                    .w_full()
+                    .opacity(opacity)
+                    .text_center()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family("Noto Sans")
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(title_size))
+                            .line_height(px(title_size * 1.2))
+                            .map(|d| styles::apply(cx, &format!("{hover} box box label.circle-scaled-text.media-circle-title"), d))
+                            .child(title.clone()),
+                    )
+                    .when_some(artist.clone(), |s, artist| {
+                        s.child(
+                            div()
+                                .truncate()
+                                .text_size(px(artist_size))
+                                .line_height(px(artist_size * 1.2))
+                                .text_color(muted.opacity(0.65))
+                                .map(|d| styles::apply(cx, &format!("{hover} box box label.circle-scaled-text.dim-label.media-circle-artist"), d))
+                                .child(artist),
+                        )
+                    }),
+            );
+        }
         let mut transport = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px((4. * scale).round()));
         for action in [Transport::Previous, Transport::Toggle, Transport::Next] {
-            transport = transport.child(action.button(model, &track, scale, colors, &hover, cx));
+            transport = transport.child(action.button(model, track, scale, colors, &hover, cx));
         }
         root = root.child(
             div()
@@ -370,51 +653,52 @@ pub(in crate::gpui_shell) fn render(
             );
         }
     }
-    let tex_size = (expanded_art * window.scale_factor())
-        .round()
-        .clamp(1., 1024.) as u32;
-    let view = window.use_keyed_state(
-        "media-circle-state",
-        cx,
-        |window, cx: &mut Context<MediaView>| {
-            cx.observe_window_visibility(window, |_, _, window, cx| {
-                if window.is_visible() {
-                    cx.notify();
-                }
-            })
-            .detach();
-            cx.on_release(|view, cx| {
-                if let Some(image) = view.art.texture.take() {
-                    cx.drop_image(image, None);
-                }
-            })
-            .detach();
-            MediaView::default()
-        },
-    );
-    let image = view.update(cx, |this, cx| {
-        this.update_art(&service, &track_name, url.as_deref(), tex_size, window, cx);
-        if p.status == PlaybackStatus::Playing {
-            if p.length_us.is_some_and(|n| n > 0) && fraction < 1. {
-                this.schedule_tick(Duration::from_millis(50), window, cx);
-            } else if p.length_us.is_none_or(|n| n <= 0) && expansion > 0.7 {
-                this.schedule_tick(Duration::from_secs(1), window, cx);
-            }
-        }
-        this.art.texture.clone()
-    });
-    let art_origin = point(px(geo.art.x as f32), px(geo.art.y as f32));
-    if image.is_none() {
+    for (i, face) in layers.iter().enumerate() {
+        let icon = match face {
+            Some((_, _, icon)) => icon,
+            None if i == 0 && layers[1].is_none() => &track.app_icon,
+            None => continue,
+        };
+        let Pose { offset, opacity } = poses[i];
+        let shift = offset.map(|v| art_px * 0.12 * v);
         root = root.child(
             div()
                 .absolute()
                 .left(art_origin.x)
                 .top(art_origin.y)
                 .size(art_px)
-                .child(
+                .opacity(opacity)
+                .child(if let Some(image) = images[i].take() {
+                    canvas(
+                        |_, _, _| {},
+                        move |art, _, window, _| {
+                            // Pan inside a fixed circular aperture, with enough overscan
+                            // to keep the cropped image filling it throughout the slide.
+                            let margin = shift.x.abs().max(shift.y.abs());
+                            let shifted = Bounds::new(
+                                art.origin + shift - point(margin, margin),
+                                art.size + size(margin * 2., margin * 2.),
+                            );
+                            let level = usize::from(art_px > px(diameter * 1.5));
+                            if let Err(error) = window.paint_image(
+                                art,
+                                shifted,
+                                (art_px / 2.).into(),
+                                image,
+                                level,
+                                false,
+                            ) {
+                                log::debug!("cannot paint media artwork: {error}");
+                            }
+                        },
+                    )
+                    .size_full()
+                    .into_any_element()
+                } else {
                     icons::foreign(icon.as_deref(), Icon::Executable, px(expanded_art), text)
-                        .in_circle(art_px),
-                ),
+                        .in_circle(art_px)
+                        .into_any_element()
+                }),
         );
     }
     let model = model.clone();
@@ -422,15 +706,6 @@ pub(in crate::gpui_shell) fn render(
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                if let Some(image) = image {
-                    let art = Bounds::new(bounds.origin + art_origin, size(art_px, art_px));
-                    let level = usize::from(art_px > px(diameter * 1.5));
-                    if let Err(error) =
-                        window.paint_image(art, art, (art_px / 2.).into(), image, level, false)
-                    {
-                        log::debug!("cannot paint media artwork: {error}");
-                    }
-                }
                 let mut stroke = |fraction, color| {
                     paint_track(
                         geo.track,
@@ -674,6 +949,7 @@ mod tests {
         let mut stream = MediaPlayer {
             player: "radio".into(),
             service: "org.mpris.MediaPlayer2.radio".into(),
+            track_id: None,
             title: "On air".into(),
             artist: None,
             album: None,
@@ -698,31 +974,53 @@ mod tests {
     }
 
     #[test]
-    fn late_cover_and_failed_new_cover_leave_only_the_current_fallback() {
+    fn late_cover_cannot_replace_the_latest_request() {
         let mut art = Artwork::default();
         let texture = Arc::new(RenderImage::new([image::Frame::new(
             image::RgbaImage::new(1, 1),
         )]));
-        let (first, _) = art
-            .change("player", "Old track", Some("file:///cover.png"), 90)
-            .unwrap();
+        let mut key = CoverRequest {
+            service: "player".into(),
+            track_id: Some("/tracks/old".into()),
+            title: "Old track".into(),
+            artist: None,
+            album: None,
+            url: Some("file:///cover.png".into()),
+            size: 90,
+        };
+        let first = art.change(&key).unwrap();
         assert!(art.finish(first, Some(texture.clone())));
-        let (current, released) = art
-            .change("player", "New track", Some("file:///cover.png"), 90)
-            .unwrap();
-        assert_eq!(released.unwrap().id, texture.id);
-        assert!(
-            art.texture.is_none(),
-            "fall back while the new cover is loading"
-        );
+        key.track_id = Some("/tracks/new".into());
+        let current = art.change(&key).unwrap();
+        assert!(art.pending);
         assert!(!art.finish(first, Some(texture)));
         assert!(art.finish(current, None));
+        assert!(!art.pending);
         assert!(art.texture.is_none());
-        assert!(
-            art.change("player", "New track", Some("file:///cover.png"), 90)
-                .is_none()
-        );
-        assert!(art.change("player", "New track", None, 90).is_some());
+        assert!(art.change(&key).is_none());
+        key.url = None;
+        assert!(art.change(&key).is_some());
         assert!(!art.finish(current, None));
+    }
+
+    #[test]
+    fn directional_switch_reverses_from_both_painted_poses_and_settles() {
+        let profile = Profile::CONTENT_IN;
+        let start = Instant::now();
+        let down = point(0., 1.);
+        let forward = Switch::new([Pose::REST; 2], 0, down, false, start, profile);
+        assert_eq!(
+            forward.sample(start),
+            ([Pose::REST, Pose::hidden(down * -1.)], false)
+        );
+        let middle = start + profile.duration / 2;
+        let (poses, complete) = forward.sample(middle);
+        assert!(!complete && poses[0].offset.y > 0. && poses[1].offset.y < 0.);
+        let reverse = Switch::new(poses, 1, down * -1., true, middle, profile);
+        assert_eq!(reverse.sample(middle), (poses, false));
+        assert_eq!(
+            reverse.sample(middle + profile.duration),
+            ([Pose::REST, Pose::hidden(down * -1.)], true)
+        );
     }
 }

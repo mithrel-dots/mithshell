@@ -411,6 +411,7 @@ mod tests {
     fn browsing_wraps_relative_to_the_selected_player_and_preserves_playback() {
         let player = |service: &str, status| MediaPlayer {
             service: service.into(),
+            track_id: None,
             player: service.into(),
             title: service.into(),
             artist: None,

@@ -263,7 +263,14 @@ impl Circles {
                 let margin = surface::anchor_margin(placement, side);
                 if handle.read(cx).is_ok_and(|view| view.margin == margin) {
                     let _ = handle.update(cx, |view, window, cx| {
-                        view.refresh(placement, spec, &self.model, window, cx);
+                        view.refresh(
+                            placement,
+                            spec,
+                            &self.model,
+                            self.selected_service.as_deref(),
+                            window,
+                            cx,
+                        );
                     });
                     continue;
                 }
@@ -277,6 +284,7 @@ impl Circles {
                 spec,
                 frame,
                 &self.model,
+                self.selected_service.as_deref(),
                 &self.tray_ui,
                 &self.settings,
                 cx.weak_entity(),
