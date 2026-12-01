@@ -28,6 +28,7 @@ use crate::{
         geometry::{ART_SCALE, MediaGeometry, PADDING, ProgressTrack},
         progress::{Progress, interpolated_progress, time_readout},
     },
+    motion::duration::{MEDIA_SCROLL_COOLDOWN, MEDIA_SCROLL_IDLE},
     state::{MediaPlayer, PlaybackStatus},
     theme::Generation,
 };
@@ -189,6 +190,51 @@ impl Switch {
 }
 
 #[derive(Default)]
+struct ScrollGate {
+    last_input: Option<Instant>,
+    blocked_until: Option<Instant>,
+    pending: Point<f32>,
+}
+
+impl ScrollGate {
+    fn step(&mut self, now: Instant, delta: ScrollDelta) -> Option<Point<f32>> {
+        // GPUI's Wayland backend reports a wheel detent as three lines.
+        let axis = match delta {
+            ScrollDelta::Pixels(p) => point(f32::from(p.x) / 30., f32::from(p.y) / 30.),
+            ScrollDelta::Lines(p) => point(p.x / 3., p.y / 3.),
+        };
+        let (direction, amount) = if axis.y.abs() >= axis.x.abs() {
+            (point(0., -axis.y.signum()), axis.y.abs())
+        } else {
+            (point(-axis.x.signum(), 0.), axis.x.abs())
+        };
+        if !amount.is_finite() || amount == 0. {
+            return None;
+        }
+
+        let idle = self
+            .last_input
+            .replace(now)
+            .is_none_or(|last| now - last >= MEDIA_SCROLL_IDLE);
+        if self.blocked_until.is_some_and(|until| !idle || now < until) {
+            return None;
+        }
+        self.blocked_until = None;
+        if idle || self.pending.x * direction.x + self.pending.y * direction.y <= 0. {
+            self.pending = Point::default();
+        }
+        self.pending += direction * amount;
+        if self.pending.x.abs().max(self.pending.y.abs()) < 1. {
+            return None;
+        }
+
+        self.pending = Point::default();
+        self.blocked_until = Some(now + MEDIA_SCROLL_COOLDOWN);
+        Some(direction)
+    }
+}
+
+#[derive(Default)]
 struct MediaView {
     art: Artwork,
     loading: Option<gpui::Task<()>>,
@@ -197,7 +243,7 @@ struct MediaView {
     switching: Option<Switch>,
     scroll_target: Option<(String, Point<f32>)>,
     tick_pending: bool,
-    wheel: f32,
+    wheel: ScrollGate,
 }
 
 impl MediaView {
@@ -253,7 +299,7 @@ impl MediaView {
         track: &MediaPlayer,
         size: u32,
         now: Instant,
-        profile: Profile,
+        profile: impl Fn(Transition) -> Profile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> [Pose; 2] {
@@ -266,6 +312,16 @@ impl MediaView {
             url: track.art_url.clone(),
             size,
         };
+        let profile = profile(
+            if self.faces[self.selected]
+                .as_ref()
+                .is_some_and(|face| face.key.service != track.service)
+            {
+                Transition::MediaPlayerSwitch
+            } else {
+                Transition::MediaTrackSwitch
+            },
+        );
         let mut poses = [Pose::REST; 2];
         if let Some(switching) = &self.switching {
             let (sample, complete) = switching.sample(now);
@@ -334,6 +390,13 @@ impl MediaView {
                     });
                 }
                 let switching = Switch::new(poses, current, direction, reverse, now, profile);
+                if direction != Point::default() {
+                    // A long profile or late cover decode can outlast the initial cooldown.
+                    self.wheel.blocked_until = self
+                        .wheel
+                        .blocked_until
+                        .map(|until| until.max(now + profile.duration));
+                }
                 poses = switching.from;
                 self.switching = Some(switching);
                 self.selected = other;
@@ -382,26 +445,10 @@ impl MediaView {
             .as_ref()
             .filter(|m| m.players.len() >= 2)
         else {
-            self.wheel = 0.;
+            self.wheel = ScrollGate::default();
             return false;
         };
-        // The pinned Wayland backend emits three lines or 30 logical pixels per wheel detent.
-        let axis = match delta {
-            ScrollDelta::Pixels(p) => point(f32::from(p.x) / 30., f32::from(p.y) / 30.),
-            ScrollDelta::Lines(p) => point(p.x / 3., p.y / 3.),
-        };
-        let vertical = axis.y.abs() >= axis.x.abs();
-        let delta = if vertical { -axis.y } else { -axis.x };
-        if !delta.is_finite() || delta == 0. {
-            return false;
-        }
-        if delta.signum() != self.wheel.signum() {
-            self.wheel = 0.;
-        }
-        self.wheel += delta;
-        let steps = self.wheel.trunc().clamp(-32., 32.) as isize;
-        self.wheel = self.wheel.fract();
-        if steps != 0 {
+        if let Some(direction) = self.wheel.step(Instant::now(), delta) {
             let selected = island
                 .read(cx)
                 .ok()
@@ -414,17 +461,9 @@ impl MediaView {
                 .iter()
                 .position(|p| p.service == current.service)
                 .unwrap_or(0);
-            let next = (from as isize + steps).rem_euclid(media.players.len() as isize) as usize;
-            if from == next {
-                return true;
-            }
+            let step = (direction.x + direction.y) as isize;
+            let next = (from as isize + step).rem_euclid(media.players.len() as isize) as usize;
             let service = media.players[next].service.clone();
-            let sign = delta.signum();
-            let direction = if vertical {
-                point(0., sign)
-            } else {
-                point(sign, 0.)
-            };
             self.scroll_target = Some((service.clone(), direction));
             let _ = island.update(cx, |island, window, cx| {
                 island.select_media_service(&service, window, cx);
@@ -505,11 +544,10 @@ pub(super) fn render(
             MediaView::default()
         },
     );
-    let profile = Transition::ContentIn.resolve(
-        settings.motion,
-        window.is_visible() && !cx.reduce_motion(),
-        settings.animation_ms,
-    );
+    let enabled = window.is_visible() && !cx.reduce_motion();
+    let profile = |transition: Transition| {
+        transition.resolve(settings.motion, enabled, settings.animation_ms)
+    };
     let poses = view.update(cx, |this, cx| {
         let poses = this.update_faces(track, tex_size, now, profile, window, cx);
         if p.status == PlaybackStatus::Playing {
@@ -943,6 +981,37 @@ impl Render for TrackTooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_waits_for_both_cooldown_and_idle_and_touchpad_accumulates() {
+        let mut gate = ScrollGate::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let down = point(0., 1.);
+        let notch = ScrollDelta::Lines(point(0., -3.));
+        let flick = ScrollDelta::Pixels(point(px(0.), px(-16.)));
+
+        assert_eq!(gate.step(at(0), notch), Some(down));
+        assert_eq!(gate.step(at(59), notch), None);
+        assert_eq!(gate.step(at(350), notch), Some(down));
+        assert_eq!(gate.step(at(640), notch), None);
+        assert_eq!(gate.step(at(700), notch), None, "gesture is still active");
+        assert_eq!(
+            gate.step(at(850), flick),
+            None,
+            "small flick is below threshold"
+        );
+        assert_eq!(
+            gate.step(at(1010), flick),
+            None,
+            "idle resets a partial flick"
+        );
+        assert_eq!(gate.step(at(1040), flick), Some(down));
+        assert_eq!(
+            gate.step(at(1550), ScrollDelta::Lines(point(12., 0.))),
+            Some(point(-1., 0.))
+        );
+    }
 
     #[test]
     fn play_only_stream_starts_without_invoking_play_pause() {

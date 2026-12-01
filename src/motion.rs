@@ -23,6 +23,8 @@ pub enum Transition {
     TrayExit,
     MediaEnter,
     MediaExit,
+    MediaPlayerSwitch,
+    MediaTrackSwitch,
     HoverEnter,
     ContainerExpand,
     ContainerCollapse,
@@ -36,6 +38,14 @@ impl Transition {
     fn defaults(self, modern: bool) -> Profile {
         match self {
             Self::MediaEnter | Self::MediaExit => Profile::PEEK_ENTER,
+            Self::MediaPlayerSwitch => Profile {
+                duration: duration::MEDIA_PLAYER_SWITCH,
+                ..Profile::CONTENT_IN
+            },
+            Self::MediaTrackSwitch => Profile {
+                duration: duration::MEDIA_TRACK_SWITCH,
+                ..Profile::CONTENT_IN
+            },
             Self::PeekEnter | Self::TrayEnter if modern => Profile::PEEK_ENTER,
             Self::PeekExit | Self::TrayExit if modern => Profile::PEEK_EXIT,
             Self::PeekEnter | Self::TrayEnter | Self::IslandOpen => Profile::ISLAND_EXPAND,
@@ -67,7 +77,7 @@ impl Transition {
             Self::HoverEnter => config.hover_enter,
             Self::ContainerExpand => config.container_expand,
             Self::ContainerCollapse => config.container_collapse,
-            Self::ContentIn => config.content_in,
+            Self::ContentIn | Self::MediaPlayerSwitch | Self::MediaTrackSwitch => config.content_in,
             Self::ContentOut => config.content_out,
             Self::IslandFadeIn => config.island_fade_in,
             Self::IslandFadeOut => config.island_fade_out,
@@ -139,6 +149,11 @@ pub mod duration {
 
     /// Delay before island content fades in after its container starts expanding.
     pub const ISLAND_ENTER_FADE_DELAY: Duration = SHORT2;
+
+    pub const MEDIA_PLAYER_SWITCH: Duration = Duration::from_millis(240);
+    pub const MEDIA_TRACK_SWITCH: Duration = Duration::from_millis(220);
+    pub const MEDIA_SCROLL_COOLDOWN: Duration = Duration::from_millis(350);
+    pub const MEDIA_SCROLL_IDLE: Duration = SHORT3;
 }
 
 /// Monotone, non-overshooting Material 3 cubic-bezier easing tokens.
@@ -496,6 +511,25 @@ mod tests {
                 assert_eq!(transition.resolve(config, true, 280), Profile::PEEK_ENTER);
                 assert!(transition.resolve(config, false, 280).duration.is_zero());
             }
+        }
+    }
+
+    #[test]
+    fn media_switches_scale_their_distinct_durations_and_respect_reduced_motion() {
+        let config = Some(crate::config::MotionConfig {
+            duration_scale: 1.5,
+            ..Default::default()
+        });
+        for (transition, ms) in [
+            (Transition::MediaPlayerSwitch, 240),
+            (Transition::MediaTrackSwitch, 220),
+        ] {
+            assert_eq!(transition.resolve(None, true, 280).duration.as_millis(), ms);
+            assert_eq!(
+                transition.resolve(config, true, 280).duration.as_millis(),
+                ms * 3 / 2
+            );
+            assert!(transition.resolve(config, false, 280).duration.is_zero());
         }
     }
 
