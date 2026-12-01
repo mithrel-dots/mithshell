@@ -288,19 +288,31 @@ struct Line {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
 }
 
+/// One line such as "Go · 228 lines · 6.7 KiB"; the title already names the file.
+fn compact_metadata(fields: &[(String, String)]) -> String {
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let lines = field("Lines").map(|n| format!("{n} lines"));
+    [
+        field("Type").filter(|&kind| kind != "Text"),
+        field("Language"),
+        lines.as_deref(),
+        field("Resolution"),
+        field("Duration"),
+        field("Size"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 fn prepare(data: PreviewData) -> Result<Prepared, String> {
-    let metadata = data
-        .metadata
-        .chunks(2)
-        .map(|fields| {
-            fields
-                .iter()
-                .map(|(k, v)| format!("{} {v}", k.to_uppercase()))
-                .collect::<Vec<_>>()
-                .join("  //  ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let metadata = compact_metadata(&data.metadata);
     let body = match data.content {
         PreviewContent::Image(image) | PreviewContent::VideoThumbnail(image) => {
             Body::Picture(texture(image)?)
@@ -585,42 +597,21 @@ impl SearchView {
                         .child(row.description.clone()),
                 ));
             }
-            let category = if row.category.is_empty() {
-                "uncategorized"
-            } else {
-                &row.category
-            };
-            let metadata = match &self.preview.result {
-                Some(Ok(data)) => data.metadata.as_str(),
-                Some(Err(_)) => "PREVIEW ERROR",
-                None if row.preview_path.is_empty() => "NO FILE PREVIEW",
-                None => "LOADING FILE METADATA",
-            };
-            panel = panel
-                .child(
+            // Errors already fill the body below.
+            if let Some(Ok(Prepared { metadata, .. })) = &self.preview.result
+                && !metadata.is_empty()
+            {
+                panel = panel.child(
                     div()
+                        .truncate()
                         .text_size(rems(10. / 16.))
                         .line_height(rems(13. / 16.))
                         .map(|d| {
                             styles::apply(cx, &format!("{PANEL} label.search-preview-file-meta"), d)
                         })
                         .child(metadata.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(rems(10. / 16.))
-                        .line_height(rems(13. / 16.))
-                        .map(|d| {
-                            styles::apply(cx, &format!("{PANEL} label.search-preview-meta"), d)
-                        })
-                        .child(format!(
-                            "{}  //  {category}\nSCORE {:.3}  //  FRECENCY {:.3}",
-                            row.plugin, row.score, row.frecency_score
-                        ))
-                        .when(!row.preview_path.is_empty(), |d| {
-                            d.child(div().truncate().child(row.preview_path.clone()))
-                        }),
                 );
+            }
         } else {
             panel = panel.child(styles::apply(
                 cx,
@@ -796,6 +787,38 @@ impl SearchView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_collapses_to_one_line_without_the_file_name() {
+        let line = |fields: &[(&str, &str)]| {
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            compact_metadata(&fields)
+        };
+        let text = [
+            ("File", "oncall.go"),
+            ("Type", "Text"),
+            ("Size", "6.7 KiB"),
+            ("Language", "Go"),
+            ("Lines", "228"),
+            ("Encoding", "UTF-8"),
+        ];
+        assert_eq!(line(&text), "Go · 228 lines · 6.7 KiB");
+        let image = [
+            ("File", "a.png"),
+            ("Type", "Image"),
+            ("Size", "2 MiB"),
+            ("Resolution", "640 x 480"),
+            ("Format", "PNG"),
+        ];
+        assert_eq!(line(&image), "Image · 640 x 480 · 2 MiB");
+        assert_eq!(
+            line(&[("File", "x.bin"), ("Type", "Binary"), ("Size", "1 KiB")]),
+            "Binary · 1 KiB"
+        );
+    }
 
     #[test]
     fn textures_preserve_rgb_and_alpha_without_copying_row_padding() {
