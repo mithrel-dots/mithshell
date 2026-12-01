@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
-    StrikethroughStyle, TextRenderingMode, UnderlineStyle, px,
+    StrikethroughStyle, TextRenderingMode, UnderlineStyle, point, px,
 };
 use anyhow::Context as _;
 use collections::{FxHashMap, FxHashSet};
@@ -237,6 +237,7 @@ pub struct TextSystem {
     font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
+    glyph_ink_centers: RwLock<FxHashMap<RenderGlyphParams, Point<f32>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
@@ -260,6 +261,7 @@ impl TextSystem {
             platform_text_system,
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
+            glyph_ink_centers: RwLock::default(),
             font_ids_by_font: RwLock::default(),
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
@@ -401,6 +403,11 @@ impl TextSystem {
         Ok(self.read_metrics(font_id, |metrics| {
             (bounds / metrics.units_per_em as f32 * font_size.0).map(px)
         }))
+    }
+
+    /// Find a character's glyph in this exact font, without font fallback.
+    pub fn glyph_for_char(&self, font_id: FontId, character: char) -> Option<GlyphId> {
+        self.platform_text_system.glyph_for_char(font_id, character)
     }
 
     /// Get the advance width for the given character, in the given font and size.
@@ -552,6 +559,33 @@ impl TextSystem {
         let raster_bounds = self.raster_bounds(params)?;
         self.platform_text_system
             .rasterize_glyph(params, raster_bounds)
+    }
+
+    /// Center of the visible ink within a monochrome glyph's atlas tile.
+    pub(crate) fn glyph_ink_center(&self, params: &RenderGlyphParams) -> Result<Point<f32>> {
+        if let Some(center) = self.glyph_ink_centers.read().get(params) {
+            return Ok(*center);
+        }
+        let (size, bytes) = self.rasterize_glyph(params)?;
+        let width = size.width.0 as usize;
+        let height = size.height.0 as usize;
+        let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+        for (i, &coverage) in bytes.iter().enumerate() {
+            if coverage >= 128 {
+                let (x, y) = (i % width, i / width);
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x + 1);
+                bottom = bottom.max(y + 1);
+            }
+        }
+        let center = if right == 0 {
+            point(width as f32 / 2., height as f32 / 2.)
+        } else {
+            point((left + right) as f32 / 2., (top + bottom) as f32 / 2.)
+        };
+        self.glyph_ink_centers.write().insert(params.clone(), center);
+        Ok(center)
     }
 
     /// Returns the dilation level to use for a glyph painted in the given color.

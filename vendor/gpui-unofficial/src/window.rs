@@ -5316,11 +5316,35 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
+        self.paint_glyph_at(origin.scale(self.scale_factor()), font_id, glyph_id, font_size, color, false)
+    }
+
+    /// Paint a monochrome glyph centered on the rasterized glyph rather than its baseline.
+    pub fn paint_centered_glyph(
+        &mut self,
+        frame: Bounds<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> Result<()> {
+        self.paint_glyph_at(self.snap_bounds(frame).center(), font_id, glyph_id, font_size, color, true)
+    }
+
+    fn paint_glyph_at(
+        &mut self,
+        origin: Point<ScaledPixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+        centered: bool,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
         let scale_factor = self.scale_factor();
-        let glyph_origin = origin.scale(scale_factor);
+        let glyph_origin = if centered { Point::default() } else { origin };
 
         let quantized_origin = Point::new(
             round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
@@ -5333,7 +5357,7 @@ impl Window {
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        let subpixel_rendering = !centered && self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,
@@ -5355,10 +5379,14 @@ impl Window {
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .expect("Callback above only errors or returns Some");
-            let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
-                size: tile.bounds.size.map(Into::into),
+            let size = tile.bounds.size.map(ScaledPixels::from);
+            let origin = if centered {
+                let ink = self.text_system().glyph_ink_center(&params)?;
+                (origin - ink.map(ScaledPixels)).map(|px| ScaledPixels(round_half_toward_zero(px.0)))
+            } else {
+                integer_origin + raster_bounds.origin.map(Into::into)
             };
+            let bounds = Bounds { origin, size };
             let content_mask = self.snapped_content_mask();
 
             if subpixel_rendering {
