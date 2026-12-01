@@ -320,7 +320,8 @@ def fixture(args, runtime, connector, stack, compositor_pid):
     output("wtype", "-k", "Down")
     def highlighted():
         image = frame(layer)
-        rgb = np.asarray(image, dtype=int)[image.height // 3:, image.width // 2:]
+        # The code well: right of the result list, below the preview title.
+        rgb = np.asarray(image, dtype=int)[image.height * 29 // 100:, image.width * 45 // 100:]
         has_color = lambda color: (np.abs(rgb - color).max(2) < 16).sum() >= 2
         return image if has_color((203, 166, 247)) and has_color((166, 227, 161)) else None
     wait("Rust keyword and string highlight pixels", highlighted).save(args.captures / "text.png")
