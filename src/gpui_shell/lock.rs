@@ -1,17 +1,23 @@
 //! Compositor-enforced session lock, compiled only with the typed Wayland backend.
+mod backdrop;
 mod recovery;
 
-use std::{collections::HashMap, os::fd::AsFd as _, rc::Rc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    os::fd::AsFd as _,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use async_channel::{Receiver, Sender};
 use gpui::{
-    Animation, AnimationExt, App, Context, DisplayId, Entity, FocusHandle, FontWeight, IntoElement,
-    KeyDownEvent, ModifiersChangedEvent, Render, Rgba, Role, TextAlign, TextRun, Window,
+    App, Context, DisplayId, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, Render, RenderImage, Rgba, Role, Task, TextAlign, TextRun, Window,
     WindowHandle, WindowId, WindowOptions, canvas, div, point,
     prelude::*,
     px, rems, rgb,
-    session_lock::{Event, SessionLock},
+    session_lock::{CaptureRequest, Event, SessionLock},
 };
 use serde_json::{Value, json};
 use zeroize::Zeroize;
@@ -19,11 +25,12 @@ use zeroize::Zeroize;
 use super::{icons::Icon, styles};
 
 use crate::{
-    config::AppConfig,
+    config::{AppConfig, LockConfig},
     lock::{
         self, AuthAnswer, AuthAttempt, AuthEvent, AuthRequest, LockIntent, Outcome,
         logind::{self, LogindCommand, LogindEvent, SleepDelay, TrustedUnlock, UnlockTarget},
     },
+    motion::{Easing, Profile, scale_duration},
     state::{Palette, SystemSnapshot, WeatherState},
     system::{self, PowerAction},
 };
@@ -43,6 +50,8 @@ fn format_uptime(seconds: u64) -> String {
 
 pub(super) struct Locker {
     active: Option<Entity<Screen>>,
+    capturing: Option<(CaptureRequest, Task<()>)>,
+    pending_backdrops: backdrop::Backdrops,
     surfaces_ready: bool,
     windows: HashMap<DisplayId, WindowHandle<Screen>>,
     waiters: Vec<Sender<Result<(), String>>>,
@@ -68,6 +77,7 @@ pub(super) struct Presentation {
     weather: Option<WeatherState>,
     scale: f64,
     animation: Duration,
+    backdrop: LockConfig,
 }
 
 impl Presentation {
@@ -77,18 +87,17 @@ impl Presentation {
         system: &SystemSnapshot,
         weather: Option<&WeatherState>,
     ) -> Self {
-        let ms = config
-            .shell
-            .motion
-            .map_or(config.shell.animation_ms, |motion| {
-                (280. * motion.duration_scale).round() as u32
-            });
+        let animation = config.shell.motion.map_or_else(
+            || Duration::from_millis(config.shell.animation_ms.into()),
+            |motion| scale_duration(Duration::from_millis(280), motion.duration_scale),
+        );
         Self {
             palette: palette.clone(),
             system: system.clone(),
             weather: weather.cloned(),
             scale: config.shell.scale,
-            animation: Duration::from_millis(ms.into()),
+            animation,
+            backdrop: config.lock.clone(),
         }
     }
 }
@@ -150,6 +159,8 @@ impl Locker {
             .detach();
             Self {
                 active: None,
+                capturing: None,
+                pending_backdrops: backdrop::Backdrops::default(),
                 surfaces_ready: false,
                 windows: HashMap::new(),
                 waiters: vec![],
@@ -187,7 +198,10 @@ impl Locker {
     }
 
     pub(super) fn blocks_actions(&self) -> bool {
-        self.active.is_some() || self.sleep.is_some() || self.error.is_some()
+        self.active.is_some()
+            || self.capturing.is_some()
+            || self.sleep.is_some()
+            || self.error.is_some()
     }
 
     /// The receiver resolves successfully only after this compositor acknowledged protection.
@@ -208,8 +222,8 @@ impl Locker {
                 self.acknowledge_sleep();
                 return Ok(rx);
             }
-        } else {
-            self.begin(cx).inspect_err(|e| {
+        } else if self.capturing.is_none() || self.sleep.is_some() {
+            self.start_request(cx).inspect_err(|e| {
                 self.error = Some(e.to_string());
                 cx.notify();
             })?;
@@ -219,20 +233,80 @@ impl Locker {
         Ok(rx)
     }
 
-    fn begin(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    fn start_request(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let deadline = Instant::now() + backdrop::CAPTURE_BUDGET;
+        // Claim and arm before capture so a restart takes the recovery path.
+        let capture = self.sleep.is_none()
+            && self.error.is_none()
+            && self.authority_error.is_none()
+            && self.presentation.backdrop.blur_downscale != 0;
+        let recovering = self.claim_and_arm()?;
+        if capture && !recovering && Instant::now() < deadline {
+            let (tx, rx) = async_channel::bounded(1);
+            if let Some(request) = cx.capture_lock_outputs(
+                deadline,
+                Box::new(move |images| {
+                    let _ = tx.try_send(images);
+                }),
+            ) {
+                let settings = self.presentation.backdrop.clone();
+                let executor = cx.background_executor().clone();
+                let task = cx.spawn(async move |this, cx| {
+                    let images = backdrop::prepare(rx, settings, executor, deadline).await;
+                    let _ = this.update(cx, |locker, cx| {
+                        let images = if locker
+                            .capturing
+                            .as_ref()
+                            .is_some_and(|(request, _)| request.is_current())
+                        {
+                            backdrop::before_deadline(images, Instant::now(), deadline)
+                        } else {
+                            backdrop::Backdrops::default()
+                        };
+                        if let Err(error) = locker.begin(images, cx) {
+                            let message = error.to_string();
+                            locker.error = Some(message.clone());
+                            locker.reply(Err(message));
+                            cx.notify();
+                        }
+                    });
+                });
+                self.capturing = Some((request, task));
+                cx.notify();
+                return Ok(());
+            }
+        }
+        self.begin(backdrop::Backdrops::default(), cx)
+    }
+
+    fn claim_and_arm(&mut self) -> Result<bool> {
         self.action_gate.set_locked(true);
         let recovery = self
             .recovery
             .as_ref()
             .context("cannot persist lock restart state")?;
         let claim = self.claim.take().map_or_else(|| recovery.claim(), Ok)?;
+        let pending = recovery.pending()?;
         recovery.arm()?;
-        let (tx, events) = async_channel::unbounded();
-        let native = cx.request_session_lock(Box::new(move |event| {
-            let _ = tx.try_send(event);
-        }))?;
         self.claim = Some(claim);
+        Ok(pending)
+    }
+
+    fn begin(&mut self, images: backdrop::Backdrops, cx: &mut Context<Self>) -> Result<()> {
+        // Cancel the auxiliary connection before requesting the primary lock.
+        self.capturing.take();
+        let (tx, events) = async_channel::unbounded();
+        let native = cx
+            .request_session_lock(Box::new(move |event| {
+                let _ = tx.try_send(event);
+            }))
+            .inspect_err(|_| {
+                self.claim.take();
+            })?;
         self.unlock_target.begin();
+        let visible =
+            images.len() == 0 && (self.presentation.animation.is_zero() || cx.reduce_motion());
+        self.pending_backdrops = images;
         let active = cx.new(|cx| Screen {
             native,
             acquired: false,
@@ -241,6 +315,10 @@ impl Locker {
             focus: cx.focus_handle(),
             intent: LockIntent::Hold,
             exit_ticket: 0,
+            exit_frames: None,
+            windows: HashSet::new(),
+            motion: Fade::settled(f32::from(visible)),
+            backdrops: backdrop::Backdrops::default(),
             authority: None,
             auth: self.auth.clone(),
             attempt: None,
@@ -294,19 +372,26 @@ impl Locker {
         let Some(active) = self.active.clone() else {
             return;
         };
+        let displays = cx.displays();
+        self.pending_backdrops.retain_live(&displays, cx);
+        active.update(cx, |screen, cx| screen.backdrops.retain_live(&displays, cx));
         if !self.surfaces_ready
             || active.read(cx).lost
             || matches!(active.read(cx).intent, LockIntent::Ending { .. })
         {
             return;
         }
-        let displays = cx.displays();
         self.error = None;
         self.windows.retain(|id, handle| {
             if displays.iter().any(|display| display.id() == *id) {
                 return true;
             }
-            let _ = handle.update(cx, |_, w, _| w.remove_window());
+            let _ = handle.update(cx, |screen, w, cx| {
+                let id = w.window_handle().window_id();
+                screen.windows.remove(&id);
+                screen.exit_frame(id, screen.exit_ticket, cx);
+                w.remove_window();
+            });
             false
         });
         // Never filter by configured shell monitors, names, focus or Hyprland IPC.
@@ -318,11 +403,17 @@ impl Locker {
             let options = WindowOptions {
                 kind: active.read(cx).native.surface_kind(),
                 display_id: Some(id),
+                inactive_frame_interval: None,
                 titlebar: None,
                 ..Default::default()
             };
             match cx.open_window(options, |window, cx| {
                 active.update(cx, |screen, cx| {
+                    let id = window.window_handle().window_id();
+                    screen.windows.insert(id);
+                    if let Some(frames) = &mut screen.exit_frames {
+                        frames.insert(id);
+                    }
                     window.focus(&screen.focus, cx);
                     let field = screen.focus.clone();
                     cx.on_blur(&field, window, |screen, w, cx| {
@@ -376,12 +467,17 @@ impl Locker {
         };
         match event {
             Event::ReadyForSurfaces => {
+                let images = self.pending_backdrops.take_for_surfaces(event);
+                active.update(cx, |s, _| s.backdrops = images);
                 self.surfaces_ready = true;
                 self.outputs(cx);
             }
             Event::Locked => {
                 active.update(cx, |s, cx| {
                     s.acquired = true;
+                    if s.intent == LockIntent::Hold {
+                        s.fade_to(1., cx);
+                    }
                     if let LockIntent::Exit {
                         ticket,
                         ready: true,
@@ -400,6 +496,7 @@ impl Locker {
                 }
             }
             Event::Lost => {
+                self.pending_backdrops.take_for_surfaces(event);
                 self.unlock_target.renew();
                 active.update(cx, |s, cx| s.lose(cx));
                 let error = "lost compositor lock authority; recovery required".to_owned();
@@ -407,12 +504,16 @@ impl Locker {
                 self.reply(Err(error));
             }
             Event::Released | Event::Denied => {
+                self.pending_backdrops.take_for_surfaces(event);
                 let relock = active.read(cx).intent.relock_after_release(None);
                 if event == Event::Released && !relock && self.sleep.is_none() {
                     self.hint(false);
                 }
                 self.unlock_target.clear();
-                active.update(cx, |s, cx| s.retire(cx));
+                active.update(cx, |s, cx| {
+                    s.retire(cx);
+                    s.backdrops.clear(cx);
+                });
                 for (_, handle) in self.windows.drain() {
                     let _ = handle.update(cx, |_, w, _| w.remove_window());
                 }
@@ -425,7 +526,7 @@ impl Locker {
                 } else {
                     self.error = None;
                     if relock || self.sleep.is_some() {
-                        if let Err(error) = self.begin(cx) {
+                        if let Err(error) = self.begin(backdrop::Backdrops::default(), cx) {
                             self.error = Some(error.to_string());
                             self.reply(Err(error.to_string()));
                         }
@@ -515,7 +616,11 @@ impl Locker {
                 "release_sent": matches!(s.intent, LockIntent::Ending { .. }) && !s.lost,
                 "outputs": outputs})
         });
-        let Value::Object(status) = json!({"lock_supported":cx.supports_session_lock(), "lock":lock, "lock_error":self.error, "lock_blocked":self.blocks_actions(),
+        let backdrop_outputs = self
+            .active
+            .as_ref()
+            .map_or(0, |screen| screen.read(cx).backdrops.len());
+        let Value::Object(status) = json!({"lock_supported":cx.supports_session_lock(), "lock":lock, "lock_error":self.error, "lock_blocked":self.blocks_actions(), "lock_backdrop_outputs": backdrop_outputs,
             "logind":{"session":self.logind_session, "authority_error":self.authority_error,
             "error":self.logind_error, "inhibitor_error":self.inhibitor_error,
             "preparing_for_sleep":self.sleep.is_some()}})
@@ -541,6 +646,10 @@ struct Screen {
     focus: FocusHandle,
     intent: LockIntent,
     exit_ticket: u64,
+    exit_frames: Option<HashSet<WindowId>>,
+    windows: HashSet<WindowId>,
+    motion: Fade,
+    backdrops: backdrop::Backdrops,
     authority: Option<TrustedUnlock>,
     auth: Sender<AuthRequest>,
     attempt: Option<AuthAttempt>,
@@ -557,7 +666,56 @@ struct Screen {
     presentation: Presentation,
 }
 
+struct Fade {
+    from: f32,
+    to: f32,
+    start: Instant,
+    profile: Profile,
+}
+
+impl Fade {
+    fn settled(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            start: Instant::now(),
+            profile: Profile::CONTENT_IN.with_timing(false, None),
+        }
+    }
+
+    fn sample(&self, now: Instant) -> (f32, bool) {
+        let elapsed = now.saturating_duration_since(self.start);
+        let p = self.profile.progress(elapsed) as f32;
+        (
+            self.from + (self.to - self.from) * p,
+            !self.profile.is_complete(elapsed),
+        )
+    }
+
+    fn toward(&mut self, to: f32, now: Instant, duration: Duration) {
+        let (from, _) = self.sample(now);
+        *self = Self {
+            from,
+            to,
+            start: now,
+            profile: Profile {
+                duration: if from == to { Duration::ZERO } else { duration },
+                easing: Easing::Standard,
+            },
+        };
+    }
+}
+
 impl Screen {
+    fn fade_to(&mut self, to: f32, cx: &App) {
+        let duration = if cx.reduce_motion() {
+            Duration::ZERO
+        } else {
+            self.presentation.animation
+        };
+        self.motion.toward(to, Instant::now(), duration);
+    }
+
     fn held(&self) -> bool {
         self.acquired && !self.lost && self.intent == LockIntent::Hold
     }
@@ -576,11 +734,18 @@ impl Screen {
     }
     fn lose(&mut self, cx: &mut Context<Self>) {
         self.lost = true;
+        self.exit_frames.take();
+        self.backdrops.clear(cx);
         self.retire(cx);
         self.message = "Lock authority lost; use session recovery".to_owned();
     }
     fn hold(&mut self, sleeping: bool, cx: &mut Context<Self>) {
+        let was_exiting = matches!(self.intent, LockIntent::Exit { .. });
         self.intent.request_lock();
+        self.exit_frames.take();
+        if was_exiting && self.acquired {
+            self.fade_to(1., cx);
+        }
         self.sleeping = sleeping;
         self.retire(cx);
     }
@@ -674,17 +839,41 @@ impl Screen {
         self.retire(cx);
         self.authority = authority;
         self.exit_ticket = ticket;
-        let duration = self.presentation.animation;
-        if duration.is_zero() || cx.reduce_motion() {
+        self.fade_to(0., cx);
+        let duration = self.motion.profile.duration;
+        if self.windows.is_empty() || (duration.is_zero() && self.backdrops.len() == 0) {
             self.finish_exit(ticket, cx);
         } else {
+            self.exit_frames = Some(self.windows.clone());
+            // A disabled or failed output may never deliver another frame.
+            // Bound the visual wait; only the existing grant can release.
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(duration).await;
-                let _ = this.update(cx, |s, cx| s.finish_exit(ticket, cx));
+                cx.background_executor()
+                    .timer(duration + Duration::from_millis(100))
+                    .await;
+                let _ = this.update(cx, |s, cx| s.complete_exit_visual(ticket, cx));
             })
             .detach();
+            cx.notify();
         }
     }
+    fn exit_frame(&mut self, id: WindowId, ticket: u64, cx: &mut Context<Self>) {
+        if self.exit_ticket == ticket
+            && let Some(frames) = &mut self.exit_frames
+        {
+            frames.remove(&id);
+            if frames.is_empty() {
+                self.complete_exit_visual(ticket, cx);
+            }
+        }
+    }
+
+    fn complete_exit_visual(&mut self, ticket: u64, cx: &mut Context<Self>) {
+        if self.exit_ticket == ticket && self.exit_frames.take().is_some() {
+            self.finish_exit(ticket, cx);
+        }
+    }
+
     fn finish_exit(&mut self, ticket: u64, cx: &mut Context<Self>) {
         if self.lost || self.sleeping || self.exit_ticket != ticket {
             return;
@@ -732,6 +921,9 @@ impl Screen {
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        if !self.held() || self.sleeping {
+            return;
+        }
         let key = &event.keystroke;
         if key.key == "tab" {
             self.peek = None;
@@ -874,6 +1066,36 @@ impl Screen {
 
 impl Render for Screen {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_id = w.window_handle().window_id();
+        let backdrop = self.backdrops.get(w.lock_capture_output());
+        let submitted = w.submitted_frames();
+        let first_capture_frame = backdrop.is_some() && submitted == 0;
+        let (amount, moving) = if self.lost {
+            (1., false)
+        } else if first_capture_frame {
+            (0., self.acquired && self.intent == LockIntent::Hold)
+        } else if cx.reduce_motion() {
+            (self.motion.to, false)
+        } else {
+            self.motion.sample(Instant::now())
+        };
+        if moving {
+            w.on_next_frame(|w, _| w.refresh());
+        } else if self
+            .exit_frames
+            .as_ref()
+            .is_some_and(|frames| frames.contains(&window_id))
+        {
+            // A retry tick can run without a successful buffer submission.
+            let ticket = self.exit_ticket;
+            cx.on_next_frame(w, move |s, w, cx| {
+                if w.submitted_frames() > submitted {
+                    s.exit_frame(window_id, ticket, cx);
+                } else if s.exit_ticket == ticket && s.exit_frames.is_some() {
+                    cx.notify();
+                }
+            });
+        }
         let presentation = &self.presentation;
         let palette = &presentation.palette;
         let color = |text: &str| Rgba::try_from(text).unwrap_or_else(|_| rgb(0));
@@ -1194,35 +1416,74 @@ impl Render for Screen {
                     .child(self.message.clone()),
             ))
             .child(styled("box.lock-power-row", buttons));
-        let exiting = self.intent != LockIntent::Hold;
         let opacity = card.style().opacity.unwrap_or(1.);
-        let card = if presentation.animation.is_zero() || self.lost {
-            card.into_any_element()
-        } else {
-            let id = (
-                if exiting { "lock-exit" } else { "lock-enter" },
-                self.exit_ticket,
-            );
-            card.with_animation(
-                id,
-                Animation::new(presentation.animation).with_easing(|t| t * t * (3. - 2. * t)),
-                move |d, t| d.opacity(opacity * if exiting { 1. - t } else { t }),
-            )
-            .into_any_element()
-        };
         div()
             .id("lock")
             .size_full()
+            .relative()
             .flex()
             .items_center()
             .justify_center()
-            // CSS is applied only to the card; the protective backdrop stays opaque black.
             .bg(rgb(0))
             .on_key_down(cx.listener(Self::key))
             .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| {
                 s.caps = Some(e.capslock.on);
                 cx.notify();
             }))
-            .child(card)
+            .when_some(backdrop, |root, backdrop| {
+                root.child(backdrop_texture(backdrop.sharp.clone(), 1.))
+                    .when_some(
+                        backdrop.blurred.clone().filter(|_| amount > 0.),
+                        |root, blurred| root.child(backdrop_texture(blurred, amount)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(rgb(0).opacity(backdrop.dim * amount)),
+                    )
+            })
+            .child(card.opacity(opacity * amount))
+    }
+}
+
+fn backdrop_texture(image: std::sync::Arc<RenderImage>, opacity: f32) -> impl IntoElement {
+    div().absolute().inset_0().opacity(opacity).child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                // The root stays opaque even if the image cannot be uploaded.
+                let _ = w.paint_image(bounds, bounds, Default::default(), image, 0, false);
+            },
+        )
+        .size_full(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relock_reverses_the_fade_and_invalidates_the_exit() {
+        let start = Instant::now();
+        let duration = Duration::from_millis(280);
+        let mut fade = Fade::settled(1.);
+        let mut intent = LockIntent::Hold;
+        assert!(intent.request_unlock(1));
+        fade.toward(0., start, duration);
+        let middle = start + duration / 2;
+        let (opacity, _) = fade.sample(middle);
+        assert!(opacity > 0. && opacity < 1.);
+        intent.request_lock();
+        fade.toward(1., middle, duration);
+        assert_eq!(fade.sample(middle).0, opacity);
+        assert_eq!(fade.sample(middle + duration), (1., false));
+        assert!(!intent.finish_exit(1, true));
+
+        assert!(intent.request_unlock(2));
+        assert!(intent.finish_exit(2, true));
+        intent.request_lock();
+        assert!(intent.relock_after_release(None));
     }
 }

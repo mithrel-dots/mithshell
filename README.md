@@ -296,17 +296,33 @@ That guarantee is the compositor's job, not mithshell's; killing or crashing
 the daemon while locked does not expose the desktop. Hyprland has supported
 this protocol since 0.52.1.
 
-Mithshell requests the compositor lock immediately, with no screenshot helper
-on the lock path. Each output gets an opaque black lock surface with a centred
-card. There is no safe pre-lock snapshot source available without delaying the
-lock, so `blur_radius`, `blur_downscale`, and `dim` are accepted for compatibility
-but have no effect.
+On an ordinary lock request, Mithshell can capture a cursor-free image of
+each output's active workspace and its desktop layers. This requires
+Hyprland's workspace image capture and lock-state protocols. The capture
+uses a short-lived connection verified against the primary Wayland peer;
+the workspace renderer cannot sample a lock surface. Startup and release
+must be at least two seconds in the past. Sleep, recovery and rapid
+relock skip capture. An unavailable or late image uses opaque black.
+
+Capture and image preparation can add up to about 100 ms before the lock
+request is issued. This is a client-side budget; the event loop must be
+scheduled to send the request, and the shared compositor may still be busy
+with a readback. The budget does not cap request-to-acknowledgement latency.
+Images are kept only in memory for the lock's lifetime. `[lock]` sets the downsample factor
+(`blur_downscale`, default 6; 0 disables capture), the radius in downsampled
+pixels (`blur_radius`, default 6; 0 disables blur), and the black overlay
+opacity (`dim`, default 0.55).
+
+The first Mithshell lock frame uses the sharp image. The compositor can
+blank an output before that frame arrives; only the compositor's lock
+acknowledgement confirms protection.
 
 The card reuses the island's surface, typography and `@ms_*` palette roles. It
 shows the hostname, operating system and uptime, plus battery and current
-weather when those pollers have data. The card fades in and out using the global
-motion duration scale (or legacy `shell.animation_ms`); `daemon --no-animations`
-disables those transitions as it does for the island.
+weather when those pollers have data. The card fades in as the capture blurs
+and dims, and fades out while the compositor lock is still held. The desktop
+reduced-motion preference, global duration scale (or legacy
+`shell.animation_ms`), and `daemon --no-animations` apply to these transitions.
 
 A new CLI or logind lock request during the exit fade cancels that exit and
 restores the prompt. If an authorized release has already gone to the

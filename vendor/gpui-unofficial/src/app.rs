@@ -1766,6 +1766,15 @@ impl App {
         self.platform.session_lock_socket()
     }
 
+    /// Request a cursor-free pre-lock capture from the primary compositor.
+    pub fn capture_lock_outputs(
+        &self,
+        deadline: std::time::Instant,
+        notify: crate::session_lock::CaptureNotify,
+    ) -> Option<crate::session_lock::CaptureRequest> {
+        self.platform.capture_lock_outputs(deadline, notify)
+    }
+
     /// Request an ext-session-lock-v1 lock independently of the current output count.
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     pub fn request_session_lock(

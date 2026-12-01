@@ -2,6 +2,48 @@
 //! select a surface role; it cannot authorize releasing the lock.
 use std::sync::Arc;
 
+/// One pre-lock output image, kept in anonymous shared memory.
+pub struct CaptureFrame {
+    /// Primary connection's generation of the captured output.
+    pub output: u64,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Anonymous file containing tightly packed ARGB8888 pixels.
+    pub file: std::fs::File,
+}
+
+/// Cancel unfinished captures when the lock deadline expires.
+pub struct CaptureRequest {
+    cancel: Box<dyn FnMut()>,
+    current: Box<dyn Fn() -> bool>,
+}
+
+impl CaptureRequest {
+    /// Create a request with an owner-supplied cleanup function.
+    pub fn new(cancel: impl FnMut() + 'static, current: impl Fn() -> bool + 'static) -> Self {
+        Self {
+            cancel: Box::new(cancel),
+            current: Box::new(current),
+        }
+    }
+
+    /// Whether a lock-state change has invalidated this capture.
+    pub fn is_current(&self) -> bool {
+        (self.current)()
+    }
+}
+
+impl Drop for CaptureRequest {
+    fn drop(&mut self) {
+        (self.cancel)();
+    }
+}
+
+/// A batch completes once the compositor has answered for every output.
+pub type CaptureNotify = Box<dyn FnOnce(Vec<CaptureFrame>) + Send>;
+
 /// Fresh, identity-compared key minted by the platform for each acquisition.
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceKey(Arc<()>);
