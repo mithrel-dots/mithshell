@@ -336,9 +336,13 @@ lock-session`, `loginctl lock-sessions`, an idle daemon, and systemd's own
 nothing extra to configure. The session object is resolved at startup
 (`GetSessionByPID`, falling back to `auto` and then `$XDG_SESSION_ID`, which
 between them cover the daemon being started outside the session's cgroup),
-and `Lock` from the resolved session requests protection. Fallback lookup alone
-does not authorize an `Unlock`: recovery requires the daemon and compositor
-to belong to the same verified local Wayland session as the acquisition.
+and `Lock` from the resolved session requests protection. The daemon's
+environment is used only for lock requests. For recovery, if logind cannot map
+the verified compositor PID (for example under uwsm), Mithshell checks the
+compositor's own `XDG_SESSION_ID` against a live, local Wayland user session
+with matching UID and, when provided, seat. A daemon PID mapped to a
+different session still prevents recovery. The verified session is pinned
+for the acquisition and checked again before release.
 
 `LockedHint` is kept in sync in the other direction, so `loginctl
 show-session -p LockedHint` reports the truth to anything else on the system.
