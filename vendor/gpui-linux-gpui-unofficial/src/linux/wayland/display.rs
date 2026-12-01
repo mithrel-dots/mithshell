@@ -15,6 +15,7 @@ use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, refresh_interval_from_hz}
 pub(crate) struct WaylandDisplay {
     /// The ID of the wl_output object
     pub id: ObjectId,
+    pub output_generation: Option<u64>,
     pub name: Option<String>,
     pub bounds: Bounds<Pixels>,
     pub refresh_interval: Option<Duration>,
@@ -27,6 +28,10 @@ impl Hash for WaylandDisplay {
 }
 
 impl PlatformDisplay for WaylandDisplay {
+    fn lock_capture_output(&self) -> Option<u64> {
+        self.output_generation
+    }
+
     fn id(&self) -> DisplayId {
         DisplayId::new(self.id.protocol_id() as u64)
     }

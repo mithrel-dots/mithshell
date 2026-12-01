@@ -447,6 +447,15 @@ pub trait Platform: 'static {
         bail!("no secure session-lock transport")
     }
 
+    /// Request a cursor-free pre-lock capture from the primary compositor.
+    fn capture_lock_outputs(
+        &self,
+        _deadline: std::time::Instant,
+        _notify: session_lock::CaptureNotify,
+    ) -> Option<session_lock::CaptureRequest> {
+        None
+    }
+
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     fn request_session_lock(
         &self,
@@ -706,6 +715,11 @@ pub trait Platform: 'static {
 
 /// A handle to a platform's display, e.g. a monitor or laptop screen.
 pub trait PlatformDisplay: Debug {
+    /// Connection-local output generation, distinct from a reusable proxy ID.
+    fn lock_capture_output(&self) -> Option<u64> {
+        None
+    }
+
     /// Get the ID for this display
     fn id(&self) -> DisplayId;
 
@@ -1419,6 +1433,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+
+    /// Number of successfully submitted frames, when tracked by the platform.
+    fn submitted_frames(&self) -> u64 {
+        0
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

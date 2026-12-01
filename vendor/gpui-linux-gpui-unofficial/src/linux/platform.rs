@@ -808,6 +808,19 @@ impl Platform for LinuxPlatform {
     }
 
     #[cfg(all(target_os = "linux", feature = "wayland"))]
+    fn capture_lock_outputs(
+        &self,
+        deadline: std::time::Instant,
+        notify: gpui::session_lock::CaptureNotify,
+    ) -> Option<gpui::session_lock::CaptureRequest> {
+        let connection = self.connection.borrow();
+        let DisplayConnection::Wayland(connection) = &*connection else {
+            return None;
+        };
+        connection.capture_lock_outputs(deadline, notify)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
     fn layer_shell_version(&self) -> Option<u32> {
         match &*self.connection.borrow() {
             DisplayConnection::Wayland(connection) => connection.layer_shell_version(),

@@ -215,16 +215,18 @@ impl Default for WeatherConfig {
     }
 }
 
-/// Lock screen authentication and legacy backdrop settings.
+/// Lock screen authentication and backdrop settings.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LockConfig {
     /// PAM service to authenticate against. When unset, `/etc/pam.d/mithshell`
     /// is used if it exists and `login` is inherited otherwise.
     pub pam_service: Option<String>,
-    /// Accepted for compatibility with configurations that used screenshot blur.
+    /// Blur radius in downscaled pixels. Zero leaves the image sharp.
     pub blur_radius: u32,
+    /// Downsample factor. Zero disables capture and uses opaque black.
     pub blur_downscale: u32,
+    /// Black overlay opacity, from zero to one.
     pub dim: f64,
 }
 

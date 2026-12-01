@@ -180,6 +180,9 @@ impl Dispatch<WlCallback, (SurfaceKey, Phase)> for WaylandClientStatePtr {
             .borrow_mut()
             .take_if(|lock| &lock.key == key && lock.phase.get() == Phase::Releasing);
         if let Some(lock) = lock {
+            if let Some(watch) = &this.get_client().borrow().globals.lock_watch {
+                watch.released();
+            }
             lock.phase.set(Phase::Ended);
             (lock.notify)(Event::Released);
         }

@@ -3126,6 +3126,11 @@ impl Window {
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
+    /// Number of successfully submitted frames, when tracked by the platform.
+    pub fn submitted_frames(&self) -> u64 {
+        self.platform_window.submitted_frames()
+    }
+
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
         let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
         self.rendered_frame.scene.advance_animations(elapsed);
@@ -3509,6 +3514,11 @@ impl Window {
             .displays()
             .into_iter()
             .find(|display| Some(display.id()) == self.display_id)
+    }
+
+    /// Generation of the lock surface's live platform output.
+    pub fn lock_capture_output(&self) -> Option<u64> {
+        self.platform_window.display()?.lock_capture_output()
     }
 
     /// Show the platform character palette.

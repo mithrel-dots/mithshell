@@ -150,6 +150,7 @@ pub struct WaylandWindowState {
     hovered: bool,
     redraw_requested: bool,
     presentation: PresentationState,
+    submitted_frames: u64,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     pending_input_region: Option<Vec<Bounds<Pixels>>>,
     input_region_staged: bool,
@@ -163,7 +164,10 @@ pub struct WaylandWindowState {
 }
 
 pub enum WaylandSurfaceState {
-    Lock(wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1),
+    Lock(
+        wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        ObjectId,
+    ),
     Xdg(WaylandXdgSurfaceState),
     LayerShell(WaylandLayerSurfaceState),
     Popup(WaylandPopupSurfaceState),
@@ -186,7 +190,7 @@ impl WaylandSurfaceState {
             let output = target_output
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("lock output disconnected"))?;
-            return Ok(Self::Lock(lock.surface(key, surface, output)?));
+            return Ok(Self::Lock(lock.surface(key, surface, output)?, output.id()));
         }
         // For layer_shell windows, create a layer surface instead of an xdg surface
         if let WindowKind::LayerShell(options) = &params.kind {
@@ -412,7 +416,7 @@ fn build_popup_positioner(
 impl WaylandSurfaceState {
     fn ack_configure(&self, serial: u32) {
         match self {
-            Self::Lock(role) => role.ack_configure(serial),
+            Self::Lock(role, _) => role.ack_configure(serial),
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.ack_configure(serial);
             }
@@ -449,7 +453,7 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 Some(xdg_surface)
             }
-            WaylandSurfaceState::LayerShell(_) | Self::Lock(_) => None,
+            WaylandSurfaceState::LayerShell(_) | Self::Lock(..) => None,
         }
     }
 
@@ -465,7 +469,7 @@ impl WaylandSurfaceState {
 
     fn set_geometry(&self, x: i32, y: i32, width: i32, height: i32) {
         match self {
-            Self::Lock(_) => {}
+            Self::Lock(..) => {}
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
@@ -546,7 +550,7 @@ impl WaylandSurfaceState {
 
     fn destroy(&mut self) {
         match self {
-            Self::Lock(role) => role.destroy(),
+            Self::Lock(role, _) => role.destroy(),
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
                 xdg_surface,
                 toplevel,
@@ -673,6 +677,7 @@ impl WaylandWindowState {
             hovered: false,
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
+            submitted_frames: 0,
             pending_frame_callback: None,
             pending_input_region: None,
             input_region_staged: false,
@@ -953,7 +958,7 @@ impl WaylandWindow {
         });
 
         // Kick things off
-        if !matches!(this.borrow().surface_state, WaylandSurfaceState::Lock(_)) {
+        if !matches!(this.borrow().surface_state, WaylandSurfaceState::Lock(..)) {
             surface.commit();
         }
 
@@ -1959,6 +1964,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         let state = self.borrow();
+        if let WaylandSurfaceState::Lock(_, output) = &state.surface_state {
+            return Some(Rc::new(state.client.lock_output_display(output)?));
+        }
         // The compositor only names the window's output after mapping it. With
         // one output the window can only be there, so don't wait for `enter`.
         let (id, display) = state
@@ -1966,6 +1974,7 @@ impl PlatformWindow for WaylandWindow {
             .clone()
             .or_else(|| state.client.sole_output())?;
         Some(Rc::new(WaylandDisplay {
+            output_generation: None,
             id,
             name: display.name.clone(),
             bounds: display.logical_bounds(),
@@ -2165,9 +2174,13 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    fn submitted_frames(&self) -> u64 {
+        self.borrow().submitted_frames
+    }
+
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
-        if matches!(state.surface_state, WaylandSurfaceState::Lock(_)) && !self.0.is_configured() {
+        if matches!(state.surface_state, WaylandSurfaceState::Lock(..)) && !self.0.is_configured() {
             return;
         }
         if let WaylandSurfaceState::LayerShell(layer) = &state.surface_state
@@ -2228,6 +2241,7 @@ impl PlatformWindow for WaylandWindow {
             state.input_region_staged = true;
         }
         if renderer.draw(scene) {
+            state.submitted_frames += 1;
             state.pending_input_region = None;
             state.input_region_staged = false;
             if let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state {

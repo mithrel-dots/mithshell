@@ -49,7 +49,9 @@ use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
 };
 mod session_lock;
+mod lock_capture;
 use session_lock::NativeLock;
+use lock_capture::LockWatch;
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
@@ -264,6 +266,7 @@ pub struct Globals {
     pub decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
+    lock_watch: Option<LockWatch>,
     pub(super) session_lock: Rc<RefCell<Option<Rc<NativeLock>>>>,
     pub kde_blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub background_effects_manager:
@@ -318,6 +321,7 @@ impl Globals {
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
             lock_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            lock_watch: LockWatch::bind(&globals, &qh),
             session_lock: Default::default(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -419,7 +423,8 @@ pub(crate) struct WaylandClientState {
     in_progress_outputs: HashMap<ObjectId, InProgressOutput>,
     wl_outputs: HashMap<ObjectId, wl_output::WlOutput>,
     // Registry global names of the outputs, for `global_remove`.
-    output_globals: HashMap<u32, ObjectId>,
+    output_globals: HashMap<u32, (ObjectId, u64)>,
+    output_generation: u64,
     xdg_output_manager: Option<ZxdgOutputManagerV1>,
     keyboard_layout: LinuxKeyboardLayout,
     keymap_state: Option<xkb::State>,
@@ -596,6 +601,12 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    fn output_generation(&self, id: &ObjectId) -> Option<u64> {
+        self.output_globals
+            .values()
+            .find_map(|(object, generation)| (object == id).then_some(*generation))
+    }
+
     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
@@ -697,6 +708,19 @@ impl WaylandClientStatePtr {
             return None;
         }
         Some((id.clone(), output.clone()))
+    }
+
+    pub(super) fn lock_output_display(&self, id: &ObjectId) -> Option<WaylandDisplay> {
+        let client = self.try_get_client()?;
+        let client = client.try_borrow().ok()?;
+        let output = client.outputs.get(id)?;
+        Some(WaylandDisplay {
+            id: id.clone(),
+            output_generation: client.output_generation(id),
+            name: output.name.clone(),
+            bounds: output.logical_bounds(),
+            refresh_interval: output.refresh_interval,
+        })
     }
 
     pub fn dispatch_scheduled_frames(&self) {
@@ -1098,7 +1122,8 @@ impl WaylandConnection {
         #[allow(clippy::mutable_key_type)]
         let mut wl_outputs: HashMap<ObjectId, wl_output::WlOutput> = HashMap::default();
         #[allow(clippy::mutable_key_type)]
-        let mut output_globals: HashMap<u32, ObjectId> = HashMap::default();
+        let mut output_globals: HashMap<u32, (ObjectId, u64)> = HashMap::default();
+        let mut output_generation = 0;
         globals.contents().with_list(|list| -> anyhow::Result<()> {
             for global in list {
                 match &global.interface[..] {
@@ -1126,7 +1151,8 @@ impl WaylandConnection {
                                 ..Default::default()
                             },
                         );
-                        output_globals.insert(global.name, output.id());
+                        output_generation += 1;
+                        output_globals.insert(global.name, (output.id(), output_generation));
                         wl_outputs.insert(output.id(), output);
                     }
                     _ => {}
@@ -1185,6 +1211,7 @@ impl WaylandConnection {
             outputs: HashMap::default(),
             in_progress_outputs,
             output_globals,
+            output_generation,
             xdg_output_manager,
             wl_outputs,
             windows: HashMap::default(),
@@ -1355,13 +1382,14 @@ impl WaylandConnection {
     }
 
     pub(crate) fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
-        self.0
-            .borrow()
+        let state = self.0.borrow();
+        state
             .outputs
             .iter()
             .map(|(id, output)| {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
+                    output_generation: state.output_generation(id),
                     name: output.name.clone(),
                     bounds: output.logical_bounds(),
                     refresh_interval: output.refresh_interval,
@@ -1761,13 +1789,15 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                             ..Default::default()
                         },
                     );
-                    state.output_globals.insert(name, output.id());
+                    state.output_generation += 1;
+                    let generation = state.output_generation;
+                    state.output_globals.insert(name, (output.id(), generation));
                     state.wl_outputs.insert(output.id(), output);
                 }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                let Some(id) = state.output_globals.remove(&name) else {
+                let Some((id, _)) = state.output_globals.remove(&name) else {
                     return;
                 };
                 let was_complete = state.outputs.remove(&id).is_some();

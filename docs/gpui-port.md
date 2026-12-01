@@ -228,8 +228,9 @@ pixel or percentage positions, hard edges and transparent colors.
 exercises these on native controls and checks that reload removes stale paint.
 
 The GPUI lock card exposes the GTK `.island-surface.lock-card` and its
-descendant styling hooks. The full-output backdrop intentionally stays
-opaque black, independent of CSS and card animations.
+descendant styling hooks. The backdrop uses the in-memory pre-lock capture
+and `[lock]` blur and dim settings, or opaque black when capture is unavailable.
+CSS cannot alter the protective full-output surface.
 
 The compact header exposes preceding siblings for `+` and `~` selectors.
 For example, `.compact-content > box + label.compact-battery` targets the
