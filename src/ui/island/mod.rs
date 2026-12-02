@@ -133,6 +133,8 @@ pub struct IslandWindow {
     /// Production uses the layer window; Broadway tests need a normal focus root.
     focus_root: RefCell<gtk::Widget>,
     search_window: ApplicationWindow,
+    regular_search_window: ApplicationWindow,
+    detach_search_button: gtk::Button,
     search_fixed: Fixed,
     search_surface: gtk::ScrolledWindow,
     dismiss_window: ApplicationWindow,

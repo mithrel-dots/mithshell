@@ -423,77 +423,98 @@ impl IslandWindow {
             }
         });
 
-        let search_keys = gtk::EventControllerKey::new();
-        search_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
-        search_keys.connect_key_pressed(move |_, key, _, modifiers| {
-            let Some(island) = weak.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            if island.launcher_presentation == crate::config::LauncherPresentation::Integrated
-                && island.current_view.get() != View::Search
-            {
-                return glib::Propagation::Proceed;
-            }
-            let results_active = island.search_open.get();
-            // t0: capture the moment a text-mutating key arrives, before the
-            // entry's own search-delay and the debounce timer run.
-            if island.search_open.get()
-                && (key.to_unicode().is_some()
-                    || matches!(key, gdk::Key::BackSpace | gdk::Key::Delete))
-            {
-                crate::latency::mark_keystroke();
-            }
-            match key {
-                gdk::Key::Left
-                    if results_active && modifiers.contains(gdk::ModifierType::ALT_MASK) =>
-                {
-                    island.search_back();
-                    glib::Propagation::Stop
-                }
-                gdk::Key::Escape => {
-                    if !island.search_back() {
-                        island.close();
-                    }
-                    glib::Propagation::Stop
-                }
-                gdk::Key::Return | gdk::Key::KP_Enter
-                    if results_active && modifiers.contains(gdk::ModifierType::SHIFT_MASK) =>
-                {
-                    let index = island
-                        .search_results
-                        .selected_row()
-                        .map_or(0, |row| row.index());
-                    if let Some(row) = island.search_results.row_at_index(index) {
-                        island.open_search_actions(index, &row);
-                    }
-                    glib::Propagation::Stop
-                }
-                gdk::Key::Up | gdk::Key::Down
-                    if results_active && modifiers.contains(gdk::ModifierType::ALT_MASK) =>
-                {
-                    island.recall_search_query(key == gdk::Key::Up);
-                    glib::Propagation::Stop
-                }
-                gdk::Key::Down if results_active => {
-                    island.move_search_selection(1);
-                    glib::Propagation::Stop
-                }
-                gdk::Key::Up if results_active => {
-                    island.move_search_selection(-1);
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
+        self.detach_search_button.connect_clicked(move |_| {
+            if let Some(island) = weak.upgrade() {
+                island.detach_search();
             }
         });
-        if self.launcher_presentation == crate::config::LauncherPresentation::Integrated {
-            // The main layer is the keyboard host while the launcher replaces
-            // the island; the separate search window is not mapped in this
-            // mode. Capture-phase routing preserves entry typing while giving
-            // Escape/navigation/actions a single owner.
-            self.window.add_controller(search_keys);
-        } else {
-            self.search_window.add_controller(search_keys);
+        let weak = Rc::downgrade(self);
+        self.regular_search_window.connect_close_request(move |_| {
+            if let Some(island) = weak.upgrade() {
+                island.close();
+            }
+            glib::Propagation::Stop
+        });
+        let overlay_host =
+            if self.launcher_presentation == crate::config::LauncherPresentation::Integrated {
+                &self.window
+            } else {
+                &self.search_window
+            };
+        for host in [overlay_host, &self.regular_search_window] {
+            let shared_island = host == &self.window;
+            let search_keys = gtk::EventControllerKey::new();
+            search_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = Rc::downgrade(self);
+            search_keys.connect_key_pressed(move |_, key, _, modifiers| {
+                let Some(island) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if shared_island && island.current_view.get() != View::Search {
+                    return glib::Propagation::Proceed;
+                }
+                let results_active = island.search_open.get();
+                // t0: capture the moment a text-mutating key arrives, before the
+                // entry's own search-delay and the debounce timer run.
+                if island.search_open.get()
+                    && (key.to_unicode().is_some()
+                        || matches!(key, gdk::Key::BackSpace | gdk::Key::Delete))
+                {
+                    crate::latency::mark_keystroke();
+                }
+                match key {
+                    gdk::Key::O | gdk::Key::o
+                        if results_active
+                            && modifiers.intersection(gtk::accelerator_get_default_mod_mask())
+                                == (gdk::ModifierType::CONTROL_MASK
+                                    | gdk::ModifierType::SHIFT_MASK) =>
+                    {
+                        island.detach_search();
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Left
+                        if results_active && modifiers.contains(gdk::ModifierType::ALT_MASK) =>
+                    {
+                        island.search_back();
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Escape => {
+                        if !island.search_back() {
+                            island.close();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Return | gdk::Key::KP_Enter
+                        if results_active && modifiers.contains(gdk::ModifierType::SHIFT_MASK) =>
+                    {
+                        let index = island
+                            .search_results
+                            .selected_row()
+                            .map_or(0, |row| row.index());
+                        if let Some(row) = island.search_results.row_at_index(index) {
+                            island.open_search_actions(index, &row);
+                        }
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Up | gdk::Key::Down
+                        if results_active && modifiers.contains(gdk::ModifierType::ALT_MASK) =>
+                    {
+                        island.recall_search_query(key == gdk::Key::Up);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Down if results_active => {
+                        island.move_search_selection(1);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Up if results_active => {
+                        island.move_search_selection(-1);
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
+                }
+            });
+            host.add_controller(search_keys);
         }
 
         let overlay_keys = gtk::EventControllerKey::new();

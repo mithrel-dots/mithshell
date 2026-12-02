@@ -82,7 +82,7 @@ impl IslandWindow {
         self.window.set_keyboard_mode(mode);
         self.search_window.set_keyboard_mode(
             if self.search_open.get()
-                && self.launcher_presentation == crate::config::LauncherPresentation::Independent
+                && self.overlay_launcher() == Some(crate::config::LauncherPresentation::Independent)
             {
                 KeyboardMode::Exclusive
             } else {
@@ -109,7 +109,7 @@ impl IslandWindow {
         } else if self.osd_active.get() && !self.osd_in_overlay.get() {
             View::Osd
         } else if self.search_open.get()
-            && self.launcher_presentation == crate::config::LauncherPresentation::Integrated
+            && self.overlay_launcher() == Some(crate::config::LauncherPresentation::Integrated)
         {
             View::Search
         } else if self.weather_open.get() {
@@ -186,7 +186,7 @@ impl IslandWindow {
         if matches!(view, View::Dashboard | View::Weather | View::Search) {
             self.present_dismiss_catcher_behind_main();
         } else if self.search_open.get()
-            && self.launcher_presentation == crate::config::LauncherPresentation::Independent
+            && self.overlay_launcher() == Some(crate::config::LauncherPresentation::Independent)
         {
             if self.search_window.is_visible() {
                 self.search_window.present();
@@ -270,7 +270,7 @@ impl IslandWindow {
             if previous_view != View::Search {
                 self.search.set_opacity(0.0);
             }
-        } else if self.launcher_presentation == crate::config::LauncherPresentation::Integrated {
+        } else if self.overlay_launcher() == Some(crate::config::LauncherPresentation::Integrated) {
             self.search.set_can_target(false);
         }
 
@@ -542,7 +542,7 @@ impl IslandWindow {
         elapsed: Duration,
         start_opacity: f64,
     ) {
-        if self.launcher_presentation != crate::config::LauncherPresentation::Integrated {
+        if self.overlay_launcher() != Some(crate::config::LauncherPresentation::Integrated) {
             return;
         }
         let outgoing = self.motion_profile(Transition::ContentOut);
@@ -604,7 +604,7 @@ impl IslandWindow {
             self.compact_date.set_visible(false);
             self.compact_date.set_opacity(0.0);
         }
-        if self.launcher_presentation == crate::config::LauncherPresentation::Integrated {
+        if self.overlay_launcher() == Some(crate::config::LauncherPresentation::Integrated) {
             if view == View::Search {
                 finalize_integrated_search(&self.search, true);
                 if self.search_focus_pending.take() {

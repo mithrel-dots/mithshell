@@ -133,6 +133,7 @@ pub(super) struct SearchWidgets {
     pub(super) title: gtk::Label,
     pub(super) back_button: gtk::Button,
     pub(super) reload_button: gtk::Button,
+    pub(super) detach_button: gtk::Button,
     pub(super) preview_stack: gtk::Stack,
     pub(super) preview_picture: gtk::Picture,
     pub(super) preview_icon: gtk::Box,
@@ -170,6 +171,11 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
     header.append(&title);
     header.append(&entry);
     header.append(&reload_button);
+    let detach_button = icon::icon_button(Icon::Expand, metrics.icons);
+    detach_button.add_css_class("close-button");
+    detach_button.set_tooltip_text(Some("Open as regular window (Ctrl+Shift+O)"));
+    detach_button.update_property(&[gtk::accessible::Property::Label("Open as regular window")]);
+    header.append(&detach_button);
     root.append(&header);
 
     let status = gtk::Label::new(Some("TARRAGON OFFLINE"));
@@ -277,6 +283,7 @@ pub(super) fn search_view(metrics: Metrics) -> SearchWidgets {
     root.append(&result_page);
 
     SearchWidgets {
+        detach_button,
         root,
         entry,
         results,
@@ -388,6 +395,38 @@ fn highlight_color(name: &str) -> &'static str {
 }
 
 impl IslandWindow {
+    pub(super) fn overlay_launcher(&self) -> Option<crate::config::LauncherPresentation> {
+        self.regular_search_window
+            .child()
+            .is_none()
+            .then_some(self.launcher_presentation)
+    }
+
+    pub(super) fn detach_search(self: &Rc<Self>) {
+        if !self.search_open.get() || self.overlay_launcher().is_none() {
+            return;
+        }
+        self.search_animation_generation
+            .set(self.search_animation_generation.get().wrapping_add(1));
+        self.restore_integrated_search_host();
+        self.search_surface.set_child(None::<&gtk::Widget>);
+        self.regular_search_window.set_child(Some(&self.search));
+        self.search_window.set_visible(false);
+        if self.search_window.is_realized() {
+            gtk::prelude::WidgetExt::unrealize(&self.search_window);
+        }
+        self.search.set_size_request(-1, -1);
+        self.search.set_valign(Align::Fill);
+        self.search.set_opacity(1.0);
+        self.search.set_can_target(true);
+        self.search.set_visible(true);
+        self.detach_search_button.set_visible(false);
+        self.reconcile_view();
+        self.refresh_keyboard_mode();
+        self.regular_search_window.present();
+        self.search_entry.grab_focus();
+    }
+
     /// Moves the modern launcher widget between its independent scroller and
     /// the shared logical canvas, whose allocation stays fixed across views.
     pub(super) fn ensure_integrated_search_host(&self) {
@@ -438,7 +477,11 @@ impl IslandWindow {
             if island.search_focus_generation.get() != generation || !island.search_open.get() {
                 return;
             }
-            if island.launcher_presentation == crate::config::LauncherPresentation::Integrated {
+            if island.overlay_launcher().is_none() {
+                island.search_entry.grab_focus();
+            } else if island.launcher_presentation
+                == crate::config::LauncherPresentation::Integrated
+            {
                 if island.current_view.get() != View::Search {
                     return;
                 }
@@ -883,6 +926,11 @@ impl IslandWindow {
 
     pub fn open_search(self: &Rc<Self>) {
         if self.search_open.get() {
+            if self.overlay_launcher().is_none() {
+                self.regular_search_window.present();
+                self.schedule_search_entry_focus();
+                return;
+            }
             if self.launcher_presentation == crate::config::LauncherPresentation::Independent {
                 self.search_window.present();
             } else {
@@ -1136,6 +1184,17 @@ impl IslandWindow {
             self.search_destination.take();
             self.set_search_heading("", Some(ROOT_PLACEHOLDER));
             self.record_search_query();
+            if self.overlay_launcher().is_none() {
+                self.regular_search_window.set_visible(false);
+                self.regular_search_window.set_child(None::<&gtk::Widget>);
+                gtk::prelude::WidgetExt::unrealize(&self.regular_search_window);
+                self.search.set_valign(Align::Start);
+                self.search
+                    .set_size_request(self.metrics.search_width, self.metrics.search_height);
+                self.search_surface.set_child(Some(&self.search));
+                self.detach_search_button.set_visible(true);
+                self.release_search_content();
+            }
         }
     }
 

@@ -261,6 +261,15 @@ impl IslandWindow {
         dashboard_widgets.root.set_visible(false);
 
         let search_widgets = search_view(metrics);
+        let regular_search_window = ApplicationWindow::builder()
+            .application(application)
+            .title("Mithshell Launcher")
+            .default_width(metrics.search_width)
+            .default_height(metrics.search_height)
+            .build();
+        if let Some(class) = metrics.css_class() {
+            regular_search_window.add_css_class(class);
+        }
         let search_window = ApplicationWindow::builder()
             .application(application)
             .title("mithshell search")
@@ -403,6 +412,8 @@ impl IslandWindow {
             window: window.clone(),
             focus_root: RefCell::new(window.clone().upcast::<gtk::Widget>()),
             search_window,
+            regular_search_window,
+            detach_search_button: search_widgets.detach_button,
             search_fixed,
             search_surface,
             dismiss_window,
@@ -827,6 +838,7 @@ impl IslandWindow {
         }
         self.dismiss_window.close();
         self.search_window.close();
+        self.regular_search_window.destroy();
         self.window.close();
         if let Some(toasts) = &self.notification_toasts {
             toasts.window.close();
@@ -899,7 +911,7 @@ impl IslandWindow {
     pub(super) fn refresh_main_layer(&self, view: View) -> bool {
         let layer = desired_main_layer(
             view,
-            self.launcher_presentation == crate::config::LauncherPresentation::Independent
+            self.overlay_launcher() == Some(crate::config::LauncherPresentation::Independent)
                 && (self.search_open.get() || self.search_window.is_visible()),
             self.circle_full_active(),
         );

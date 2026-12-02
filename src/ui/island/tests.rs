@@ -1243,6 +1243,49 @@ fn anime_launcher_open_back_refresh_and_playback() {
 
 #[test]
 #[ignore = "requires an isolated GTK display; run scripts/run-ui-regressions-gtk.py"]
+fn detach_launcher_preserves_search_and_restores_overlay_on_close() {
+    let (application, monitor, actions) = launcher_test_fixture();
+    for presentation in [
+        LauncherPresentation::Independent,
+        LauncherPresentation::Integrated,
+    ] {
+        let mut config = AppConfig::default();
+        config.launcher.presentation = presentation;
+        let island = IslandWindow::new_for_test(
+            &application,
+            &monitor,
+            "launcher-detach".into(),
+            &config,
+            actions.clone(),
+            false,
+        );
+        island.open_search();
+        island.search_entry.set_text("keep this");
+        let row = gtk::ListBoxRow::new();
+        island.search_results.append(&row);
+        island.search_results.select_row(Some(&row));
+        island.detach_search_button.emit_clicked();
+        assert_eq!(
+            island.search.root().unwrap(),
+            island.regular_search_window.clone().upcast::<gtk::Root>()
+        );
+        assert_eq!(island.search_entry.text(), "keep this");
+        assert_eq!(island.search_results.selected_row(), Some(row));
+        assert!(island.search.can_target());
+        assert!(!island.search_window.is_visible());
+        assert!(!island.dismiss_window.is_visible());
+        island.regular_search_window.close();
+        assert!(!island.search_open.get());
+        island.open_search();
+        assert_eq!(island.overlay_launcher(), Some(presentation));
+        assert!(island.detach_search_button.is_visible());
+        assert!(island.search_entry.text().is_empty());
+        island.destroy();
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated GTK display; run scripts/run-ui-regressions-gtk.py"]
 #[allow(deprecated)]
 fn integrated_search_return_uses_real_finish_and_scheduler_path() {
     let (application, monitor, actions) = launcher_test_fixture();

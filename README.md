@@ -274,6 +274,11 @@ The circle presentation contract is:
 surface with the island still present) or `"integrated"` (a launcher replacing the
 island, emerging from it and merging back when closed).
 
+In either mode, press **Ctrl+Shift+O** in the launcher or click **Open as regular
+window** beside the reload button. Your query, results, and selection move to a
+resizable window managed by the compositor. Close it to end the search; the
+next launch uses your configured presentation again.
+
 The production GTK integration path is covered by the project-local Broadway
 test runner (`scripts/run-ui-regressions-gtk.py`), including page commits,
 snapshot invalidation, media selection, notification inhibition, and legacy
