@@ -463,8 +463,9 @@ impl Render for Island {
             .text_size(rems(0.8))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "escape" if this.osd.is_some() => this.dismiss_osd(window, cx),
-                    "escape" if this.tab.is_some() => this.show(Page::Compact, window, cx),
+                    _ if layers::is_escape(&event.keystroke) && this.osd.is_some() => {
+                        this.dismiss_osd(window, cx);
+                    }
                     "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
                     _ => return,
@@ -476,8 +477,5 @@ impl Render for Island {
         }
         root.child(self.paint_page(&self.content, false, window, cx))
             .child(self.pointer_events(cx))
-            .when_some(self.layer.outside.as_ref(), |root, outside| {
-                root.child(outside.listener(self.input_region()))
-            })
     }
 }

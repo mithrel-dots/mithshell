@@ -143,6 +143,7 @@ impl Island {
         Some(
             panel::card(colors)
                 .id("weather-calendar")
+                .track_focus(&self.calendar_focus)
                 .role(Role::Grid)
                 .aria_label("Calendar")
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {

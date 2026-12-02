@@ -302,10 +302,10 @@ impl Circle {
         }
         let tray = self.module == CircleModule::Tray;
         let hovered = self.mode() == Mode::HoverExpanded;
-        let role = if self.full_active()
-            || (tray && hovered && self.tray_ui.read(cx).menu_open_on(window))
-        {
+        let role = if self.full_active() {
             layers::Role::Popup
+        } else if tray && hovered && self.tray_ui.read(cx).menu_open_on(window) {
+            layers::Role::GrabParent
         } else if tray && (raised || hovered) {
             // The press and the popup grab must land on the same native parent.
             layers::Role::MenuAnchor
@@ -535,11 +535,7 @@ impl LayerView for Circle {
     }
 
     fn dismiss_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tray_ui.read(cx).menu_open() {
-            self.tray_ui.update(cx, TrayUi::dismiss);
-        } else {
-            self.dismiss(window, cx);
-        }
+        self.dismiss(window, cx);
     }
 }
 
@@ -643,15 +639,8 @@ impl Render for Circle {
                 .absolute()
                 .size_0(),
             )
-            .children(
-                self.layer
-                    .outside
-                    .as_ref()
-                    .map(|outside| outside.listener(input(frame))),
-            )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "escape" => this.dismiss_layer(window, cx),
                     "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
                     _ => return,

@@ -360,18 +360,6 @@ impl Circles {
         }
     }
 
-    pub(super) fn dismiss_full(&mut self, cx: &mut App) -> bool {
-        for handle in self.windows.iter().flatten() {
-            let handle = handle.get();
-            if handle.read(cx).is_ok_and(Circle::full_active) {
-                return handle
-                    .update(cx, |view, window, cx| view.dismiss(window, cx))
-                    .is_ok();
-            }
-        }
-        false
-    }
-
     pub(super) fn status(&self, cx: &App) -> serde_json::Value {
         use serde_json::json;
         let slots: Vec<_> = self

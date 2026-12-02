@@ -17,6 +17,7 @@ pub(super) struct Menu {
     focus: FocusHandle,
     first: FocusHandle,
     colors: Colors,
+    _dismissal: Option<crate::gpui_shell::layers::Dismissal>,
 }
 
 impl Menu {
@@ -34,6 +35,7 @@ impl Menu {
         let owner = cx.weak_entity();
         let rem = parent.rem_size();
         let display = parent.display(cx).map(|d| d.id());
+        let parent_id = parent.window_handle().window_id();
         let colors = Colors::from(&model.read(cx).palette);
         let options = WindowOptions {
             display_id: display,
@@ -53,9 +55,14 @@ impl Menu {
             }),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
+        let mut dismissal_error = None;
+        let window = cx.open_window(options, |window, cx| {
             window.set_rem_size(rem);
             let popup = window.window_handle();
+            let dismissal =
+                crate::gpui_shell::layers::Dismissal::popup(window, parent_id, grab, cx)
+                    .map_err(|error| dismissal_error = Some(error))
+                    .ok();
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
@@ -84,11 +91,17 @@ impl Menu {
                     focus,
                     first: cx.focus_handle().tab_stop(true),
                     colors,
+                    _dismissal: dismissal,
                 };
                 menu.load(0, None, window, cx);
                 menu
             })
-        })
+        })?;
+        if let Some(error) = dismissal_error {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+            return Err(error);
+        }
+        Ok(window)
     }
 
     fn load(
@@ -232,7 +245,6 @@ impl Render for Menu {
             .text_size(gpui::rems(0.84))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 match event.keystroke.key.as_str() {
-                    "escape" => w.remove_window(),
                     "left" | "backspace" => this.back(w, cx),
                     "up" => w.focus_prev(cx),
                     "down" => w.focus_next(cx),

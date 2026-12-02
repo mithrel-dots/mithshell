@@ -2,7 +2,7 @@
 
 mod dismiss;
 mod osd;
-pub(super) use dismiss::OutsideDismiss;
+pub(super) use dismiss::{Dismissal, is_escape};
 pub(super) use osd::FullscreenOsd;
 
 use std::{cell::Cell, rc::Rc};
@@ -26,7 +26,9 @@ pub(super) enum Role {
     /// Revealed tray controls must receive the opening press on the same
     /// native parent that will own the xdg_popup grab. Hover has no catcher.
     MenuAnchor,
-    /// An explicitly expanded side module or tray menu.
+    /// Keep a grabbed tray popup's parent mapped with its original keyboard role.
+    GrabParent,
+    /// An explicitly expanded side module.
     Popup,
     /// Dashboard, weather or search: Escape must work without a second click.
     Modal,
@@ -37,8 +39,8 @@ impl Role {
         match self {
             Self::Resting => (Layer::Top, KeyboardInteractivity::None),
             Self::Raised => (Layer::Overlay, KeyboardInteractivity::None),
-            Self::MenuAnchor | Self::Popup => (Layer::Overlay, popup),
-            Self::Modal => (Layer::Overlay, KeyboardInteractivity::Exclusive),
+            Self::MenuAnchor | Self::GrabParent => (Layer::Overlay, popup),
+            Self::Popup | Self::Modal => (Layer::Overlay, KeyboardInteractivity::Exclusive),
         }
     }
 
@@ -88,7 +90,7 @@ pub(super) struct LayerHost<V> {
     local: Role,
     companions: usize,
     pending: bool,
-    pub(super) outside: Option<OutsideDismiss>,
+    outside: Option<Dismissal>,
 }
 
 pub(super) trait LayerView: Render + Sized {
@@ -98,6 +100,10 @@ pub(super) trait LayerView: Render + Sized {
     fn layer_host(&mut self) -> &mut LayerHost<Self>;
     /// Restore the view's input shape, focus and window-bound observers.
     fn attach_layer(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    /// LayerHost automatically enrolls Modal and Popup; return true to handle Escape before dismissal.
+    fn before_escape(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        false
+    }
     fn dismiss_layer(&mut self, window: &mut Window, cx: &mut Context<Self>);
 }
 
@@ -214,24 +220,27 @@ impl<V: LayerView> LayerHost<V> {
             if host.active == role {
                 return Ok(None);
             }
-            let outside = if role.dismissible() {
-                let target = host.window.clone();
-                Some(OutsideDismiss::open(host.display, role, cx, move |cx| {
-                    let _ = target.get().update(cx, V::dismiss_layer);
-                })?)
-            } else {
-                None
-            };
+            let target = host.window.clone();
+            let outside = Self::enroll(
+                role,
+                move || target.get(),
+                cx,
+                V::before_escape,
+                V::dismiss_layer,
+            )?;
             let popup_keyboard = cx.global::<Outputs>().island_keyboard();
             let native = role.native(popup_keyboard);
             // Preserve the parent of a newly grabbed popup. Once it closes,
             // unmap that parent so the compositor repicks the surface under
             // a stationary pointer, including a remaining history catcher.
-            if !(host.active == Role::Popup && role == Role::MenuAnchor)
+            if !(host.active == Role::GrabParent && role == Role::MenuAnchor)
                 && (host.active.native(popup_keyboard) == native
                     || V::RETAIN_NATIVE_LAYER && old.set_layer_role(native.0, native.1))
             {
                 host.active = role;
+                if let Some(dismissal) = &outside {
+                    dismissal.attach(old);
+                }
                 host.outside = outside;
                 cx.notify();
                 return Ok(None);
@@ -251,6 +260,9 @@ impl<V: LayerView> LayerHost<V> {
                     host.window
                         .set(WindowHandle::new(window.window_handle().window_id()));
                     host.active = role;
+                    if let Some(dismissal) = &outside {
+                        dismissal.attach(window);
+                    }
                     host.outside = outside;
                     view.attach_layer(window, cx);
                 });
@@ -259,6 +271,35 @@ impl<V: LayerView> LayerHost<V> {
             old.remove_window();
         }
         Ok(())
+    }
+}
+
+impl<V: Render> LayerHost<V> {
+    pub(super) fn enroll(
+        role: Role,
+        window: impl Fn() -> WindowHandle<V> + 'static,
+        cx: &mut App,
+        before_escape: fn(&mut V, &mut Window, &mut Context<V>) -> bool,
+        dismiss: fn(&mut V, &mut Window, &mut Context<V>),
+    ) -> Result<Option<Dismissal>> {
+        if !role.dismissible() {
+            return Ok(None);
+        }
+        let window = Rc::new(window);
+        let target = window.clone();
+        Dismissal::layer(
+            role,
+            move || window().window_id(),
+            cx,
+            move |escape, cx| {
+                let _ = target().update(cx, |view, window, cx| {
+                    if !escape || !before_escape(view, window, cx) {
+                        dismiss(view, window, cx);
+                    }
+                });
+            },
+        )
+        .map(Some)
     }
 }
 
@@ -286,7 +327,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_modal_content_claims_exclusive_keyboard_and_only_open_panels_dismiss() {
+    fn only_open_panels_claim_exclusive_keyboard_and_dismiss() {
         for (role, layer, keyboard, catcher) in [
             (
                 Role::Resting,
@@ -307,9 +348,15 @@ mod tests {
                 false,
             ),
             (
-                Role::Popup,
+                Role::GrabParent,
                 Layer::Overlay,
                 KeyboardInteractivity::OnDemand,
+                false,
+            ),
+            (
+                Role::Popup,
+                Layer::Overlay,
+                KeyboardInteractivity::Exclusive,
                 true,
             ),
             (
@@ -325,7 +372,7 @@ mod tests {
             );
             assert_eq!(role.dismissible(), catcher);
         }
-        for role in [Role::MenuAnchor, Role::Popup] {
+        for role in [Role::MenuAnchor, Role::GrabParent] {
             assert_eq!(
                 role.native(KeyboardInteractivity::None),
                 (Layer::Overlay, KeyboardInteractivity::None)

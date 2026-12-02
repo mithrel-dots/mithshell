@@ -375,12 +375,16 @@ def exercise_tray(binary, monitor, runtime, output, mapped_layers, wait, reload_
         closes = signals(peer, notices, path, notices, "NotificationClosed")
         notice, = peer.call(notices, path, notices, "Notify", "(susssasa{sv}i)",
                             ("Tray fixture", 0, "", "Replaces dashboard", "", [], {"transient": V("b", True)}, 0))
-        pill = wait("notification replaces dashboard on its layer", lambda: window()["view"] == "notification"
-                    and next((p for name, p in mapped_layers("mithshell-island") if name == connector
-                              and (p["w"], p["h"]) == (280, 36)), None))
+        def notification_pill():
+            state = window()
+            if state["view"] == "notification" and (state["width"], state["height"]) == (280, 36):
+                return next(((p["x"] + p["w"] // 2, p["y"] + state["y"] + state["height"] // 2)
+                             for name, p in mapped_layers("mithshell-island") if name == connector
+                             and (p["w"], p["h"]) == (state["surface_width"], state["surface_height"])), None)
+        pill = wait("notification replaces dashboard on its layer", notification_pill)
         menu_survived = window()["tray_menu_open"]
         output("wtype", "-k", "Right")  # Would enter the retired menu's More submenu.
-        pointer((pill["x"] + pill["w"] // 2, pill["y"] + pill["h"] // 2), "left")
+        pointer(pill, "left")
         assert events.empty(), f"retired DBusMenu received input over the pill: {events.get_nowait()}"
         assert not menu_survived and closes.get(timeout=3) == (notice, 2), "pill did not own the first click"
         wait("dashboard restored after pill click", lambda: window()["view"] == "dashboard")

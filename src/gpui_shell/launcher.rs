@@ -30,7 +30,7 @@ use super::{
     Island,
     icons::Icon,
     island::{self, Colors},
-    layers::{LayerHandle, LayerHost, OutsideDismiss},
+    layers::{self, Dismissal, LayerHandle, LayerHost},
     styles,
 };
 use crate::config::{MotionConfig, ShellConfig};
@@ -125,7 +125,7 @@ impl Launcher {
             },
         )?;
         if let Err(error) = window.update(cx, |view, window, cx| -> Result<()> {
-            view.arm_outside(display, window, cx)?;
+            view.arm_dismissal(window, cx)?;
             view.companion = Some(LayerHost::companion(island, cx));
             cx.notify();
             Ok(())
@@ -249,7 +249,7 @@ pub(super) struct SearchView {
     window: Option<AnyWindowHandle>,
     unmount: Option<Unmount>,
     detached: bool,
-    outside: Option<OutsideDismiss>,
+    outside: Option<Dismissal>,
     companion: Option<Entity<()>>,
     session: Session,
     preview: preview::Preview,
@@ -328,36 +328,30 @@ impl SearchView {
         self.grow.as_ref().is_some_and(|grow| grow.closing)
     }
 
-    fn arm_outside(
-        &mut self,
-        display: DisplayId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let view = cx.weak_entity();
-        self.outside = Some(OutsideDismiss::new(
-            display,
-            window,
+    fn arm_dismissal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let owner = gpui::WindowHandle::new(window.window_handle().window_id());
+        self.outside = LayerHost::enroll(
+            layers::Role::Modal,
+            move || owner,
             cx,
-            move |window, cx| {
-                let _ = view.update(cx, |view, cx| view.close(window, cx));
-            },
-        )?);
+            Self::before_escape,
+            Self::close,
+        )?;
+        if let Some(dismissal) = &self.outside {
+            dismissal.attach(window);
+        }
         Ok(())
     }
 
     /// Reverse an unfinished close from the painted frame; nothing is remapped.
     fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(display) = window.display(cx).map(|d| d.id()) else {
-            return;
-        };
         let Some(grow) = self.grow.as_mut().filter(|grow| grow.closing) else {
             return;
         };
         grow.retarget(1., Transition::LauncherOpen, !cx.reduce_motion());
         window.set_layer_role(Layer::Overlay, KeyboardInteractivity::Exclusive);
         window.set_input_region(None);
-        if self.arm_outside(display, window, cx).is_err() {
+        if self.arm_dismissal(window, cx).is_err() {
             log::warn!("cannot restore launcher outside dismissal");
         }
         window.focus(&self.focus, cx);
@@ -502,6 +496,28 @@ impl SearchView {
         self.apply(change, window, cx);
     }
 
+    pub(super) fn has_escape_step(&self) -> bool {
+        self.entry_menu.is_some()
+            || self.menu.is_some()
+            || (self.session.connected() && self.session.page.entry.marked.is_some())
+            || self.session.has_parent()
+    }
+
+    pub(super) fn before_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.entry_menu.take().is_some() {
+            cx.notify();
+        } else if self.menu.is_some() {
+            self.hide_menu(window, cx);
+        } else if self.session.connected() && self.session.page.entry.marked.is_some() {
+            self.replace_text_in_range(None, "", window, cx);
+        } else if self.session.has_parent() {
+            self.back(window, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if super::actions_blocked(cx)
             || self.window != Some(window.window_handle())
@@ -512,16 +528,21 @@ impl SearchView {
         }
         let key = &event.keystroke;
         let plain = !key.modifiers.modified();
+        if self.detached
+            && (layers::is_escape(key)
+                || (key.key == "escape" && (self.entry_menu.is_some() || self.menu.is_some())))
+        {
+            if !self.before_escape(window, cx) {
+                self.close(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.entry_menu.take().is_some() {
             cx.notify();
-            if key.key == "escape" {
-                cx.stop_propagation();
-                return;
-            }
         }
         if self.menu.is_some() {
             match key.key.as_str() {
-                "escape" => self.hide_menu(window, cx),
                 "up" | "down" | "tab" => self.menu_step(
                     key.key == "down" || (key.key == "tab" && !key.modifiers.shift),
                     window,
@@ -547,15 +568,6 @@ impl SearchView {
             return;
         }
         match key.key.as_str() {
-            "escape" if plain => {
-                if self.session.connected() && self.session.page.entry.marked.is_some() {
-                    self.replace_text_in_range(None, "", window, cx);
-                } else if self.session.has_parent() {
-                    self.back(window, cx);
-                } else {
-                    self.close(window, cx);
-                }
-            }
             "up" | "down" if plain => {
                 let page = &mut self.session.page;
                 if let Some(snapshot) = &page.snapshot {
@@ -925,16 +937,6 @@ impl Render for SearchView {
                 d
             })
             .on_key_down(cx.listener(Self::key_down))
-            .when_some(self.outside.as_ref(), |root, outside| {
-                // The surface is always full width; only the visible box is inside.
-                let view = window.viewport_size();
-                let inside = size(content_width.min(view.width), view.height);
-                let native_input_rects = vec![Bounds::new(
-                    gpui::point((view.width - inside.width) / 2., px(0.)),
-                    inside,
-                )];
-                root.child(outside.listener(native_input_rects))
-            })
             .child(self.header(window, cx))
             .child(
                 styles::apply(
@@ -1039,12 +1041,18 @@ impl Render for SearchView {
             pill.width + (full.width - pill.width) * level,
             pill.height + (full.height - pill.height) * level,
         );
+        let left = (view.width - shown.width) / 2.;
+        if self.outside.is_some() {
+            let region = Bounds::new(gpui::point(left, px(0.)), shown)
+                .map(|pixel| px(pixel.to_i32() as f32));
+            window.set_input_region_for_next_frame(vec![region]);
+        }
         div()
             .size_full()
             .child(
                 div()
                     .absolute()
-                    .left((view.width - shown.width) / 2.)
+                    .left(left)
                     .w(shown.width)
                     .h(shown.height)
                     .overflow_hidden()

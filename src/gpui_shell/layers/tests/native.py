@@ -112,7 +112,9 @@ def pages(shell):
             shell.command(command, "--monitor", shell.name)
             panel = shell.wait(view, lambda: shell.panel(view))
             if action == "edge":
-                shell.pointer(panel["x"] + panel["w"] // 2, panel["y"] + panel["h"] // 2)
+                state = shell.island()
+                shell.pointer(panel["x"] + panel["w"] // 2,
+                              panel["y"] + state["y"] + state["height"] // 2)
                 assert shell.panel(view), "inside click dismissed the page"
                 shell.pointer(width - 3, height - 4)
             elif action == "corner":
@@ -277,7 +279,7 @@ def hotplug(shell):
     shell.wait("island on added output", lambda: shell.layer("island", TOP, hot))
     shell.command("open", "--monitor", hot)
     shell.wait("unscaled catcher", lambda: fitted((width, 0, 1280, 960)))
-    assert not shell.layer("dismiss", TOP)
+    assert shell.layer("dismiss", TOP), "the neighboring output also needs a catcher"
     mode(1.25, 1)
     shell.wait("live scaled and rotated catcher", lambda: fitted((width, 0, 768, 1024)))
     # Changing only the transform doesn't necessarily change wl_output.mode or scale.
@@ -287,7 +289,9 @@ def hotplug(shell):
     shell.wait("mode-only update", lambda: fitted((width, 0, 800, 600)))
     screen = width + 800, max(height, 600)
     shell.pointer(80, 80, screen=screen)
-    assert shell.layer("island", OVERLAY, hot), "click on neighbor dismissed the dashboard"
+    shell.wait("neighbor press dismisses dashboard", lambda: not shell.layer("dismiss", TOP, hot))
+    shell.command("open", "--monitor", hot)
+    shell.wait("catcher reopened", lambda: fitted((width, 0, 800, 600)))
     shell.pointer(width + 797, 597, screen=screen)
     shell.wait("far edge on the correct output dismisses", lambda: not shell.layer("dismiss", TOP, hot))
     shell.command("open", "--monitor", hot)
