@@ -52,7 +52,10 @@ def freeze_test_binary(env, destination):
     return str(destination)
 
 
-if "--variant" not in sys.argv:
+private_client = sys.argv[2:] if sys.argv[1:2] == ["--private-client"] else None
+if private_client == []:
+    sys.exit("--private-client requires a command")
+if "--variant" not in sys.argv and private_client is None:
     with tempfile.TemporaryDirectory(prefix="od-tests-") as name:
         variant = env.copy()
         variant["MITHSHELL_NATIVE_TEST_BINARY"] = freeze_test_binary(variant, pathlib.Path(name) / "tests")
@@ -114,7 +117,8 @@ xwayland {
                     str(runtime / "virtual-pointer.c"), "-lwayland-client", "-o", str(helper)],
                    env=env, check=True)
     env["MITHSHELL_PRIVATE_POINTER"] = str(helper)
-    binary = env.get("MITHSHELL_NATIVE_TEST_BINARY") or freeze_test_binary(env, runtime / "tests")
+    if private_client is None:
+        binary = env.get("MITHSHELL_NATIVE_TEST_BINARY") or freeze_test_binary(env, runtime / "tests")
     # Cargo needs the caller's home for Rustup and the offline dependency cache.
     env["HOME"] = str(runtime)
     shim = None
@@ -166,6 +170,11 @@ xwayland {
                 time.sleep(.1)
             env["WAYLAND_DISPLAY"] = next(p.name for p in runtime.glob("wayland-*")
                                           if not p.name.endswith(".lock"))
+            if private_client:
+                # Pass the nested compositor PID as an independent socket identity check.
+                env["MITHSHELL_NESTED_PID"] = str(compositor.pid)
+                subprocess.run(private_client, env=env, cwd=ROOT, timeout=90, check=True)
+                raise SystemExit(0)
             with subprocess.Popen(["dbus-run-session", f"--config-file={BUS_CONFIG}", "--",
                                    binary, TEST, "--ignored", "--exact", "--nocapture"],
                                   cwd=ROOT, env=env, start_new_session=True) as test:
