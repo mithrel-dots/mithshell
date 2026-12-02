@@ -26,7 +26,6 @@ use std::{
 use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender};
 use glib::variant::ToVariant;
-use gtk::{gio, glib};
 use log::{debug, warn};
 
 use crate::state::{
@@ -100,6 +99,8 @@ pub enum NotificationEvent {
 /// non-resident action closures owned atomically by the worker.
 #[derive(Debug, Clone)]
 pub enum NotificationCommand {
+    #[cfg(feature = "gpui-shell")]
+    Scoped(crate::tarragon::ActionPermit, Box<NotificationCommand>),
     Close {
         target: NotificationIdentity,
         reason: CloseReason,
@@ -108,6 +109,36 @@ pub enum NotificationCommand {
         target: NotificationIdentity,
         action_key: String,
     },
+}
+
+pub(crate) fn format_inhibition_remaining(duration: std::time::Duration) -> String {
+    let seconds = duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() != 0));
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let total_minutes = seconds.div_ceil(60);
+    if total_minutes < 60 {
+        return format!("{total_minutes}m");
+    }
+    let hours = total_minutes / 60;
+    let minutes = total_minutes % 60;
+    if hours < 24 {
+        return if minutes == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {minutes}m")
+        };
+    }
+    let hours = total_minutes.div_ceil(60);
+    let days = hours / 24;
+    let hours = hours % 24;
+    if hours == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d {hours}h")
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -128,7 +159,18 @@ fn apply_command(
     live: &mut HashMap<u32, Notification>,
     command: NotificationCommand,
 ) -> Vec<CommandEffect> {
+    #[cfg(feature = "gpui-shell")]
+    if let NotificationCommand::Scoped(permit, command) = command {
+        if matches!(*command, NotificationCommand::Scoped(..)) {
+            return Vec::new();
+        }
+        return permit
+            .if_current(|| apply_command(live, *command))
+            .unwrap_or_default();
+    }
     let target = match &command {
+        #[cfg(feature = "gpui-shell")]
+        NotificationCommand::Scoped(..) => unreachable!(),
         NotificationCommand::Close { target, .. }
         | NotificationCommand::InvokeAction { target, .. } => *target,
     };
@@ -139,6 +181,8 @@ fn apply_command(
         return Vec::new();
     };
     match command {
+        #[cfg(feature = "gpui-shell")]
+        NotificationCommand::Scoped(..) => unreachable!(),
         NotificationCommand::Close { reason, .. } => {
             live.remove(&target.id);
             vec![CommandEffect::Closed(target, reason)]
@@ -496,6 +540,44 @@ mod tests {
         live.insert(7, replacement.clone());
         assert!(apply_command(&mut live, invoke).is_empty());
         assert_eq!(live[&7], replacement);
+    }
+
+    #[cfg(feature = "gpui-shell")]
+    #[test]
+    fn worker_revokes_old_user_commands_but_accepts_fresh_and_passive_commands() {
+        let gate = std::sync::Arc::new(crate::tarragon::ActionGate::default());
+        let item = notification(1, true);
+        let target = item.identity();
+        let mut live = HashMap::from([(7, item)]);
+        let action = || {
+            NotificationCommand::Scoped(
+                gate.permit(),
+                Box::new(NotificationCommand::InvokeAction {
+                    target,
+                    action_key: "default".into(),
+                }),
+            )
+        };
+        let queued = action();
+        gate.set_locked(true);
+        assert!(apply_command(&mut live, queued.clone()).is_empty());
+        gate.set_locked(false);
+        assert!(apply_command(&mut live, queued).is_empty());
+        assert_eq!(
+            apply_command(&mut live, action()),
+            [CommandEffect::Action(target, "default".into())]
+        );
+        gate.set_locked(true);
+        assert_eq!(
+            apply_command(
+                &mut live,
+                NotificationCommand::Close {
+                    target,
+                    reason: CloseReason::Expired
+                }
+            ),
+            [CommandEffect::Closed(target, CloseReason::Expired)]
+        );
     }
 
     #[test]

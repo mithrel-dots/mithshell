@@ -237,6 +237,20 @@ pub fn reset() {
     }
 }
 
+pub(crate) fn response(clear: bool) -> crate::ipc::Response {
+    use crate::ipc::Response;
+    if clear {
+        reset();
+        return Response::ok("latency samples cleared");
+    }
+    let message = if enabled() {
+        "latency report"
+    } else {
+        "latency tracing is disabled; restart the daemon with MITHSHELL_TRACE_LATENCY=1"
+    };
+    Response::with_data(message, report())
+}
+
 /// Percentile summary of one span, with all values in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Summary {

@@ -1,6 +1,8 @@
 # Transition motion contract
 
-`src/ui/motion.rs` provides clock-independent transition profiles for island,
+> The GTK frontend that parts of this document describe has been removed; it survives on `main` and at `e816bbb`. The profiles in `src/motion.rs` are shared by GPUI.
+
+`src/motion.rs` provides clock-independent transition profiles for island,
 launcher, and circle integration. All durations below are milliseconds.
 
 ## Tokens and provenance
@@ -182,9 +184,9 @@ defaults intentionally soften peek while keeping the emphasized open animation.
 
 ```rust,ignore
 use std::time::Duration;
-use crate::ui::motion::Profile;
+use crate::motion::Profile;
 
-use crate::ui::motion::Transition;
+use crate::motion::Transition;
 
 let geometry = Transition::PeekEnter
     .resolve(shell.motion, animations_enabled, shell.animation_ms);

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -15,6 +16,32 @@ use log::{debug, warn};
 use crate::state::{
     AudioState, BatteryState, BrightnessState, HardwareSnapshot, SystemInfoState, SystemSnapshot,
 };
+
+/// Suppress one echo of a dashboard slider change, not later volume key presses.
+#[derive(Default)]
+pub(crate) struct PendingVolume(Cell<Option<(u8, Instant)>>);
+
+impl PendingVolume {
+    #[cfg(feature = "gpui-shell")]
+    pub(crate) fn clear(&self) {
+        self.0.set(None);
+    }
+
+    pub(crate) fn requested(&self, percent: u8) {
+        self.0.set(Some((percent, Instant::now())));
+    }
+
+    pub(crate) fn consume(&self, percent: u8) -> bool {
+        let Some((expected, sent)) = self.0.get() else {
+            return false;
+        };
+        let fresh = sent.elapsed() < Duration::from_secs(1);
+        if !fresh || expected == percent {
+            self.0.set(None);
+        }
+        fresh && expected == percent
+    }
+}
 
 /// Controller-owned cache replayed to new windows and IPC status readers.
 /// The launch-only override survives hardware samples and UI/config rebuilds.
@@ -193,7 +220,18 @@ pub enum AudioMutation {
 pub fn start_audio_mutation_worker(
     receiver: async_channel::Receiver<AudioMutation>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || run_audio_mutations(receiver, &mut WpctlAudioBackend))
+    thread::spawn(move || run_audio_mutations(receiver, &mut WpctlAudioBackend, |m| (m, || true)))
+}
+
+#[cfg(feature = "gpui-shell")]
+pub(crate) fn start_scoped_audio_mutation_worker(
+    receiver: async_channel::Receiver<(crate::tarragon::ActionPermit, AudioMutation)>,
+) {
+    thread::spawn(move || {
+        run_audio_mutations(receiver, &mut WpctlAudioBackend, |(permit, mutation)| {
+            (mutation, move || permit.is_current())
+        })
+    });
 }
 
 trait AudioMutationBackend {
@@ -209,12 +247,17 @@ impl AudioMutationBackend for WpctlAudioBackend {
         }
     }
 }
-fn run_audio_mutations(
-    receiver: async_channel::Receiver<AudioMutation>,
+fn run_audio_mutations<T, F: Fn() -> bool>(
+    receiver: async_channel::Receiver<T>,
     backend: &mut impl AudioMutationBackend,
+    scope: impl Fn(T) -> (AudioMutation, F),
 ) {
-    while let Ok(mutation) = receiver.recv_blocking() {
+    while let Ok(command) = receiver.recv_blocking() {
+        let (mutation, allowed) = scope(command);
         for operation in audio_mutation_operations(mutation) {
+            if !allowed() {
+                break;
+            }
             if let Err(error) = backend.apply(operation) {
                 warn!("audio mutation failed: {error:#}");
                 break;
@@ -633,7 +676,7 @@ mod tests {
         sender.send_blocking(AudioMutation::ToggleMute).unwrap();
         drop(sender);
         let mut backend = FakeBackend::default();
-        run_audio_mutations(receiver, &mut backend);
+        run_audio_mutations(receiver, &mut backend, |m| (m, || true));
         assert_eq!(
             backend.0,
             vec![
@@ -642,6 +685,55 @@ mod tests {
                 AudioOperation::SetVolume(30),
                 AudioOperation::ToggleMute
             ]
+        );
+    }
+
+    #[cfg(feature = "gpui-shell")]
+    #[test]
+    fn audio_worker_rechecks_queued_and_follow_up_operations() {
+        use crate::tarragon::ActionGate;
+        use std::sync::Arc;
+
+        struct FakeBackend {
+            gate: Arc<ActionGate>,
+            calls: Vec<AudioOperation>,
+        }
+        impl AudioMutationBackend for FakeBackend {
+            fn apply(&mut self, operation: AudioOperation) -> Result<()> {
+                self.calls.push(operation);
+                if operation == AudioOperation::Unmute {
+                    self.gate.set_locked(true);
+                    self.gate.set_locked(false);
+                }
+                Ok(())
+            }
+        }
+        let gate = Arc::new(ActionGate::default());
+        let (sender, receiver) = async_channel::unbounded();
+        let queue = |mutation| sender.try_send((gate.permit(), mutation)).unwrap();
+        queue(AudioMutation::SetVolume(30));
+        gate.set_locked(true);
+        gate.set_locked(false);
+        queue(AudioMutation::SetVolume(65));
+        queue(AudioMutation::ToggleMute);
+        drop(sender);
+        let mut backend = FakeBackend {
+            gate: gate.clone(),
+            calls: Vec::new(),
+        };
+        let scope = |(permit, mutation): (crate::tarragon::ActionPermit, _)| {
+            (mutation, move || permit.is_current())
+        };
+        run_audio_mutations(receiver, &mut backend, scope);
+        let (sender, receiver) = async_channel::unbounded();
+        sender
+            .try_send((gate.permit(), AudioMutation::ToggleMute))
+            .unwrap();
+        drop(sender);
+        run_audio_mutations(receiver, &mut backend, scope);
+        assert_eq!(
+            backend.calls,
+            [AudioOperation::Unmute, AudioOperation::ToggleMute]
         );
     }
 
@@ -737,5 +829,19 @@ mod tests {
         let mut names = ["hid-foo-battery", "BAT0", "BAT1"];
         names.sort_by_key(|name| (!name.starts_with("BAT"), (*name).to_owned()));
         assert_eq!(names, ["BAT0", "BAT1", "hid-foo-battery"]);
+    }
+
+    #[test]
+    fn volume_feedback_consumes_only_a_fresh_matching_echo_once() {
+        let pending = PendingVolume::default();
+        pending.requested(20);
+        pending.requested(40);
+        assert!(!pending.consume(20));
+        assert!(pending.consume(40));
+        assert!(!pending.consume(40));
+        pending
+            .0
+            .set(Some((40, Instant::now() - Duration::from_secs(2))));
+        assert!(!pending.consume(40));
     }
 }

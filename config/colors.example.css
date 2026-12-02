@@ -7,8 +7,9 @@
  *
  * You don't have to redefine every color below -- only override the ones
  * you want to change; everything else keeps coming from the active engine.
- * You can also add arbitrary rules here (e.g. `.island-surface { ... }`)
- * to override any other part of the built-in stylesheet, not just colors.
+ * GTK also accepts arbitrary widget rules (e.g. `.island-surface { ... }`).
+ * GPUI supports the named roles and the native widget rules listed in
+ * docs/gpui-port.md under "Native theme support".
  *
  * Changes are picked up on `mithshell reload`.
  */

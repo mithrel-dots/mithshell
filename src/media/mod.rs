@@ -1,3 +1,6 @@
+pub(crate) mod cover;
+pub(crate) mod geometry;
+pub(crate) mod progress;
 mod visualizer;
 
 pub use visualizer::{VISUALIZER_BARS, VisualizerLevels, start_visualizer};
@@ -7,7 +10,6 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, thread};
 use anyhow::{Context, Result};
 use async_channel::Sender;
 use glib::variant::ToVariant;
-use gtk::{gio, glib};
 use log::warn;
 
 use crate::state::{MediaPlayer, MediaState, PlaybackStatus};
@@ -223,6 +225,7 @@ fn relevant_property_change(parameters: &glib::Variant) -> bool {
             "Position",
             "CanPlay",
             "CanPause",
+            "CanControl",
             "CanGoNext",
             "CanGoPrevious",
         ]
@@ -272,6 +275,10 @@ fn media_player_from_properties(
         .get("xesam:album")
         .and_then(|value| value.get::<String>())
         .filter(|value| !value.is_empty());
+    let track_id = metadata
+        .get("mpris:trackid")
+        .and_then(|value| value.get::<glib::variant::ObjectPath>())
+        .map(|path| path.as_str().to_owned());
     let art_url = metadata
         .get("mpris:artUrl")
         .and_then(|value| value.get::<String>())
@@ -292,15 +299,17 @@ fn media_player_from_properties(
         .and_then(|value| value.get::<i64>())
         .unwrap_or(0);
     // Keep controls usable for players that omit capability properties.
-    let capability = |name: &str| {
+    let can = |name: &str| {
         properties
             .get(name)
             .and_then(|value| value.get::<bool>())
             .unwrap_or(true)
     };
+    let controllable = can("CanControl");
     Some(MediaPlayer {
         player,
         service: service.to_owned(),
+        track_id,
         title,
         artist,
         album,
@@ -308,17 +317,28 @@ fn media_player_from_properties(
         art_url,
         position_us,
         length_us,
-        can_play: capability("CanPlay"),
-        can_pause: capability("CanPause"),
-        can_go_next: capability("CanGoNext"),
-        can_go_previous: capability("CanGoPrevious"),
+        can_play: controllable && can("CanPlay"),
+        can_pause: controllable && can("CanPause"),
+        can_go_next: controllable && can("CanGoNext"),
+        can_go_previous: controllable && can("CanGoPrevious"),
         status,
     })
 }
 
-fn control(service: &str, method: &str) -> Result<()> {
+pub(crate) fn control(service: &str, method: &'static str) -> Result<()> {
+    control_if(service, method, &|| true)
+}
+
+pub(crate) fn control_if(
+    service: &str,
+    method: &'static str,
+    allowed: &dyn Fn() -> bool,
+) -> Result<()> {
     let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
         .context("failed to connect to the session D-Bus")?;
+    if !allowed() {
+        return Ok(());
+    }
     connection
         .call_sync(
             Some(service),
@@ -361,6 +381,32 @@ mod tests {
             ("PlaybackStatus".to_owned(), status.to_variant()),
             ("Metadata".to_owned(), metadata.to_variant()),
         ])
+    }
+
+    #[test]
+    fn readonly_player_can_be_selected_without_enabling_its_controls() {
+        let playing = media_player_from_properties(
+            "org.mpris.MediaPlayer2.one",
+            &properties("Playing", "One"),
+            None,
+        )
+        .unwrap();
+        let mut readonly = properties("Stopped", "Two");
+        readonly.insert("CanControl".into(), false.to_variant());
+        let stopped =
+            media_player_from_properties("org.mpris.MediaPlayer2.two", &readonly, None).unwrap();
+        let snapshot =
+            MediaState::from_player(playing.clone(), vec![playing.clone(), stopped.clone()]);
+        let selected = snapshot.player_for_service(Some(&stopped.service)).unwrap();
+        assert_eq!(selected.status, PlaybackStatus::Stopped);
+        assert!(
+            !selected.can_play
+                && !selected.can_pause
+                && !selected.can_go_next
+                && !selected.can_go_previous
+        );
+        assert_eq!(snapshot.player_for_service(Some("missing")), Some(&playing));
+        assert_eq!(snapshot.status, PlaybackStatus::Playing);
     }
 
     #[test]
@@ -439,6 +485,7 @@ mod tests {
             "Position",
             "CanPlay",
             "CanPause",
+            "CanControl",
             "CanGoNext",
             "CanGoPrevious",
         ] {
@@ -561,6 +608,12 @@ mod tests {
             "mpris:artUrl".to_owned(),
             "https://cdn.example/cover.jpg".to_variant(),
         );
+        metadata.insert(
+            "mpris:trackid".to_owned(),
+            glib::variant::ObjectPath::try_from("/tracks/1")
+                .unwrap()
+                .to_variant(),
+        );
         spotify.insert("Metadata".to_owned(), metadata.to_variant());
         let first = media_player_from_properties(
             "org.mpris.MediaPlayer2.spotify",
@@ -568,6 +621,7 @@ mod tests {
             Some("spotify".into()),
         )
         .unwrap();
+        assert_eq!(first.track_id.as_deref(), Some("/tracks/1"));
         assert_eq!(
             first.art_url.as_deref(),
             Some("https://cdn.example/cover.jpg")

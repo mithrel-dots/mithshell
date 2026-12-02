@@ -17,7 +17,7 @@ pub fn colors_css_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("colors.css")
 }
 
-/// GTK override watched for palette changes made by external theme generators.
+/// gtk.css, where external palette generators (matugen, wallust) write colours.
 pub fn gtk_user_css_path() -> Result<PathBuf> {
     Ok(xdg_dir("XDG_CONFIG_HOME", ".config")?.join("gtk-4.0/gtk.css"))
 }

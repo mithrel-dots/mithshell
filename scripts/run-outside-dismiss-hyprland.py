@@ -7,16 +7,14 @@ For an extracted <prefix>/bin/weston, its <prefix>/lib, lib/weston and
 lib/libweston-* module paths are discovered automatically (parent process only).
 For Aquamarine fixed-version binding failures against Weston, explicitly set
 MITHSHELL_TEST_NESTED_COMPAT=1. That shim applies ONLY to Hyprland's parent
-connection. Native tests use no-motion mode; Broadway covers animated lifecycle
-because the nested backend's frame acknowledgements are unreliable here.
-Pinned-source fixtures precommit the intended Overlay stacking and use fresh
-clients/compositors. Each GTK test has an activation-free session bus.
+connection. Usage: run-outside-dismiss-hyprland.py --private-client COMMAND...
+MITHSHELL_TEST_CLIENT_TIMEOUT overrides the 90-second client limit.
 """
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+import ctypes
 import json
 import os
 import pathlib
-import shutil
 import signal
 import subprocess
 import sys
@@ -24,9 +22,37 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BUS_CONFIG = ROOT / "scripts/test-session-bus.conf"
-TEST = "ui::island::tests::exclusive_outside_click_routes_through_native_input"
-SEARCH_IDLE_TEST = "ui::island::tests::dashboard_and_weather_search_outside_dismiss_returns_to_idle"
+
+
+def interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def stop_compositor(process):
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def private_compositor(cleanup, command, **kwargs):
+    # A harness killed by its supervisor cannot run Python cleanup. Arm
+    # Linux parent-death handling before exec, including the fork/exec race.
+    libc = ctypes.CDLL(None, use_errno=True)
+    parent_pid = os.getpid()
+
+    def arm_parent_death():
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent_pid:
+            os._exit(125)
+
+    process = subprocess.Popen(command, start_new_session=True, preexec_fn=arm_parent_death, **kwargs)
+    cleanup.callback(stop_compositor, process)
+    return process
+
+
+signal.signal(signal.SIGTERM, interrupted)
 
 env = os.environ.copy()
 for key in ("WAYLAND_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE",
@@ -39,35 +65,10 @@ env.update(DBUS_SESSION_BUS_ADDRESS="disabled:", DBUS_SYSTEM_BUS_ADDRESS="disabl
            CARGO_TARGET_DIR=str(ROOT / "target/ui-regressions-cargo"))
 
 
-def freeze_test_binary(env, destination):
-    build = subprocess.run(["cargo", "test", "--offline", "--no-run", "--message-format=json"],
-                           cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, check=True)
-    executable = next(item["executable"] for line in build.stdout.splitlines()
-                      if (item := json.loads(line)).get("reason") == "compiler-artifact"
-                      and item.get("executable") and "lib" in item["target"]["kind"])
-    shutil.copy2(executable, destination)
-    listed = subprocess.check_output([str(destination), "--list", "--ignored"], env=env, text=True)
-    for test in (TEST, SEARCH_IDLE_TEST):
-        assert test + ": test" in listed, "stale shared-cache binary; rebuild this worktree's package"
-    return str(destination)
-
-
 private_client = sys.argv[2:] if sys.argv[1:2] == ["--private-client"] else None
-if private_client == []:
-    sys.exit("--private-client requires a command")
-if "--variant" not in sys.argv and private_client is None:
-    with tempfile.TemporaryDirectory(prefix="od-tests-") as name:
-        variant = env.copy()
-        variant["MITHSHELL_NATIVE_TEST_BINARY"] = freeze_test_binary(variant, pathlib.Path(name) / "tests")
-        for independent in ("0", "1"):
-            for circles in ("0", "1"):
-                for source in ("base", "dashboard", "weather"):
-                    variant.update(MITHSHELL_TEST_INDEPENDENT=independent, MITHSHELL_TEST_CIRCLES=circles,
-                                   MITHSHELL_TEST_PINNED_SOURCE=source)
-                    print(f"native fixture: independent={independent} circles={circles} source={source}", flush=True)
-                    subprocess.run([sys.executable, __file__, "--variant"], env=variant, check=True)
-    raise SystemExit(0)
-with tempfile.TemporaryDirectory(prefix="od-") as name:
+if not private_client:
+    sys.exit("usage: --private-client COMMAND...")
+with tempfile.TemporaryDirectory(prefix="od-") as name, ExitStack() as cleanup:
     runtime = pathlib.Path(name)
     for directory in ("cache", "config", "data", "state", "tmp"):
         (runtime / directory).mkdir(mode=0o700)
@@ -117,8 +118,6 @@ xwayland {
                     str(runtime / "virtual-pointer.c"), "-lwayland-client", "-o", str(helper)],
                    env=env, check=True)
     env["MITHSHELL_PRIVATE_POINTER"] = str(helper)
-    if private_client is None:
-        binary = env.get("MITHSHELL_NATIVE_TEST_BINARY") or freeze_test_binary(env, runtime / "tests")
     # Cargo needs the caller's home for Rustup and the offline dependency cache.
     env["HOME"] = str(runtime)
     shim = None
@@ -142,26 +141,29 @@ xwayland {
             modules.extend(directory.glob("*.so"))
         if modules:
             parent_env.setdefault("WESTON_MODULE_MAP", ";".join(f"{path.name}={path}" for path in modules))
-    parent_log = (runtime / "weston.log").open("w")
-    parent = subprocess.Popen([weston, "--backend=headless", "--renderer=gl",
+    parent_log = cleanup.enter_context((runtime / "weston.log").open("w"))
+    parent = private_compositor(cleanup, [weston, "--backend=headless", "--renderer=gl",
                                "--shell=kiosk", "--fake-seat", "--no-config",
                                "--width=3840", "--height=2160", "--socket=parent"],
-                              env=parent_env, stdout=parent_log, stderr=parent_log,
-                              start_new_session=True)
+                              env=parent_env, stdout=parent_log, stderr=parent_log)
     deadline = time.monotonic() + 15
     while not (runtime / "parent").is_socket():
         if parent.poll() is not None or time.monotonic() > deadline:
-            parent.terminate()
-            parent.wait()
             raise RuntimeError((runtime / "weston.log").read_text())
         time.sleep(.1)
     env["WAYLAND_DISPLAY"] = "parent"
-    with (runtime / "hyprland.log").open("w") as log:
+    with (runtime / "hyprland.log").open("w") as log, ExitStack() as nested_cleanup:
         compositor_env = env.copy()
+        if "MITHSHELL_TEST_PEER_SESSION" in os.environ:
+            session = os.environ["MITHSHELL_TEST_PEER_SESSION"]
+            compositor_env.pop("XDG_SESSION_ID", None)
+            if session:
+                compositor_env["XDG_SESSION_ID"] = session
+            compositor_env["XDG_SEAT"] = "seat0"
         if shim:
             compositor_env["LD_PRELOAD"] = str(shim)
-        compositor = subprocess.Popen(["Hyprland", "-c", str(config)], env=compositor_env,
-                                      stdout=log, stderr=log, start_new_session=True)
+        compositor = private_compositor(nested_cleanup, ["Hyprland", "-c", str(config)],
+                                        env=compositor_env, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + 15
             while not list(runtime.glob("wayland-*")):
@@ -173,27 +175,15 @@ xwayland {
             if private_client:
                 # Pass the nested compositor PID as an independent socket identity check.
                 env["MITHSHELL_NESTED_PID"] = str(compositor.pid)
-                subprocess.run(private_client, env=env, cwd=ROOT, timeout=90, check=True)
+                timeout = float(env.get("MITHSHELL_TEST_CLIENT_TIMEOUT", 90))
+                with subprocess.Popen(private_client, env=env, cwd=ROOT, start_new_session=True) as client:
+                    try:
+                        if code := client.wait(timeout=timeout):
+                            raise subprocess.CalledProcessError(code, private_client)
+                    finally:
+                        # The private client may have started a bus, daemon and passive workers.
+                        with suppress(ProcessLookupError):
+                            os.killpg(client.pid, signal.SIGKILL)
                 raise SystemExit(0)
-            with subprocess.Popen(["dbus-run-session", f"--config-file={BUS_CONFIG}", "--",
-                                   binary, TEST, "--ignored", "--exact", "--nocapture"],
-                                  cwd=ROOT, env=env, start_new_session=True) as test:
-                try:
-                    status = test.wait(timeout=90)
-                finally:
-                    # The test and its bus daemon can outlive the wrapper on timeout.
-                    with suppress(ProcessLookupError):
-                        os.killpg(test.pid, signal.SIGKILL)
-            if status:
-                print((runtime / "hyprland.log").read_text())
-            raise SystemExit(status)
         finally:
-            compositor.terminate()
-            try:
-                compositor.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                compositor.kill()
-                compositor.wait()
-            parent.terminate()
-            parent.wait(timeout=5)
-            parent_log.close()
+            nested_cleanup.close()

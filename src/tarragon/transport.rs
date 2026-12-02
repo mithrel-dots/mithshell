@@ -7,7 +7,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::unix::{OwnedReadHalf, OwnedWriteHalf},
     sync::mpsc,
-    time::timeout,
+    time::{Instant, timeout_at},
 };
 
 use super::{CLIENT_ID, Request, connect_verified, ui_socket_path};
@@ -138,6 +138,52 @@ impl Transport {
         Ok(())
     }
 
+    #[cfg(feature = "gpui-shell")]
+    pub(super) async fn send_action(
+        &mut self,
+        request: Request<'_>,
+        permit: &super::ActionPermit,
+    ) -> Result<bool> {
+        use std::{
+            future::{Future, poll_fn},
+            pin::Pin,
+            task::Poll,
+        };
+        use tokio::io::AsyncWrite;
+
+        let mut data = serde_json::to_vec(&request)?;
+        match self {
+            Self::Native { client, input, .. } => {
+                // Once accepted by the NATS transport, publication cannot be recalled.
+                let mut publish = std::pin::pin!(client.publish(input.clone(), data.into()));
+                match poll_fn(|cx| {
+                    permit
+                        .if_current(|| publish.as_mut().poll(cx).map(Some))
+                        .unwrap_or(Poll::Ready(None))
+                })
+                .await
+                {
+                    Some(sent) => sent?,
+                    None => return Ok(false),
+                }
+            }
+            Self::Unix { writer, .. } => {
+                data.push(b'\n');
+                let first = poll_fn(|cx| {
+                    permit
+                        .if_current(|| Pin::new(&mut *writer).poll_write(cx, &data).map(Some))
+                        .unwrap_or(Poll::Ready(None))
+                })
+                .await;
+                let Some(first) = first else { return Ok(false) };
+                let first = first?;
+                ensure!(first > 0, "TarraGon socket accepted no bytes");
+                writer.write_all(&data[first..]).await?;
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn keepalive(&mut self) -> Result<()> {
         if let Self::Native { client, input, .. } = self {
             client.publish(input.clone(), Default::default()).await?;
@@ -145,8 +191,8 @@ impl Transport {
         Ok(())
     }
 
-    pub(super) async fn close(&mut self) {
-        let _ = timeout(IO_TIMEOUT, async {
+    pub(super) async fn close(&mut self, deadline: Instant) {
+        let _ = timeout_at(deadline, async {
             if let Self::Native { client, input, .. } = self {
                 if client.connection_state() != async_nats::connection::State::Connected {
                     return Ok(());
