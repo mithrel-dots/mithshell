@@ -109,9 +109,8 @@ def exercise(binary, config, monitor, _desktop, server, process):
                 shell.pointer(*shell.wait("painted menu-only tray item", menu_icon))
                 for method in ("AboutToShow", "GetLayout"):
                     assert calls.get(timeout=5)[:2] == ("/Menu", method)
-                shell.wait("menu parent remains above catcher", lambda:
-                           menu_open() and shell.layer("circle-left", OVERLAY) and shell.layer("island", OVERLAY)
-                           and shell.layer("dismiss", TOP))
+                shell.wait("grabbed menu keeps its parent and island raised", lambda:
+                           menu_open() and shell.layer("circle-left", OVERLAY) and shell.layer("island", OVERLAY))
 
             menu()
             output("wtype", "-k", "Down", "-k", "Return")

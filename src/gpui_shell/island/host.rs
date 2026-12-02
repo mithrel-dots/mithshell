@@ -69,17 +69,6 @@ impl LayerView for Island {
     }
 
     fn dismiss_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tray_ui.read(cx).menu_open() {
-            self.tray_ui.update(cx, |tray, cx| tray.dismiss(cx));
-            return;
-        }
-        if self
-            .circles
-            .as_ref()
-            .is_some_and(|host| host.update(cx, |host, cx| host.dismiss_full(cx)))
-        {
-            return;
-        }
         if self.launcher.is_some() {
             crate::gpui_shell::request_from_island(
                 IpcCommand::Close {
@@ -91,6 +80,31 @@ impl LayerView for Island {
             self.hovered = false;
             self.show(Page::Compact, window, cx);
         }
+    }
+
+    fn before_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.osd.is_some() {
+            self.dismiss_osd(window, cx);
+            return true;
+        }
+        if self.content.stage() == Stage::Weather
+            && self.calendar_focus.contains_focused(window, cx)
+        {
+            window.focus(&self.focus, cx);
+            return true;
+        }
+        if let Some(view) = self
+            .launcher
+            .as_ref()
+            .filter(|view| view.read(cx).has_escape_step())
+        {
+            let view = view.clone();
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |view, cx| view.before_escape(window, cx));
+            });
+            return true;
+        }
+        false
     }
 }
 
@@ -110,7 +124,7 @@ impl Island {
             .is_some_and(|header| !header.tray.is_empty())
         {
             if self.tray_ui.read(cx).menu_open_on(window) {
-                layers::Role::Popup
+                layers::Role::GrabParent
             } else {
                 layers::Role::MenuAnchor
             }

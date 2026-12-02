@@ -742,6 +742,7 @@ impl<M: Focusable + EventEmitter<DismissEvent> + Render> ManagedView for M {}
 pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
+type OutsidePress = Box<dyn Fn(&mut App)>;
 
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
@@ -1229,6 +1230,8 @@ enum InputModality {
 
 /// Holds the state for a specific window.
 pub struct Window {
+    input_region: RefCell<Option<Vec<Bounds<Pixels>>>>,
+    outside_press: Option<OutsidePress>,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
@@ -2462,6 +2465,8 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
+            input_region: RefCell::default(),
+            outside_press: None,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
@@ -2900,12 +2905,19 @@ impl Window {
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        *self.input_region.borrow_mut() = region.map(<[_]>::to_vec);
         self.platform_window.set_input_region(region);
     }
 
     /// Apply an animated input region when the next frame is presented.
     pub fn set_input_region_for_next_frame(&self, region: Vec<Bounds<Pixels>>) {
+        *self.input_region.borrow_mut() = Some(region.clone());
         self.platform_window.set_input_region_for_next_frame(region);
+    }
+
+    /// Handle presses that the compositor redirects outside this window's input region.
+    pub fn on_outside_press(&mut self, f: impl Fn(&mut App) + 'static) {
+        self.outside_press = Some(Box::new(f));
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
@@ -6535,6 +6547,22 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        if let Some(event) = event.downcast_ref::<crate::MouseDownEvent>()
+            && matches!(
+                event.button,
+                MouseButton::Left | MouseButton::Right | MouseButton::Middle
+            )
+            && let Some(listener) = self.outside_press.as_ref()
+            && self.input_region.borrow().as_ref().map_or_else(
+                || !Bounds::new(Point::default(), self.viewport_size()).contains(&event.position),
+                |rects| !rects.iter().any(|rect| rect.contains(&event.position)),
+            )
+        {
+            listener(cx);
+            if !cx.propagate_event {
+                return;
+            }
+        }
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
         #[cfg(debug_assertions)]
