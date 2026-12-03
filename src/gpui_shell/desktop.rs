@@ -21,12 +21,13 @@ use gpui::{
 
 use super::{ShellState, action_permit, desktop_widgets, island, layers};
 use crate::{
-    config::{AppConfig, DesktopWidgetsConfig, expand_home},
+    config::{AppConfig, DesktopWidgetsConfig, ShellConfig, expand_home},
     media::{
         self,
         cover::load_cover,
         progress::{Progress, interpolated_position},
     },
+    motion::{Profile, Transition},
     state::{
         HardwareSnapshot, MediaPlayer, MediaState, PlaybackStatus, SystemInfoState, WeatherState,
     },
@@ -40,11 +41,63 @@ use local::LocalData;
 
 #[derive(Default)]
 pub(super) struct Hosts {
+    visibility: Visibility,
     runtime: Option<Entity<Runtime>>,
     windows: HashMap<String, (DisplayId, Size<Pixels>, WindowHandle<Desktop>)>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Visibility {
+    hidden: bool,
+    fade: Option<(Instant, f32, Profile)>,
+}
+
+impl Visibility {
+    fn sample(self, now: Instant) -> (f32, bool) {
+        let target = f32::from(!self.hidden);
+        let Some((start, from, profile)) = self.fade else {
+            return (target, false);
+        };
+        let elapsed = now.duration_since(start);
+        if profile.is_complete(elapsed) {
+            return (target, false);
+        }
+        let progress = profile.progress(elapsed) as f32;
+        (from + (target - from) * progress, true)
+    }
+
+    fn toggle(&mut self, now: Instant, shell: &ShellConfig, animate: bool) {
+        let (from, _) = self.sample(now);
+        self.hidden = !self.hidden;
+        let transition = if self.hidden {
+            Transition::ContentOut
+        } else {
+            Transition::ContentIn
+        };
+        let mut profile = transition.resolve(shell.motion, animate, shell.animation_ms);
+        let distance = (f32::from(!self.hidden) - from).abs();
+        profile.duration = profile.duration.mul_f32(distance);
+        self.fade = (!profile.duration.is_zero()).then_some((now, from, profile));
+    }
+}
+
 impl Hosts {
+    pub fn toggle(&mut self, shell: &ShellConfig, cx: &mut App) -> &'static str {
+        self.visibility
+            .toggle(Instant::now(), shell, !cx.reduce_motion());
+        if let Some(runtime) = &self.runtime {
+            runtime.update(cx, |runtime, cx| {
+                runtime.visibility = self.visibility;
+                cx.notify();
+            });
+        }
+        if self.visibility.hidden {
+            "desktop widgets hidden"
+        } else {
+            "desktop widgets shown"
+        }
+    }
+
     pub fn reconcile(
         &mut self,
         app_config: &AppConfig,
@@ -87,8 +140,9 @@ impl Hosts {
             for (_, _, handle) in self.windows.drain().map(|(_, window)| window) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
-            self.runtime =
-                config.map(|config| cx.new(|cx| Runtime::new(config, model.clone(), cx)));
+            self.runtime = config.map(|config| {
+                cx.new(|cx| Runtime::new(config, model.clone(), self.visibility, cx))
+            });
         }
         let Some(runtime) = &self.runtime else {
             return;
@@ -211,7 +265,8 @@ impl DesktopHost for Desktop {
     }
 
     fn toggle_task(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(permit) = action_permit(cx)
+        if !self.runtime.read(cx).visibility.hidden
+            && let Some(permit) = action_permit(cx)
             && let Some(task) = self.displayed_tasks.iter().find(|task| task.index == index)
         {
             self.runtime.update(cx, |runtime, cx| {
@@ -222,6 +277,9 @@ impl DesktopHost for Desktop {
 
     fn media_action(&mut self, action: MediaAction, cx: &mut Context<Self>) {
         let runtime = self.runtime.read(cx);
+        if runtime.visibility.hidden {
+            return;
+        }
         let Some(media) = runtime
             .model
             .read(cx)
@@ -254,17 +312,23 @@ impl DesktopHost for Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let runtime = self.runtime.read(cx);
-        if runtime.locked {
+        let visibility = runtime.visibility;
+        let (opacity, animating) = visibility.sample(Instant::now());
+        if !runtime.locked && animating {
+            window.request_animation_frame();
+        }
+        if runtime.locked || opacity <= 0. {
             Self::set_input_regions(window, Vec::new());
             return div().into_any_element();
         }
         self.displayed_service = runtime.media.as_ref().map(|media| media.service.clone());
         self.displayed_tasks.clone_from(&runtime.local.tasks);
-        desktop_widgets::render(self, window, cx).into_any_element()
+        desktop_widgets::render(self, opacity, !visibility.hidden, window, cx).into_any_element()
     }
 }
 
 struct Runtime {
+    visibility: Visibility,
     config: DesktopWidgetsConfig,
     model: Entity<ShellState>,
     locked: bool,
@@ -296,9 +360,11 @@ impl Runtime {
     fn new(
         config: DesktopWidgetsConfig,
         model: Entity<ShellState>,
+        visibility: Visibility,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut runtime = Self {
+            visibility,
             config,
             model,
             locked: false,
@@ -733,6 +799,29 @@ fn same_cover(old: Option<&MediaState>, new: Option<&MediaState>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggling_mid_fade_reverses_from_the_current_opacity() {
+        let start = Instant::now();
+        let shell = ShellConfig::default();
+        let mut visibility = Visibility::default();
+        assert_eq!(visibility.sample(start), (1., false));
+        visibility.toggle(start, &shell, true);
+        let midway = start + Profile::CONTENT_OUT.duration / 2;
+        let (opacity, animating) = visibility.sample(midway);
+        assert!(animating && opacity > 0. && opacity < 1.);
+        visibility.toggle(midway, &shell, true);
+        assert_eq!(visibility.sample(midway), (opacity, true));
+        assert_eq!(
+            visibility.sample(midway + Profile::CONTENT_IN.duration),
+            (1., false)
+        );
+        visibility.toggle(midway + Profile::CONTENT_IN.duration, &shell, false);
+        assert_eq!(
+            visibility.sample(midway + Profile::CONTENT_IN.duration),
+            (0., false)
+        );
+    }
 
     #[test]
     fn github_alone_needs_minute_updates_for_activity_ages() {

@@ -12,7 +12,7 @@ import runpy
 import subprocess
 import sys
 
-from PIL import Image, ImageChops, ImageColor
+from PIL import Image, ImageChops, ImageColor, ImageStat
 
 
 NAMESPACE = "mithshell-desktop-widgets"
@@ -55,15 +55,20 @@ def color_mask(image, color):
     return matching_pixels(image, Image.new("RGB", image.size, color))
 
 
-def check_clock(frame, baseline, bounds, primary):
-    clock = frame.crop(bounds)
-    wallpaper = baseline.crop(bounds)
+def clock_ink(clock, wallpaper, primary):
     expected = Image.blend(wallpaper, Image.new("RGB", clock.size, primary), 0.88)
     change = ImageChops.difference(clock, wallpaper)
     red, green, blue = change.split()
     changed = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(
         lambda channel: 255 if channel > 2 else 0)
-    ink = ImageChops.multiply(matching_pixels(clock, expected), changed)
+    return ImageChops.multiply(matching_pixels(clock, expected), changed)
+
+
+def check_clock(frame, baseline, bounds, primary):
+    clock = frame.crop(bounds)
+    wallpaper = baseline.crop(bounds)
+    ink = clock_ink(clock, wallpaper, primary)
+    change = ImageChops.difference(clock, wallpaper)
     if not ink.getbbox() or ink.histogram()[255] < 200:
         return False
     left, top, right, bottom = ink.getbbox()
@@ -131,6 +136,8 @@ def main(args):
         flags = "".join(f"{key} = {json.dumps(value)}\n" for key, value in widgets.items())
         config.write_text(
             f'[shell]\nmonitors = [{json.dumps(connector)}]\nscale = 1\n'
+            '[shell.motion.content_out]\nduration_ms = 1800\n'
+            '[shell.motion.content_in]\nduration_ms = 1800\n'
             f'[media]\nvisualizer = false\n'
             f'[theme.source]\nkind = "image"\npath = {json.dumps(str(green_image))}\n'
             f'[desktop_widgets]\ntasks_file = "tasks.md"\nagenda_file = "agenda.toml"\ndisk_path = "."\n{flags}'
@@ -185,7 +192,7 @@ def main(args):
         stream = cleanup.enter_context(log.open("w"))
         process = subprocess.Popen(
             [*sandbox, "--chdir", "/fixture", "--", "/mithshell", "daemon",
-             "--config", config, "--no-global-services", "--no-animations"],
+             "--config", config, "--no-global-services"],
             env=dict(os.environ, WAYLAND_DEBUG="client"), stdout=stream, stderr=stream,
         )
         cleanup.callback(stop, process)
@@ -221,6 +228,32 @@ def main(args):
             wait("accent Tasks heading and separator over untouched wallpaper", lambda: check_tasks(
                 frame(), baseline, rect, green["primary"]), process=process)
 
+            wallpaper_clock = baseline.crop(clock_bounds)
+            glyphs = clock_ink(frame().crop(clock_bounds), wallpaper_clock, green["primary"])
+            assert glyphs.getbbox()
+
+            def clock_strength():
+                delta = ImageChops.difference(frame().crop(clock_bounds), wallpaper_clock)
+                return ImageStat.Stat(delta.convert("L"), glyphs).mean[0]
+
+            full = clock_strength()
+            output(args.binary, "toggle-widgets")
+            wait("clock fading out", lambda: 0.05 * full < clock_strength() < 0.95 * full,
+                 process=process)
+            wait("hidden clock and click-through tasks", lambda: clock_strength() <= 2
+                 and widget_input(log.read_text()) == (), process=process)
+            configure(first, clock=True, tasks=True, agenda=True)
+            output(args.binary, "reload")
+            only(process, first)
+            assert clock_strength() <= 2 and widget_input(log.read_text()) == ()
+            output(args.binary, "toggle-widgets")
+            wait("clock fading in", lambda: 0.05 * full < clock_strength() < 0.95 * full,
+                 process=process)
+            wait("widgets fully restored with task input", lambda: check_clock(
+                frame(), baseline, clock_bounds, green["primary"])
+                and widget_input(log.read_text()) == (rect,), process=process)
+
+            print("PASS: widgets fade out, remain click-through across reload, and fade back in.")
             output(args.binary, "theme", "set", "--image", red_image)
             red = wait("red wallpaper source", lambda: loaded_palette(next_source), process=process)
             assert red["primary"] != green["primary"]

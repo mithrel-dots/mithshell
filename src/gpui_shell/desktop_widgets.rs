@@ -384,6 +384,8 @@ impl<V: DesktopHost> Frame<'_, '_, V> {
 
 pub(super) fn render<V: DesktopHost>(
     view: &mut V,
+    opacity: f32,
+    accept_input: bool,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
@@ -485,11 +487,20 @@ pub(super) fn render<V: DesktopHost>(
     // Runs after every hit area's prepaint, so the frame's list is complete.
     let commit = canvas(
         |_, _, _| (),
-        move |_, _, window, _| V::set_input_regions(window, regions.take()),
+        move |_, _, window, _| {
+            V::set_input_regions(
+                window,
+                if accept_input {
+                    regions.take()
+                } else {
+                    Vec::new()
+                },
+            )
+        },
     )
     .absolute()
     .size_0();
-    styles::apply(
+    let root = styles::apply(
         cx,
         ROOT,
         div()
@@ -499,8 +510,8 @@ pub(super) fn render<V: DesktopHost>(
             .line_height(relative(1.25))
             .text_color(frame.colors.text),
     )
-    .child(body)
-    .child(commit)
+    .child(body);
+    div().size_full().opacity(opacity).child(root).child(commit)
 }
 
 fn clock<V: DesktopHost>(frame: &Frame<'_, '_, V>, data: &DesktopData, size: f32) -> AnyElement {

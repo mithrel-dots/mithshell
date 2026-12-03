@@ -182,6 +182,7 @@ fn command_request(command: Command) -> Result<(Request, bool)> {
             value,
             timeout_ms: timeout,
         },
+        Command::ToggleWidgets => IpcCommand::ToggleWidgets,
         Command::Lock => IpcCommand::Lock,
         Command::Unlock => IpcCommand::Unlock,
         Command::Reload => IpcCommand::Reload,

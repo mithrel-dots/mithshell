@@ -642,6 +642,7 @@ impl Shell {
                 self.osd(&monitor, feedback, monitor == MonitorTarget::Focused, cx)?;
                 return Ok(Response::ok(format!("{kind:?} OSD shown")));
             }
+            ToggleWidgets => self.desktop.toggle(&self.config.shell, cx),
             Inhibit { duration_ms } => {
                 return Ok(Response::ok(self.notices.inhibit(duration_ms, cx)?));
             }

@@ -110,6 +110,10 @@ views use Overlay so their controls can receive input above other panels.
 
 ### Desktop widgets
 
+Run `mithshell toggle-widgets` to fade all configured desktop widgets out or
+back in together. Hidden widgets pass pointer input through to the desktop.
+The toggle lasts until the daemon restarts and survives config reloads.
+
 Enable the widgets you want in `[desktop_widgets]`. They appear over the
 compositor's wallpaper and under normal windows on the outputs in
 `[shell].monitors`. The desktop surface reserves no workspace and receives

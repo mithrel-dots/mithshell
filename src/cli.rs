@@ -47,6 +47,9 @@ pub enum Command {
     /// Toggle the dashboard.
     Toggle(MonitorArgs),
 
+    /// Fade desktop widgets out or back in on all configured outputs.
+    ToggleWidgets,
+
     /// Open the dashboard.
     Open(MonitorArgs),
 

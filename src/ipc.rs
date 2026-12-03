@@ -59,6 +59,7 @@ impl Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum IpcCommand {
+    ToggleWidgets,
     Toggle {
         monitor: MonitorTarget,
     },
