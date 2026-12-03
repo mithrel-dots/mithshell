@@ -60,6 +60,7 @@ github = false
 # tasks_file = "tasks.md"    # Markdown: - [ ] Open item or - [x] Completed item
 # agenda_file = "agenda.toml" # See the README for the [[events]] format
 # disk_path = "/"           # Report usage for the filesystem containing this path
+# disks = [{ name = "System SSD", mount_point = "/" }, { name = "Home SSD", mount_point = "/home" }]
 # github_user = "octocat"   # Calendar uses MITHSHELL_GITHUB_TOKEN or an existing gh login
 
 [launcher]

@@ -109,6 +109,7 @@ pub(in crate::gpui_shell) struct DesktopData<'a> {
     pub agenda: &'a [AgendaEvent],
     pub hardware: &'a HardwareSnapshot,
     pub system_info: Option<&'a SystemInfoState>,
+    pub disks: &'a [(String, Option<f64>)],
     pub disk_percent: Option<f64>,
     pub media: Option<&'a MediaState>,
     /// Interpolated playback position for `now`.

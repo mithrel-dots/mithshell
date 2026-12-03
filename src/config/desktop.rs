@@ -2,6 +2,13 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopDisk {
+    pub name: String,
+    pub mount_point: PathBuf,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DesktopWidgetsConfig {
@@ -19,6 +26,7 @@ pub struct DesktopWidgetsConfig {
     pub tasks_file: Option<PathBuf>,
     pub agenda_file: Option<PathBuf>,
     pub disk_path: Option<PathBuf>,
+    pub disks: Vec<DesktopDisk>,
     pub github_user: Option<String>,
 }
 

@@ -14,6 +14,7 @@ use crate::gpui_shell::desktop_widgets::{AgendaEvent, DesktopTask};
 pub(in crate::gpui_shell) struct LocalData {
     pub tasks: Vec<DesktopTask>,
     pub agenda: Vec<AgendaEvent>,
+    pub disks: Vec<(String, Option<f64>)>,
     pub disk_percent: Option<f64>,
 }
 
@@ -32,8 +33,13 @@ impl LocalData {
                 .filter(|_| config.agenda)
                 .and_then(|path| fs::read_to_string(path).ok())
                 .map_or_else(Vec::new, |text| agenda(&text)),
-            disk_percent: config
-                .system
+            disks: config
+                .disks
+                .iter()
+                .filter(|_| config.system)
+                .map(|disk| (disk.name.clone(), mounted_disk_percent(&disk.mount_point)))
+                .collect(),
+            disk_percent: (config.system && config.disks.is_empty())
                 .then(|| disk_percent(config.disk_path.as_deref().unwrap_or(Path::new("/"))))
                 .flatten(),
         }
@@ -138,6 +144,27 @@ fn agenda(text: &str) -> Vec<AgendaEvent> {
 
 fn disk_percent(path: &Path) -> Option<f64> {
     let stats = rustix::fs::statvfs(path).ok()?;
+    used_percent(stats)
+}
+
+fn mounted_disk_percent(path: &Path) -> Option<f64> {
+    use rustix::fs::{AtFlags, Mode, OFlags, StatxAttributes, StatxFlags};
+    // Keep the same mount pinned for both checks. An unmounted directory must
+    // never report its parent filesystem under the missing drive's name.
+    let fd = rustix::fs::open(
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let info = rustix::fs::statx(&fd, "", AtFlags::EMPTY_PATH, StatxFlags::empty()).ok()?;
+    if !info.stx_attributes.contains(StatxAttributes::MOUNT_ROOT) {
+        return None;
+    }
+    used_percent(rustix::fs::fstatvfs(&fd).ok()?)
+}
+
+fn used_percent(stats: rustix::fs::StatVfs) -> Option<f64> {
     let used = stats.f_blocks.saturating_sub(stats.f_bfree);
     // Compare used blocks to the space available to an unprivileged user, as df does.
     let capacity = used.checked_add(stats.f_bavail)?;
@@ -147,6 +174,15 @@ fn disk_percent(path: &Path) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_disk_requires_a_mounted_filesystem() {
+        let directory = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        fs::create_dir(&directory).unwrap();
+        assert_eq!(mounted_disk_percent(&directory), None);
+        fs::remove_dir(directory).unwrap();
+        assert!(mounted_disk_percent(Path::new("/")).is_some());
+    }
 
     #[test]
     fn checklist_updates_only_the_selected_marker_and_rejects_stale_rows() {

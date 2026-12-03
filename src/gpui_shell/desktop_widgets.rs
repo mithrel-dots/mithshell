@@ -114,6 +114,7 @@ struct Content {
     weather: bool,
     tasks: usize,
     events: usize,
+    disks: usize,
     media: bool,
     /// Lyrics with something to show: true for a line window, false for a status line.
     lyrics: Option<bool>,
@@ -132,6 +133,7 @@ impl Content {
                 None => data.tasks.len(),
             },
             events: data.agenda.len(),
+            disks: data.disks.len(),
             media: data.media.is_some(),
             lyrics: data
                 .lyrics
@@ -177,7 +179,9 @@ impl Content {
         let agenda = s
             .agenda
             .then(|| list(self.events, limits.events, EVENT_ROW, 10.));
-        let system = s.system.then_some(HEAD + rows(5, LINE, 8.));
+        let system = s
+            .system
+            .then_some(HEAD + rows(4 + self.disks.max(1), LINE, 8.) + self.disks as f32 * 8.);
         let github = s.github.then(|| match self.github {
             None => EMPTY,
             Some(n) => HEAD + 121. + 10. + rows(n.min(limits.activity), LINE, 10.) + 10. + LINE,
@@ -604,6 +608,7 @@ mod tests {
             weather: true,
             tasks: 12,
             events: 9,
+            disks: 2,
             media: true,
             lyrics: Some(true),
             github: Some(10),

@@ -330,17 +330,39 @@ pub(super) fn system<V: DesktopHost>(frame: &Frame<'_, '_, V>, data: &DesktopDat
                 format::fraction(hw.cpu_percent),
                 format::percent(hw.cpu_percent),
             ))
-            .child(row("RAM", format::fraction(memory_share), memory))
-            .child(row(
-                "Disk",
-                format::fraction(data.disk_percent),
-                format::percent(data.disk_percent),
-            ))
             .child(row(
                 "Temp",
                 format::fraction(temperature.map(|t| 100. * t / TEMPERATURE_FULL_SCALE)),
                 temperature.map_or_else(|| "—".into(), |t| format!("{t:.0} °C")),
             ))
+            .child(row("RAM", format::fraction(memory_share), memory))
+            .when(data.disks.is_empty(), |d| {
+                d.child(row(
+                    "Disk",
+                    format::fraction(data.disk_percent),
+                    format::percent(data.disk_percent),
+                ))
+            })
+            .children(data.disks.iter().map(|(name, percent)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(frame.px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(frame.px(8.))
+                            .child(muted(frame, name.clone()).min_w_0())
+                            .child(label(frame, 13., format::percent(*percent)).flex_none()),
+                    )
+                    .child(
+                        meter(frame, format::fraction(*percent))
+                            .flex_none()
+                            .w_full(),
+                    )
+            }))
             .child(footer),
     )
     .into_any_element()

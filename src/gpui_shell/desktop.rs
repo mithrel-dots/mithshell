@@ -63,6 +63,7 @@ impl Hosts {
             ]
             .into_iter()
             .flatten()
+            .chain(config.disks.iter_mut().map(|disk| &mut disk.mount_point))
             {
                 *path = expand_home(std::mem::take(path));
                 if path.is_relative() {
@@ -196,6 +197,7 @@ impl DesktopHost for Desktop {
             hardware: &runtime.hardware,
             system_info: runtime.system_info.as_ref(),
             disk_percent: runtime.local.disk_percent,
+            disks: &runtime.local.disks,
             media,
             media_position_us,
             lyrics: runtime.lyrics_frame(media_position_us),

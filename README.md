@@ -150,7 +150,10 @@ github_user = "octocat"
   ```
 
 - **System** uses shell hardware telemetry and reports disk usage for the
-  filesystem containing `disk_path`, which defaults to `/`.
+  filesystem containing `disk_path`, which defaults to `/`. To show a meter per
+  drive, set `disks = [{ name = "System SSD", mount_point = "/" }, { name = "Home SSD", mount_point = "/home" }]`
+  in `[desktop_widgets]`. Each row shows used space on that mounted filesystem.
+  An unavailable mount shows a dash. An empty list uses `disk_path`.
 - **Now playing** uses the active MPRIS player's track, artwork, and available
   playback controls.
 - **Lyrics** follows the active MPRIS player's position, including pause and
