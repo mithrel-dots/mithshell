@@ -59,6 +59,30 @@ pub(in crate::gpui_shell) struct Shown {
     pub system: bool,
     pub now_playing: bool,
     pub github: bool,
+    pub lyrics: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpui_shell) struct TimedLine {
+    pub position_us: i64,
+    /// Empty for a silence cue.
+    pub text: String,
+}
+
+/// Lyrics for the current track; the host predicts `active` for `now`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpui_shell) enum LyricsFrame<'a> {
+    Synced {
+        lines: &'a [TimedLine],
+        /// `None` before the first cue or without a playback position.
+        active: Option<usize>,
+    },
+    Plain {
+        lines: &'a [String],
+    },
+    Instrumental,
+    Loading,
+    Missing,
 }
 
 pub(in crate::gpui_shell) struct DesktopData<'a> {
@@ -80,6 +104,8 @@ pub(in crate::gpui_shell) struct DesktopData<'a> {
     pub media_position_us: Option<i64>,
     pub art: Option<Arc<RenderImage>>,
     pub github: Option<&'a GitHubSnapshot>,
+    /// `None` hides the lyrics panel (nothing playing, or locked).
+    pub lyrics: Option<LyricsFrame<'a>>,
 }
 
 pub(in crate::gpui_shell) trait DesktopHost: Sized + 'static {

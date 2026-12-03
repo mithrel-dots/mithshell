@@ -110,7 +110,7 @@ views use Overlay so their controls can receive input above other panels.
 
 ### Desktop widgets
 
-Enable any of the seven widgets in `[desktop_widgets]`. They appear over the
+Enable any of the eight widgets in `[desktop_widgets]`. They appear over the
 compositor's wallpaper and under normal windows on the outputs in
 `[shell].monitors`. The desktop surface reserves no workspace and receives
 pointer input only over active task and playback controls.
@@ -123,6 +123,7 @@ tasks = true
 agenda = true
 system = true
 now_playing = true
+lyrics = true
 github = true
 tasks_file = "tasks.md"
 agenda_file = "agenda.toml"
@@ -148,9 +149,32 @@ github_user = "octocat"
   filesystem containing `disk_path`, which defaults to `/`.
 - **Now playing** uses the active MPRIS player's track, artwork, and available
   playback controls.
+- **Lyrics** follows the active MPRIS player's position, including pause and
+  seek. It reads time-tagged LRC from `xesam:asText` or from a sibling
+  `.lrc` file for a local track, such as `Night Transit.lrc` next to
+  `Night Transit.flac`. It can display plain lyrics as unsynced text.
 - **GitHub** polls the selected user's public profile and recent public
   activity. Set `MITHSHELL_GITHUB_TOKEN` in the daemon's environment to
   add that user's contributions calendar through GitHub GraphQL.
+
+For Spotify on Linux and other MPRIS players that supply track metadata
+without lyrics, enable the optional [LRCLIB](https://lrclib.net/docs) lookup.
+Add these keys to your existing `[desktop_widgets]` section and run
+`mithshell reload`.
+
+```toml
+[desktop_widgets]
+lyrics = true
+lyrics_remote = true
+now_playing = true # Optional playback controls and artwork.
+```
+
+By default, lyrics make no network requests. With `lyrics_remote = true`,
+Mithshell sends the current track's title, artist, duration, and album when
+available to LRCLIB over HTTPS if local timed lyrics are unavailable. For
+multi-artist tracks, an unmatched credit can fall back to the primary
+artist. Availability depends on a matching LRCLIB entry. The shell keeps
+recent results in memory and pauses lookups while locked.
 
 Relative paths are resolved beside the selected shell config file. Absolute
 paths and `~/` also work. Run `mithshell reload` to apply config changes.

@@ -1,6 +1,6 @@
 //! Native desktop widgets drawn on a full-output Bottom layer: a central
-//! date/clock framed by weather, tasks, agenda, system, now playing and
-//! GitHub panels. The host owns the layer, data and timers; this module only
+//! date/clock framed by weather, tasks, agenda, system, lyrics, now playing
+//! and GitHub panels. The host owns the layer, data and timers; this module only
 //! lays out what `DesktopData` carries and reports clickable bounds.
 mod format;
 mod model;
@@ -18,7 +18,7 @@ use gpui::{
 
 pub(super) use model::{
     AgendaEvent, DesktopData, DesktopHost, DesktopTask, GitHubActivity, GitHubSnapshot,
-    MediaAction, Shown,
+    LyricsFrame, MediaAction, Shown, TimedLine,
 };
 
 use super::{island::Colors, styles};
@@ -46,6 +46,8 @@ pub(super) const DEFAULT_CSS: &str = r#"
 .desktop-widgets .desktop-control:hover { background: alpha(@ms_primary, 0.22); }
 .desktop-widgets .desktop-control:disabled { opacity: 0.4; }
 .desktop-widgets .desktop-art { background: alpha(@ms_primary, 0.22); color: @ms_primary; }
+.desktop-widgets .desktop-lyric { color: @ms_on_surface_variant; }
+.desktop-widgets .desktop-lyric-active { color: @ms_primary; font-weight: 700; }
 "#;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +76,8 @@ pub(super) struct Limits {
     pub tasks: usize,
     pub events: usize,
     pub activity: usize,
+    /// Synced lines shown on each side of the active one.
+    pub lyrics: usize,
 }
 
 const DENSITY: [Limits; 4] = [
@@ -81,21 +85,25 @@ const DENSITY: [Limits; 4] = [
         tasks: 7,
         events: 5,
         activity: 4,
+        lyrics: 2,
     },
     Limits {
         tasks: 5,
         events: 4,
         activity: 2,
+        lyrics: 2,
     },
     Limits {
         tasks: 4,
         events: 3,
         activity: 1,
+        lyrics: 1,
     },
     Limits {
         tasks: 3,
         events: 2,
         activity: 0,
+        lyrics: 1,
     },
 ];
 
@@ -107,6 +115,8 @@ struct Content {
     tasks: usize,
     events: usize,
     media: bool,
+    /// Lyrics with something to show: true for a line window, false for a status line.
+    lyrics: Option<bool>,
     /// Recent activity rows when GitHub has data.
     github: Option<usize>,
 }
@@ -119,13 +129,16 @@ impl Content {
             tasks: data.tasks.len(),
             events: data.agenda.len(),
             media: data.media.is_some(),
+            lyrics: data
+                .lyrics
+                .map(|l| matches!(l, LyricsFrame::Synced { .. } | LyricsFrame::Plain { .. })),
             github: data.github.map(|hub| hub.activity.len()),
         }
     }
 
     /// Panel heights, matching the fixed row heights in `panels`:
-    /// (left: weather, tasks, media; right: agenda, system, GitHub).
-    fn heights(&self, limits: Limits) -> ([Option<f32>; 3], [Option<f32>; 3]) {
+    /// (left: weather, tasks, lyrics, media; right: agenda, system, GitHub).
+    fn heights(&self, limits: Limits) -> ([Option<f32>; 4], [Option<f32>; 3]) {
         let rows =
             |n: usize, row: f32, gap: f32| n as f32 * (row + gap) - if n > 0 { gap } else { 0. };
         let list = |n: usize, cap: usize, row: f32, gap: f32| match n {
@@ -139,9 +152,24 @@ impl Content {
         let tasks = s
             .tasks
             .then(|| list(self.tasks, limits.tasks, TASK_ROW, 2.));
+        let lyrics = self.lyrics.filter(|_| s.lyrics).map(|window| {
+            if window {
+                lyrics_block(limits.lyrics)
+            } else {
+                LINE
+            }
+        });
         let media = s
             .now_playing
             .then_some(if self.media { HEAD + 97. } else { EMPTY });
+        // Lyrics share Now Playing's surface: one inner gap instead of insets and GAP.
+        let (lyrics, media) = match media {
+            Some(media) => (
+                None,
+                Some(media + lyrics.map_or(0., |l| l + 10. + LYRIC_DIVIDER)),
+            ),
+            None => (lyrics.map(|l| l + 2. * PANEL_INSET_Y), None),
+        };
         let agenda = s
             .agenda
             .then(|| list(self.events, limits.events, EVENT_ROW, 10.));
@@ -150,8 +178,28 @@ impl Content {
             None => EMPTY,
             Some(n) => HEAD + 121. + 10. + rows(n.min(limits.activity), LINE, 10.) + 10. + LINE,
         });
-        ([weather, tasks, media], [agenda, system, github])
+        ([weather, tasks, lyrics, media], [agenda, system, github])
     }
+}
+
+/// Fixed lyric slot heights so a line change never moves the layout.
+/// The active slot holds two wrapped lines; neighbours are single lines.
+pub(super) const LYRIC_ACTIVE: f32 = 52.;
+pub(super) const LYRIC_NEAR: f32 = 20.;
+pub(super) const LYRIC_FAR: f32 = LINE;
+pub(super) const LYRIC_GAP: f32 = 6.;
+/// Air above the first lyric row so it never kisses the surface edge.
+pub(super) const LYRIC_TOP: f32 = 4.;
+/// Extra air between the lyrics and Now Playing's heading on a shared surface.
+pub(super) const LYRIC_DIVIDER: f32 = 6.;
+
+/// Height of the lyric window with `context` lines on each side.
+pub(super) fn lyrics_block(context: usize) -> f32 {
+    let side = |d: usize| match d {
+        1 => LYRIC_NEAR,
+        _ => LYRIC_FAR,
+    };
+    LYRIC_TOP + LYRIC_ACTIVE + 2. * (1..=context).map(|d| side(d) + LYRIC_GAP).sum::<f32>()
 }
 
 /// Stacked height of the shown panels.
@@ -207,7 +255,7 @@ impl Plan {
         let fit = |limits: Limits| {
             let (left, right) = content.heights(limits);
             match columns {
-                Columns::One => stacked(&[left, right].concat()) <= budget,
+                Columns::One => stacked(&[&left[..], &right[..]].concat()) <= budget,
                 _ => stacked(&left).max(stacked(&right)) <= budget,
             }
         };
@@ -355,7 +403,17 @@ pub(super) fn render<V: DesktopHost>(
     let tasks = shown.tasks.then(|| panels::tasks(&frame, &data));
     let agenda = shown.agenda.then(|| panels::agenda(&frame, &data));
     let system = shown.system.then(|| panels::system(&frame, &data));
-    let media = shown.now_playing.then(|| panels::media(&frame, &data));
+    let lyrics = data
+        .lyrics
+        .filter(|_| shown.lyrics)
+        .map(|lyrics| panels::lyrics(&frame, &data, lyrics));
+    // With Now Playing on, lyrics join its surface; alone they get their own.
+    let (lyrics, media) = if shown.now_playing {
+        (None, Some(panels::media(&frame, &data, lyrics)))
+    } else {
+        let boxed = lyrics.map(|l| panel_box(&frame).child(l).into_any_element());
+        (boxed, None)
+    };
     let github = shown.github.then(|| panels::github(&frame, &data));
     let clock = shown.clock.then(|| clock(&frame, &data, plan.clock));
     let gap = frame.px(GAP);
@@ -383,7 +441,7 @@ pub(super) fn render<V: DesktopHost>(
             .children(clock_area(false))
             .child(div().flex_1().min_h_0().child(frame.column(
                 "desktop-all",
-                group(vec![weather, agenda, tasks, media, system, github]),
+                group(vec![weather, agenda, tasks, lyrics, media, system, github]),
                 Vec::new(),
             )))
     } else {
@@ -391,7 +449,7 @@ pub(super) fn render<V: DesktopHost>(
         let left = frame.column(
             "desktop-left",
             group(vec![weather, tasks]),
-            group(vec![media]),
+            group(vec![lyrics, media]),
         );
         let right = frame.column(
             "desktop-right",
@@ -479,45 +537,50 @@ fn clock<V: DesktopHost>(frame: &Frame<'_, '_, V>, data: &DesktopData, size: f32
         .into_any_element()
 }
 
+/// A panel's themed box; unstyled by default so text sits on the wallpaper.
+pub(super) fn panel_box<V: DesktopHost>(frame: &Frame<'_, '_, V>) -> Div {
+    frame.style(
+        "box.desktop-panel",
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(frame.px(10.))
+            .px(frame.px(PANEL_INSET_X))
+            .py(frame.px(PANEL_INSET_Y))
+            .min_w_0()
+            .overflow_hidden(),
+    )
+}
+
+/// A panel's uppercase title over its divider rule.
+pub(super) fn heading<V: DesktopHost>(frame: &Frame<'_, '_, V>, title: String) -> Div {
+    frame.style(
+        "box.desktop-panel label.desktop-heading",
+        div()
+            .text_size(frame.px(12.))
+            .line_height(frame.px(15.))
+            .pb(frame.px(6.))
+            .border_b_1()
+            .border_color(frame.colors.primary.opacity(0.35))
+            .font_weight(FontWeight::BOLD)
+            .text_color(frame.colors.primary)
+            .truncate()
+            .child(title.to_uppercase()),
+    )
+}
+
 pub(super) fn panel<V: DesktopHost>(
     frame: &Frame<'_, '_, V>,
     title: String,
     body: impl IntoElement,
 ) -> Div {
-    frame
-        .style(
-            "box.desktop-panel",
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap(frame.px(10.))
-                .px(frame.px(PANEL_INSET_X))
-                .py(frame.px(PANEL_INSET_Y))
-                .min_w_0()
-                .overflow_hidden(),
-        )
-        .child(
-            frame.style(
-                "box.desktop-panel label.desktop-heading",
-                div()
-                    .text_size(frame.px(12.))
-                    .line_height(frame.px(15.))
-                    .pb(frame.px(6.))
-                    .border_b_1()
-                    .border_color(frame.colors.primary.opacity(0.35))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(frame.colors.primary)
-                    .truncate()
-                    .child(title.to_uppercase()),
-            ),
-        )
-        .child(body)
+    panel_box(frame).child(heading(frame, title)).child(body)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Columns, Content, DENSITY, Plan, Shown};
+    use super::{Columns, Content, DENSITY, GAP, Plan, Shown};
 
     const ALL: Shown = Shown {
         clock: true,
@@ -527,6 +590,7 @@ mod tests {
         system: true,
         now_playing: true,
         github: true,
+        lyrics: true,
     };
 
     /// Every panel populated past its row cap.
@@ -537,6 +601,7 @@ mod tests {
             tasks: 12,
             events: 9,
             media: true,
+            lyrics: Some(true),
             github: Some(10),
         }
     }
@@ -588,5 +653,37 @@ mod tests {
             ..Default::default()
         };
         assert!(Plan::new(360., 640., 40., sparse).fits);
+        // Lyrics stand alone without Now Playing.
+        let solo = Content {
+            shown: Shown {
+                lyrics: true,
+                ..Default::default()
+            },
+            lyrics: Some(true),
+            ..Default::default()
+        };
+        assert!(solo.heights(DENSITY[0]).0[2].is_some());
+        assert!(Plan::new(1080., 1920., 40., solo).fits);
+        // With Now Playing they become one surface, tighter than two panels.
+        let both = Content {
+            shown: Shown {
+                now_playing: true,
+                ..solo.shown
+            },
+            media: true,
+            ..solo
+        };
+        let (left, _) = both.heights(DENSITY[0]);
+        let media_only = Content {
+            lyrics: None,
+            ..both
+        };
+        assert_eq!(left[2], None);
+        assert!(
+            left[3].unwrap()
+                < solo.heights(DENSITY[0]).0[2].unwrap()
+                    + GAP
+                    + media_only.heights(DENSITY[0]).0[3].unwrap()
+        );
     }
 }

@@ -2,6 +2,7 @@
 
 mod github;
 mod local;
+mod lyrics;
 
 use std::{
     collections::HashMap,
@@ -25,10 +26,14 @@ use crate::{
         cover::load_cover,
         progress::{Progress, interpolated_position},
     },
-    state::{HardwareSnapshot, MediaState, PlaybackStatus, SystemInfoState, WeatherState},
+    state::{
+        HardwareSnapshot, MediaPlayer, MediaState, PlaybackStatus, SystemInfoState, WeatherState,
+    },
 };
 
-use desktop_widgets::{DesktopData, DesktopHost, DesktopTask, GitHubSnapshot, MediaAction, Shown};
+use desktop_widgets::{
+    DesktopData, DesktopHost, DesktopTask, GitHubSnapshot, LyricsFrame, MediaAction, Shown,
+};
 use local::LocalData;
 
 #[derive(Default)]
@@ -70,6 +75,12 @@ impl Hosts {
                 .as_ref()
                 .map(|runtime| &runtime.read(cx).config)
         {
+            if let Some(runtime) = &self.runtime {
+                runtime.update(cx, |runtime, _| {
+                    runtime.lyrics_request = None;
+                    runtime.lyrics_tick = None;
+                });
+            }
             for (_, _, handle) in self.windows.drain().map(|(_, window)| window) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
@@ -161,6 +172,7 @@ impl DesktopHost for Desktop {
     fn data<'a>(&self, cx: &'a App) -> DesktopData<'a> {
         let runtime = self.runtime.read(cx);
         let media = runtime.media.as_ref();
+        let media_position_us = runtime.media_position();
         DesktopData {
             shown: Shown {
                 clock: runtime.config.clock,
@@ -169,6 +181,7 @@ impl DesktopHost for Desktop {
                 agenda: runtime.config.agenda,
                 system: runtime.config.system,
                 now_playing: runtime.config.now_playing,
+                lyrics: runtime.config.lyrics,
                 github: runtime.config.github,
             },
             now: &runtime.now,
@@ -181,17 +194,8 @@ impl DesktopHost for Desktop {
             system_info: runtime.system_info.as_ref(),
             disk_percent: runtime.local.disk_percent,
             media,
-            media_position_us: media.map(|media| {
-                interpolated_position(
-                    &Progress {
-                        position_us: media.position_us,
-                        length_us: media.length_us,
-                        status: media.status,
-                        started_at: Some(runtime.media_observed_at),
-                    },
-                    Instant::now(),
-                )
-            }),
+            media_position_us,
+            lyrics: runtime.lyrics_frame(media_position_us),
             art: runtime.art.clone(),
             github: runtime.github.as_ref(),
         }
@@ -273,6 +277,11 @@ struct Runtime {
     media_observed_at: Instant,
     art: Option<Arc<RenderImage>>,
     art_load: Option<Task<()>>,
+    lyrics_request: Option<lyrics::Request>,
+    lyrics_document: Option<Arc<lyrics::Document>>,
+    lyrics_cache: lyrics::Cache,
+    lyrics_load: Option<Task<()>>,
+    lyrics_tick: Option<Task<()>>,
     github: Option<GitHubSnapshot>,
 }
 
@@ -302,6 +311,11 @@ impl Runtime {
             media_observed_at: Instant::now(),
             art: None,
             art_load: None,
+            lyrics_request: None,
+            lyrics_document: None,
+            lyrics_cache: lyrics::Cache::default(),
+            lyrics_load: None,
+            lyrics_tick: None,
             github: None,
         };
         runtime.refresh(cx);
@@ -311,6 +325,7 @@ impl Runtime {
             || runtime.config.tasks
             || runtime.config.system
             || runtime.config.now_playing
+            || runtime.config.lyrics
         {
             runtime.start_local(cx);
         }
@@ -329,7 +344,8 @@ impl Runtime {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let state = self.model.read(cx);
         let locked = state.locked.get();
-        let mut changed = self.locked != locked;
+        let lock_changed = self.locked != locked;
+        let mut changed = lock_changed;
         self.locked = locked;
         if self.config.weather {
             changed |= replace_if_changed(&mut self.weather, &state.weather);
@@ -339,12 +355,12 @@ impl Runtime {
             changed |= replace_if_changed(&mut self.hardware, &state.system.hardware);
             changed |= replace_if_changed(&mut self.system_info, &state.system.info);
         }
-        if self.config.now_playing {
+        if self.config.now_playing || self.config.lyrics {
             let media = state
                 .media
                 .as_ref()
                 .filter(|media| !media.title.trim().is_empty());
-            let art_changed = !same_cover(self.media.as_ref(), media);
+            let art_changed = self.config.now_playing && !same_cover(self.media.as_ref(), media);
             let playback_changed = self.media.as_ref() != media
                 || (media.is_some() && self.media_observed_at != state.media_observed_at);
             if playback_changed {
@@ -355,10 +371,135 @@ impl Runtime {
             if art_changed {
                 self.load_art(cx);
             }
+            if self.config.lyrics && (playback_changed || lock_changed) {
+                self.refresh_lyrics(cx);
+                self.schedule_lyrics_tick(cx);
+            }
         }
         if changed {
             cx.notify();
         }
+    }
+
+    fn active_player(&self) -> Option<&MediaPlayer> {
+        let media = self.media.as_ref()?;
+        media.player_for_service(Some(&media.service))
+    }
+
+    fn media_position(&self) -> Option<i64> {
+        let media = self.media.as_ref()?;
+        Some(interpolated_position(
+            &Progress {
+                position_us: media.position_us,
+                length_us: media.length_us,
+                status: media.status,
+                started_at: Some(self.media_observed_at),
+            },
+            Instant::now(),
+        ))
+    }
+
+    fn lyrics_frame(&self, position: Option<i64>) -> Option<LyricsFrame<'_>> {
+        if self.locked || !self.config.lyrics {
+            return None;
+        }
+        self.lyrics_request.as_ref()?;
+        let position =
+            position.filter(|_| self.active_player().is_some_and(|p| p.position_reported));
+        Some(
+            self.lyrics_document
+                .as_ref()
+                .map_or(LyricsFrame::Loading, |doc| doc.frame(position)),
+        )
+    }
+
+    fn refresh_lyrics(&mut self, cx: &Context<Self>) {
+        let track = self
+            .active_player()
+            .filter(|player| !self.locked && player.status != PlaybackStatus::Stopped)
+            .map(lyrics::Track::from);
+        if self.lyrics_request.as_ref().map(|request| &request.track) == track.as_ref() {
+            return;
+        }
+        // Replacing the request invalidates pending I/O, even after an A → B → A switch.
+        self.lyrics_request = track.map(lyrics::Request::new);
+        self.lyrics_document = self
+            .lyrics_request
+            .as_ref()
+            .and_then(|request| self.lyrics_cache.get(&request.track));
+        self.load_lyrics(cx);
+    }
+
+    fn load_lyrics(&mut self, cx: &Context<Self>) {
+        if self.lyrics_load.is_some() || self.lyrics_document.is_some() {
+            return;
+        }
+        let Some(request) = self.lyrics_request.as_ref() else {
+            return;
+        };
+        let track = request.track.clone();
+        let token = request.token();
+        let remote = self.config.lyrics_remote;
+        self.lyrics_load = Some(cx.spawn(async move |this, cx| {
+            // Debounce rapidly changing streaming metadata before starting network I/O.
+            if remote {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+            }
+            let live = token.clone();
+            let result = cx
+                .background_spawn(async move { lyrics::load(&track, remote, &live) })
+                .await;
+            let _ = this.update(cx, |runtime, cx| {
+                runtime.lyrics_load = None;
+                if token.load(std::sync::atomic::Ordering::Acquire)
+                    && let Some(request) = runtime.lyrics_request.as_ref()
+                {
+                    let document = Arc::new(result);
+                    runtime
+                        .lyrics_cache
+                        .insert(request.track.clone(), document.clone());
+                    runtime.lyrics_document = Some(document);
+                    runtime.schedule_lyrics_tick(cx);
+                    cx.notify();
+                } else {
+                    runtime.load_lyrics(cx);
+                }
+            });
+        }));
+    }
+
+    fn schedule_lyrics_tick(&mut self, cx: &Context<Self>) {
+        self.lyrics_tick = None;
+        let Some(player) = self.active_player().filter(|player| {
+            player.position_reported && player.status == PlaybackStatus::Playing && !self.locked
+        }) else {
+            return;
+        };
+        let Some(position) = self.media_position() else {
+            return;
+        };
+        let Some(cue) = self
+            .lyrics_document
+            .as_ref()
+            .and_then(|doc| doc.next_cue(position))
+            .filter(|cue| {
+                player
+                    .length_us
+                    .is_none_or(|length| length <= 0 || *cue <= length)
+            })
+        else {
+            return;
+        };
+        let delay = Duration::from_micros((cue - position).max(1_000) as u64);
+        self.lyrics_tick = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |runtime, cx| {
+                runtime.schedule_lyrics_tick(cx);
+                cx.notify();
+            });
+        }));
     }
 
     fn start_local(&mut self, cx: &Context<Self>) {
@@ -375,10 +516,15 @@ impl Runtime {
                         changed
                     });
                     if (clock_changed && shows_minute_labels(&runtime.config))
-                        || runtime
-                            .media
-                            .as_ref()
-                            .is_some_and(|media| media.status == PlaybackStatus::Playing)
+                        || (runtime.config.now_playing
+                            || matches!(
+                                runtime.lyrics_document.as_deref(),
+                                Some(lyrics::Document::Plain(_))
+                            ))
+                            && runtime
+                                .media
+                                .as_ref()
+                                .is_some_and(|media| media.status == PlaybackStatus::Playing)
                     {
                         cx.notify();
                     }

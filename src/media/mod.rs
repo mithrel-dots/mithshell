@@ -14,6 +14,7 @@ use log::warn;
 
 use crate::state::{MediaPlayer, MediaState, PlaybackStatus};
 
+pub(crate) const MAX_LYRICS_BYTES: usize = 64 * 1024;
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
 const ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
@@ -266,11 +267,16 @@ fn media_player_from_properties(
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
     });
-    let artist = metadata
+    let artists = metadata
         .get("xesam:artist")
         .and_then(|value| value.get::<Vec<String>>())
-        .map(|artists| artists.join(", "))
-        .filter(|value| !value.is_empty());
+        .unwrap_or_default();
+    let primary_artist = artists
+        .iter()
+        .map(|name| name.trim())
+        .find(|name| !name.is_empty())
+        .map(str::to_owned);
+    let artist = Some(artists.join(", ")).filter(|value| !value.is_empty());
     let album = metadata
         .get("xesam:album")
         .and_then(|value| value.get::<String>())
@@ -279,6 +285,17 @@ fn media_player_from_properties(
         .get("mpris:trackid")
         .and_then(|value| value.get::<glib::variant::ObjectPath>())
         .map(|path| path.as_str().to_owned());
+    let lyrics_text = metadata
+        .get("xesam:asText")
+        .and_then(glib::Variant::str)
+        .filter(|text| text.len() <= MAX_LYRICS_BYTES)
+        .filter(|text| !text.trim().is_empty())
+        .map(std::sync::Arc::from);
+    let local_track_uri = metadata
+        .get("xesam:url")
+        .and_then(glib::Variant::str)
+        .filter(|uri| uri.len() <= 16_384 && uri.starts_with("file://"))
+        .map(str::to_owned);
     let art_url = metadata
         .get("mpris:artUrl")
         .and_then(|value| value.get::<String>())
@@ -296,8 +313,7 @@ fn media_player_from_properties(
     });
     let position_us = properties
         .get("Position")
-        .and_then(|value| value.get::<i64>())
-        .unwrap_or(0);
+        .and_then(|value| value.get::<i64>());
     // Keep controls usable for players that omit capability properties.
     let can = |name: &str| {
         properties
@@ -310,12 +326,16 @@ fn media_player_from_properties(
         player,
         service: service.to_owned(),
         track_id,
+        lyrics_text,
+        local_track_uri,
         title,
         artist,
+        primary_artist,
         album,
         app_icon,
         art_url,
-        position_us,
+        position_us: position_us.unwrap_or(0),
+        position_reported: position_us.is_some_and(|position| position >= 0),
         length_us,
         can_play: controllable && can("CanPlay"),
         can_pause: controllable && can("CanPause"),
@@ -569,14 +589,51 @@ mod tests {
                 .unwrap();
         assert_eq!(state.service, "org.mpris.MediaPlayer2.spotify");
         assert_eq!(state.artist.as_deref(), Some("First Artist, Second Artist"));
+        assert_eq!(state.primary_artist.as_deref(), Some("First Artist"));
         assert_eq!(state.album.as_deref(), Some("An Album"));
         assert_eq!(state.length_us, Some(245_000_000));
         assert_eq!(state.position_us, 12_000_000);
+        assert!(state.position_reported);
         assert!(!state.can_go_next);
         assert!(state.can_go_previous);
         // Absent capability properties default to supported.
         assert!(state.can_play);
         assert!(state.can_pause);
+    }
+
+    #[test]
+    fn keeps_bounded_lyric_metadata_out_of_ipc() {
+        let service = "org.mpris.MediaPlayer2.local";
+        let mut properties = properties("Paused", "Track");
+        let mut metadata = properties["Metadata"]
+            .get::<HashMap<String, glib::Variant>>()
+            .unwrap();
+        metadata.insert("xesam:asText".into(), "[00:04] Rain taps".to_variant());
+        metadata.insert(
+            "xesam:url".into(),
+            "file:///music/Night%20Transit.flac".to_variant(),
+        );
+        properties.insert("Metadata".into(), metadata.to_variant());
+        let player = media_player_from_properties(service, &properties, None).unwrap();
+        assert!(!player.position_reported);
+        assert_eq!(player.lyrics_text.as_deref(), Some("[00:04] Rain taps"));
+        assert_eq!(
+            player.local_track_uri.as_deref(),
+            Some("file:///music/Night%20Transit.flac")
+        );
+        let serialized = serde_json::to_string(&player).unwrap();
+        assert!(!serialized.contains("Rain taps") && !serialized.contains("file:///"));
+        metadata.insert(
+            "xesam:asText".into(),
+            "x".repeat(MAX_LYRICS_BYTES + 1).to_variant(),
+        );
+        properties.insert("Metadata".into(), metadata.to_variant());
+        assert!(
+            media_player_from_properties(service, &properties, None)
+                .unwrap()
+                .lyrics_text
+                .is_none()
+        );
     }
 
     #[test]

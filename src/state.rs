@@ -193,12 +193,20 @@ pub struct MediaPlayer {
     pub service: String,
     #[serde(skip_serializing)]
     pub track_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub lyrics_text: Option<std::sync::Arc<str>>,
+    #[serde(skip_serializing)]
+    pub local_track_uri: Option<String>,
     pub title: String,
     pub artist: Option<String>,
+    #[serde(skip_serializing)]
+    pub primary_artist: Option<String>,
     pub album: Option<String>,
     pub app_icon: Option<String>,
     pub art_url: Option<String>,
     pub position_us: i64,
+    #[serde(skip_serializing)]
+    pub position_reported: bool,
     pub length_us: Option<i64>,
     pub can_play: bool,
     pub can_pause: bool,

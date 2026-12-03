@@ -5,7 +5,11 @@ use gpui::{
     div, img, prelude::*, relative,
 };
 
-use super::{DesktopData, DesktopHost, EVENT_ROW, Frame, MediaAction, TASK_ROW, format, panel};
+use super::{
+    DesktopData, DesktopHost, EVENT_ROW, Frame, LINE, LYRIC_ACTIVE, LYRIC_DIVIDER, LYRIC_FAR,
+    LYRIC_GAP, LYRIC_NEAR, LYRIC_TOP, LyricsFrame, MediaAction, TASK_ROW, TimedLine, format,
+    heading, lyrics_block, panel, panel_box,
+};
 use crate::gpui_shell::{
     icons,
     island::{Colors, weather_icon},
@@ -371,9 +375,22 @@ fn control<V: DesktopHost>(
 
 const ROOT_PATH: &str = super::ROOT;
 
-pub(super) fn media<V: DesktopHost>(frame: &Frame<'_, '_, V>, data: &DesktopData) -> AnyElement {
+/// Now Playing; given `lyrics`, they sit above the heading on the same surface
+/// so the heading's rule is the one divider between words and transport.
+pub(super) fn media<V: DesktopHost>(
+    frame: &Frame<'_, '_, V>,
+    data: &DesktopData,
+    lyrics: Option<AnyElement>,
+) -> AnyElement {
     let Some(track) = data.media else {
-        return panel(frame, "Now playing".into(), muted(frame, "Nothing playing"))
+        let lifted = lyrics.is_some();
+        return panel_box(frame)
+            .children(lyrics)
+            .child(
+                heading(frame, "Now playing".into())
+                    .when(lifted, |h| h.mt(frame.px(LYRIC_DIVIDER))),
+            )
+            .child(muted(frame, "Nothing playing"))
             .into_any_element();
     };
     let art_side = frame.px(72.);
@@ -458,23 +475,165 @@ pub(super) fn media<V: DesktopHost>(frame: &Frame<'_, '_, V>, data: &DesktopData
             "Next",
             track.can_go_next,
         ));
-    panel(
-        frame,
-        format!("Now playing · {}", track.player),
-        div().flex().gap(frame.px(14.)).child(art).child(
+    let lifted = lyrics.is_some();
+    panel_box(frame)
+        .children(lyrics)
+        .child(
+            heading(frame, format!("Now playing · {}", track.player))
+                .when(lifted, |h| h.mt(frame.px(LYRIC_DIVIDER))),
+        )
+        .child(
+            div().flex().gap(frame.px(14.)).child(art).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(frame.px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(label(frame, 17., track.title.clone()).font_weight(FontWeight::BOLD))
+                    .when(!subtitle.is_empty(), |d| d.child(muted(frame, subtitle)))
+                    .children(progress)
+                    .child(controls),
+            ),
+        )
+        .into_any_element()
+}
+
+/// Shown in place of a silent or not-yet-reached cue.
+const REST: &str = "♪";
+
+/// Text `offset` lines from the active cue. Before the first cue the active
+/// slot sits just ahead of line 0; past the end, just after the last line.
+fn lyric_at(lines: &[TimedLine], active: Option<usize>, offset: isize) -> Option<&str> {
+    let at = active.map_or(-1, |i| i.min(lines.len()) as isize) + offset;
+    let text = usize::try_from(at)
+        .ok()
+        .and_then(|i| lines.get(i))
+        .map(|line| line.text.trim())
+        .filter(|text| !text.is_empty());
+    match (text, offset) {
+        (None, 0) => Some(REST),
+        // A rest also marks the outro, just past the last line.
+        (None, _) if (0..=lines.len() as isize).contains(&at) => Some(REST),
+        (text, _) => text,
+    }
+}
+
+/// First unsynced line to show so a `rows` window roughly follows playback.
+fn plain_start(len: usize, rows: usize, progress: Option<f32>) -> usize {
+    let last = len.saturating_sub(rows);
+    progress.map_or(0, |p| {
+        ((p.clamp(0., 1.) * len as f32) as usize)
+            .saturating_sub(rows / 2)
+            .min(last)
+    })
+}
+
+/// The lyric stack alone, unboxed, so it can share a surface with Now Playing.
+pub(super) fn lyrics<V: DesktopHost>(
+    frame: &Frame<'_, '_, V>,
+    data: &DesktopData,
+    lyrics: LyricsFrame,
+) -> AnyElement {
+    let context = frame.limits.lyrics;
+    // Neighbours stay one line tall so the stack packs without padding bands;
+    // only the active cue wraps, centred in its fixed two-line slot.
+    let line = |path: &str, size: f32, height: f32, text: &str| {
+        frame.style(
+            path,
+            div()
+                .text_size(frame.px(size))
+                .line_height(frame.px(height))
+                .h(frame.px(height))
+                .min_w_0()
+                .truncate()
+                .text_color(frame.colors.muted)
+                .child(text.to_owned()),
+        )
+    };
+    match lyrics {
+        LyricsFrame::Synced { lines, active } => {
+            // Round the row once so two wrapped lines exactly fill the slot.
+            let row = frame.px(LYRIC_ACTIVE / 2.);
+            let slot = |offset: isize| {
+                let text = lyric_at(lines, active, offset).unwrap_or_default();
+                // Sung lines recede faster than the ones still to come.
+                let fade = |near: f32| if offset < 0 { near * 0.75 } else { near };
+                match offset.unsigned_abs() {
+                    0 => frame.style(
+                        "label.desktop-lyric-active",
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(frame.px(21.))
+                            .line_height(row)
+                            .max_h(row * 2.)
+                            .min_w_0()
+                            .whitespace_normal()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .text_color(frame.colors.primary)
+                            .child(text.to_owned()),
+                    ),
+                    1 => line("label.desktop-lyric", 15., LYRIC_NEAR, text).opacity(fade(0.95)),
+                    _ => line("label.desktop-lyric", 13., LYRIC_FAR, text).opacity(fade(0.7)),
+                }
+            };
+            let context = context as isize;
+            // Every row has a fixed height, so the stack's height is constant:
+            // a cue change never moves the layout and nothing needs clipping.
             div()
                 .flex()
                 .flex_col()
-                .gap(frame.px(4.))
-                .flex_1()
-                .min_w_0()
-                .child(label(frame, 17., track.title.clone()).font_weight(FontWeight::BOLD))
-                .when(!subtitle.is_empty(), |d| d.child(muted(frame, subtitle)))
-                .children(progress)
-                .child(controls),
-        ),
-    )
-    .into_any_element()
+                .gap(frame.px(LYRIC_GAP))
+                .pt(frame.px(LYRIC_TOP))
+                .children((-context..0).map(slot))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .h(row * 2.)
+                        .child(slot(0)),
+                )
+                .children((1..=context).map(slot))
+                .into_any_element()
+        }
+        LyricsFrame::Plain { lines } => {
+            let lines: Vec<&str> = lines
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let row = LYRIC_NEAR;
+            let rows = ((lyrics_block(context) - LINE - LYRIC_GAP) / row) as usize;
+            let progress = data
+                .media_position_us
+                .zip(data.media.and_then(|m| m.length_us).filter(|l| *l > 0))
+                .map(|(position, length)| position as f32 / length as f32);
+            let start = plain_start(lines.len(), rows, progress);
+            div()
+                .flex()
+                .flex_col()
+                .gap(frame.px(LYRIC_GAP))
+                .h(frame.px(lyrics_block(context)))
+                .overflow_hidden()
+                .child(muted(frame, "Unsynced lyrics"))
+                .child(
+                    div().flex().flex_col().children(
+                        lines[start..]
+                            .iter()
+                            .take(rows)
+                            .map(|text| line("label.desktop-lyric", 15., row, text)),
+                    ),
+                )
+                .into_any_element()
+        }
+        LyricsFrame::Instrumental => {
+            muted(frame, format!("{REST} Instrumental")).into_any_element()
+        }
+        LyricsFrame::Loading => muted(frame, "Looking for lyrics…").into_any_element(),
+        LyricsFrame::Missing => muted(frame, "No lyrics for this track").into_any_element(),
+    }
 }
 
 pub(super) fn github<V: DesktopHost>(frame: &Frame<'_, '_, V>, data: &DesktopData) -> AnyElement {
@@ -587,4 +746,47 @@ fn heatmap<V: DesktopHost>(
                     }
                 }))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{REST, TimedLine, lyric_at, plain_start};
+
+    #[test]
+    fn lyric_window_follows_the_active_cue() {
+        let lines: Vec<TimedLine> = ["one", "", "three"]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| TimedLine {
+                position_us: i as i64 * 1_000_000,
+                text: (*text).into(),
+            })
+            .collect();
+        let at = |active, offset| lyric_at(&lines, active, offset);
+        // Before the first cue: rest, then the opening lines.
+        assert_eq!(at(None, 0), Some(REST));
+        assert_eq!(at(None, -1), None);
+        assert_eq!(at(None, 1), Some("one"));
+        assert_eq!(at(Some(0), 0), Some("one"));
+        assert_eq!(at(Some(0), -1), None);
+        // A silence cue rests, in the active slot or nearby.
+        assert_eq!(at(Some(1), 0), Some(REST));
+        assert_eq!(at(Some(0), 1), Some(REST));
+        assert_eq!(at(Some(2), 0), Some("three"));
+        assert_eq!(at(Some(2), 1), Some(REST));
+        assert_eq!(at(Some(2), 2), None);
+        // Out-of-range indices clamp to just past the end.
+        assert_eq!(at(Some(99), 0), Some(REST));
+        assert_eq!(at(Some(99), -1), Some("three"));
+        assert_eq!(lyric_at(&[], Some(0), 0), Some(REST));
+    }
+
+    #[test]
+    fn plain_window_tracks_progress_without_running_off() {
+        assert_eq!(plain_start(40, 8, None), 0);
+        assert_eq!(plain_start(40, 8, Some(0.)), 0);
+        assert_eq!(plain_start(40, 8, Some(0.5)), 16);
+        assert_eq!(plain_start(40, 8, Some(1.)), 32);
+        assert_eq!(plain_start(5, 8, Some(0.9)), 0);
+    }
 }

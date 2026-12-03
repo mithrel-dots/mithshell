@@ -11,6 +11,8 @@ pub struct DesktopWidgetsConfig {
     pub agenda: bool,
     pub system: bool,
     pub now_playing: bool,
+    pub lyrics: bool,
+    pub lyrics_remote: bool,
     pub github: bool,
     pub tasks_file: Option<PathBuf>,
     pub agenda_file: Option<PathBuf>,
@@ -27,6 +29,7 @@ impl DesktopWidgetsConfig {
             || self.agenda
             || self.system
             || self.now_playing
+            || self.lyrics
             || self.github
     }
 }
@@ -50,5 +53,10 @@ mod tests {
                 ..Default::default()
             }
         );
+        let lyrics: AppConfig =
+            toml::from_str("[desktop_widgets]\nlyrics = true\nlyrics_remote = true").unwrap();
+        assert!(lyrics.desktop_widgets.lyrics);
+        assert!(lyrics.desktop_widgets.lyrics_remote);
+        assert!(!lyrics.desktop_widgets.now_playing);
     }
 }

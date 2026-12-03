@@ -50,6 +50,10 @@ tasks = false
 agenda = false
 system = false
 now_playing = false
+lyrics = false
+# Enables LRCLIB for Spotify and other MPRIS players. Sends track title, artist,
+# duration, and album when available if the lyrics widget needs synced lyrics.
+lyrics_remote = false
 github = false
 # Relative paths resolve next to this config. Absolute paths and ~/ work too.
 # tasks_file = "tasks.md"    # Markdown: - [ ] Open item or - [x] Completed item
