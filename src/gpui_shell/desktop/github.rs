@@ -1,5 +1,7 @@
-//! GitHub's REST API supplies public profile and activity. An optional token
-//! unlocks the GraphQL contributions calendar.
+//! Public GitHub activity comes from REST. The contributions calendar uses
+//! GraphQL with an explicit token or the existing GitHub CLI login.
+
+use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -10,6 +12,7 @@ use crate::gpui_shell::desktop_widgets::{GitHubActivity, GitHubSnapshot};
 
 const API: &str = "https://api.github.com";
 const AGENT_NAME: &str = "mithshell";
+const CALENDAR_QUERY: &str = "query($login: String!) { user(login: $login) { contributionsCollection { contributionCalendar { totalContributions weeks { contributionDays { weekday contributionCount } } } } } }";
 
 pub(super) struct Refresh {
     snapshot: GitHubSnapshot,
@@ -26,7 +29,7 @@ impl Refresh {
         if let Some(previous) = previous
             && !self.complete()
         {
-            if self.activity_failed {
+            if self.activity_failed && !previous.activity.is_empty() {
                 self.snapshot.activity = previous.activity;
             }
             if self.calendar_failed {
@@ -51,21 +54,24 @@ pub(super) fn fetch(login: &str) -> Result<Refresh> {
     );
     let url = format!("{API}/users/{login}");
     let profile: Profile = rest(&url)?;
-    let activity = rest::<Vec<Event>>(&format!("{url}/events/public?per_page=10"))
-        .inspect_err(|error| log::debug!("desktop GitHub activity: {error:#}"))
-        .map(|events| events.into_iter().filter_map(Event::activity).collect());
-    let activity_failed = activity.is_err();
-    let calendar = std::env::var("MITHSHELL_GITHUB_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty())
-        .map(|token| {
-            calendar(login, token.trim())
-                // Avoid including unexpected response content or credentials in logs.
-                .inspect_err(|_| log::debug!("desktop GitHub contributions request failed"))
-        })
-        .transpose();
+    let commits = recent_commits(login)
+        .inspect_err(|_| log::debug!("desktop GitHub public commit search failed"));
+    let mut activity_failed = commits.is_err();
+    let mut activity = commits.unwrap_or_default();
+    if activity.is_empty() {
+        let events = rest::<Vec<Event>>(&format!("{url}/events/public?per_page=10"))
+            .inspect_err(|_| log::debug!("desktop GitHub public events request failed"));
+        activity_failed |= events.is_err();
+        activity = events
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(Event::activity)
+            .collect();
+    }
+    let calendar =
+        calendar(login).inspect_err(|_| log::debug!("desktop GitHub contributions request failed"));
     let calendar_failed = calendar.is_err();
-    let calendar = calendar.unwrap_or_default();
+    let calendar = calendar.ok();
     Ok(Refresh {
         activity_failed,
         calendar_failed,
@@ -73,7 +79,7 @@ pub(super) fn fetch(login: &str) -> Result<Refresh> {
             login: profile.login,
             public_repos: profile.public_repos,
             followers: profile.followers,
-            activity: activity.unwrap_or_default(),
+            activity,
             fetched_at: if activity_failed || calendar_failed {
                 None
             } else {
@@ -96,6 +102,72 @@ fn rest<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
         .body_mut()
         .read_to_string()?;
     Ok(serde_json::from_str(&response)?)
+}
+
+fn recent_commits(login: &str) -> Result<Vec<GitHubActivity>> {
+    let url = format!(
+        "{API}/search/commits?q=author%3A{login}+is%3Apublic&sort=committer-date&order=desc&per_page=10"
+    );
+    let response: CommitSearch = rest(&url)?;
+    let mut commits: Vec<_> = response
+        .items
+        .into_iter()
+        .filter_map(CommitHit::activity)
+        .collect();
+    commits.sort_by(|left, right| right.occurred_at.cmp(&left.occurred_at));
+    Ok(commits)
+}
+
+#[derive(Deserialize)]
+struct CommitSearch {
+    items: Vec<CommitHit>,
+}
+
+#[derive(Deserialize)]
+struct CommitHit {
+    repository: CommitRepository,
+    commit: CommitDetails,
+}
+
+#[derive(Deserialize)]
+struct CommitRepository {
+    full_name: String,
+    private: bool,
+}
+
+#[derive(Deserialize)]
+struct CommitDetails {
+    message: String,
+    committer: Committer,
+}
+
+#[derive(Deserialize)]
+struct Committer {
+    date: String,
+}
+
+impl CommitHit {
+    fn activity(self) -> Option<GitHubActivity> {
+        if self.repository.private {
+            return None;
+        }
+        let subject = self.commit.message.lines().next()?.trim();
+        if subject.is_empty() {
+            return None;
+        }
+        Some(GitHubActivity {
+            repository: self.repository.full_name,
+            description: subject.into(),
+            occurred_at: activity_time(&self.commit.committer.date)?,
+        })
+    }
+}
+
+fn activity_time(timestamp: &str) -> Option<glib::DateTime> {
+    glib::DateTime::from_iso8601(timestamp, None)
+        .ok()?
+        .to_local()
+        .ok()
 }
 
 #[derive(Deserialize)]
@@ -147,17 +219,54 @@ impl Event {
         Some(GitHubActivity {
             repository: self.repo.name,
             description: description.into(),
-            occurred_at: glib::DateTime::from_iso8601(&self.created_at, None)
-                .ok()?
-                .to_local()
-                .ok()?,
+            occurred_at: activity_time(&self.created_at)?,
         })
     }
 }
 
-fn calendar(login: &str, token: &str) -> Result<Calendar> {
+fn calendar(login: &str) -> Result<Calendar> {
+    let token = std::env::var("MITHSHELL_GITHUB_TOKEN").unwrap_or_default();
+    let response = if token.trim().is_empty() {
+        calendar_with_gh(login)?
+    } else {
+        calendar_with_token(login, token.trim())?
+    };
+    Ok(response
+        .data
+        .and_then(|data| data.user)
+        .context("GitHub contribution calendar unavailable")?
+        .contributions_collection
+        .contribution_calendar)
+}
+
+fn calendar_with_gh(login: &str) -> Result<Graphql> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(async {
+        let mut command = tokio::process::Command::new("gh");
+        command
+            .args(["api", "graphql", "--hostname", "github.com", "-f"])
+            .arg(format!("query={CALENDAR_QUERY}"))
+            .arg("-f")
+            .arg(format!("login={login}"))
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_TELEMETRY", "false")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(8), command.output()).await?
+    })?;
+    ensure!(
+        output.status.success(),
+        "GitHub CLI contributions request failed"
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn calendar_with_token(login: &str, token: &str) -> Result<Graphql> {
     let query = serde_json::json!({
-        "query": "query($login: String!) { user(login: $login) { contributionsCollection { contributionCalendar { totalContributions weeks { contributionDays { weekday contributionCount } } } } } }",
+        "query": CALENDAR_QUERY,
         "variables": { "login": login }
     });
     let text = http::agent()
@@ -168,13 +277,7 @@ fn calendar(login: &str, token: &str) -> Result<Calendar> {
         .send(query.to_string().as_bytes())?
         .body_mut()
         .read_to_string()?;
-    let response: Graphql = serde_json::from_str(&text)?;
-    Ok(response
-        .data
-        .and_then(|data| data.user)
-        .context("GitHub contribution calendar unavailable")?
-        .contributions_collection
-        .contribution_calendar)
+    Ok(serde_json::from_str(&text)?)
 }
 
 #[derive(Deserialize)]
@@ -275,6 +378,32 @@ mod tests {
         assert_eq!(next.weeks, [vec![Some(3)]]);
         assert_eq!(next.total_contributions, Some(3));
         assert_eq!(next.public_repos, 6);
+    }
+
+    #[test]
+    fn commit_activity_uses_only_public_subjects_and_committer_time() {
+        let hit = |private, message| {
+            serde_json::from_value::<CommitHit>(serde_json::json!({
+                "repository": {"full_name": "fixture/app", "private": private},
+                "commit": {
+                    "message": message,
+                    "author": {"date": "2026-09-10T12:00:00Z"},
+                    "committer": {"date": "2026-09-11T12:00:00Z"}
+                }
+            }))
+            .unwrap()
+        };
+        let activity = hit(false, "  Fix trail labels  \r\n\r\nCommit body")
+            .activity()
+            .unwrap();
+        assert_eq!(activity.repository, "fixture/app");
+        assert_eq!(activity.description, "Fix trail labels");
+        assert_eq!(
+            activity.occurred_at,
+            activity_time("2026-09-11T12:00:00Z").unwrap()
+        );
+        assert!(hit(true, "Private commit").activity().is_none());
+        assert!(hit(false, "  \nBody only").activity().is_none());
     }
 
     #[test]

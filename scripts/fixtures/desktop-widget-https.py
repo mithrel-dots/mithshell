@@ -38,10 +38,10 @@ LYRICS = {
 
 def responses(now):
     today = now.date()
-    events = [
-        ("PushEvent", "alder/field-notes", None, timedelta(minutes=24)),
-        ("PullRequestEvent", "alder/trail-map", "opened", timedelta(hours=3)),
-        ("PullRequestReviewEvent", "alder/waypoint", None, timedelta(days=1)),
+    commits = [
+        ("alder/field-notes", "Add offline trail notes", timedelta(minutes=24)),
+        ("alder/trail-map", "Label the north trailhead", timedelta(hours=3)),
+        ("alder/waypoint", "Improve waypoint import", timedelta(days=1)),
     ]
     rng = random.Random(26)
     weeks = [
@@ -73,11 +73,14 @@ def responses(now):
         ("GET", "api.github.com", PREFIX): {
             "login": LOGIN, "public_repos": 28, "followers": 134,
         },
-        ("GET", "api.github.com", PREFIX + "/events/public"): [
-            {"type": kind, "repo": {"name": repo}, "payload": {"action": action},
-             "created_at": (now - age).astimezone(timezone.utc).isoformat()}
-            for kind, repo, action, age in events
-        ],
+        ("GET", "api.github.com", "/search/commits"): {
+            "items": [
+                {"repository": {"full_name": repo, "private": False},
+                 "commit": {"message": subject + "\n\nFixture commit body",
+                            "committer": {"date": (now - age).astimezone(timezone.utc).isoformat()}}}
+                for repo, subject, age in commits
+            ],
+        },
         ("POST", "api.github.com", "/graphql"): {
             "data": {"user": {"contributionsCollection": {"contributionCalendar": calendar}}},
         },
@@ -100,6 +103,14 @@ class Origin(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         if target.path == "/v1/search" and parse_qs(target.query).get("name") != [CITY]:
+            self.send_error(400)
+            return
+        if target.path == "/search/commits" and (
+                self.headers.get("Authorization") is not None
+                or parse_qs(target.query) != {
+                    "q": [f"author:{LOGIN} is:public"],
+                    "sort": ["committer-date"], "order": ["desc"], "per_page": ["10"],
+                }):
             self.send_error(400)
             return
         if self.command == "POST":

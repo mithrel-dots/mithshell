@@ -153,9 +153,11 @@ github_user = "octocat"
   seek. It reads time-tagged LRC from `xesam:asText` or from a sibling
   `.lrc` file for a local track, such as `Night Transit.lrc` next to
   `Night Transit.flac`. It can display plain lyrics as unsynced text.
-- **GitHub** polls the selected user's public profile and recent public
-  activity. Set `MITHSHELL_GITHUB_TOKEN` in the daemon's environment to
-  add that user's contributions calendar through GitHub GraphQL.
+- **GitHub** shows the selected user's recent public authored commits, including
+  the repository and commit subject. Public events fill the list when commit
+  search has no results. The contributions calendar uses
+  `MITHSHELL_GITHUB_TOKEN` from the daemon's environment or, when unset, the
+  daemon user's existing `gh` login for github.com.
 
 For Spotify on Linux and other MPRIS players that supply track metadata
 without lyrics, enable the optional [LRCLIB](https://lrclib.net/docs) lookup.
