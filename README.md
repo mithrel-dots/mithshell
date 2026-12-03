@@ -194,6 +194,32 @@ python3 scripts/run-outside-dismiss-hyprland.py --private-client \
   --screenshot /tmp/mithshell-desktop-widgets.png
 ```
 
+For populated captures, build the separate screenshot fixture after each
+renderer revision. The private daemon fetches synthetic Open-Meteo, GitHub,
+and LRCLIB responses over HTTPS, reads local checklist and agenda files,
+and discovers a Spotify-shaped MPRIS player with generated artwork. The fixture
+build uses its own CA, and the proxy and daemon share a network namespace
+with only loopback access. The regular daemon build keeps its usual trust
+store. This also requires OpenSSL and the Python dependencies for
+`scripts/check-native-parity.py`. Run `cargo fetch --locked` first if the Cargo
+cache is empty.
+
+```sh
+python3 scripts/capture-desktop-widgets.py build
+python3 scripts/run-outside-dismiss-hyprland.py --private-client \
+  python3 scripts/capture-desktop-widgets.py capture /tmp/mithshell-widget-gallery \
+  --wallpaper /absolute/path/to/image --verify-lyrics
+```
+
+`--wallpaper` uses the image as both the compositor background (via `awww`)
+and the daemon's Material You theme source. Omit it to use the compositor
+background and default palette. The gallery includes 3840×2160, 1920×1080,
+1280×720, 960×900, and 700×950 captures, the loaded palette, and HTTPS request
+receipts. The optional `--verify-lyrics` check requires Tesseract. It reads
+the emphasized line from native frames after progression, pause, a backward
+seek, and a track switch, verifies the missing-track state, and exercises the
+combined player's controls.
+
 ### Animation settings
 
 Use a global duration multiplier to make transitions slower or faster while

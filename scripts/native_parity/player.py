@@ -56,14 +56,19 @@ class Turntable(dbus.service.Object):
         print("Previous", flush=True)
 
 
-if __name__ == "__main__":
-    cover, expected_bus_pid = sys.argv[1:]
+def private_bus(expected_bus_pid):
     DBusGMainLoop(set_as_default=True)
     bus = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
     daemon = "org.freedesktop.DBus"
     if int(bus.call_blocking(daemon, "/org/freedesktop/DBus", daemon, "GetConnectionUnixProcessID",
                              "s", (daemon,))) != int(expected_bus_pid):
         sys.exit("unexpected session bus")
+    return bus
+
+
+if __name__ == "__main__":
+    cover, expected_bus_pid = sys.argv[1:]
+    bus = private_bus(expected_bus_pid)
     name = dbus.service.BusName(SERVICE, bus=bus, do_not_queue=True)
     player = Turntable(name, "/org/mpris/MediaPlayer2")
     player.cover = Path(cover).resolve(strict=True).as_uri() if cover else ""
