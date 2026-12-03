@@ -47,6 +47,7 @@ right = "none"
 clock = false
 weather = false
 tasks = false
+ginkgo_notes = false        # Show the five newest Ginkgo notes in the Tasks position
 agenda = false
 system = false
 now_playing = false

@@ -110,7 +110,7 @@ views use Overlay so their controls can receive input above other panels.
 
 ### Desktop widgets
 
-Enable any of the eight widgets in `[desktop_widgets]`. They appear over the
+Enable the widgets you want in `[desktop_widgets]`. They appear over the
 compositor's wallpaper and under normal windows on the outputs in
 `[shell].monitors`. The desktop surface reserves no workspace and receives
 pointer input only over active task and playback controls.
@@ -120,6 +120,7 @@ pointer input only over active task and playback controls.
 clock = true
 weather = true
 tasks = true
+ginkgo_notes = false
 agenda = true
 system = true
 now_playing = true
@@ -135,6 +136,9 @@ github_user = "octocat"
   as the island's `[weather]` section.
 - **Tasks** reads a Markdown checklist with one `- [ ] Title` or `- [x] Title`
   per line. Clicking a row writes its new state back into the checklist.
+- **Ginkgo notes** replaces the Tasks panel when `ginkgo_notes = true`. It shows
+  the five newest note titles from the active Ginkgo namespace. The list is
+  read-only and requires a working `ginkgo-cli` on the daemon’s `PATH`.
 - **Agenda** reads upcoming events from a TOML file. Use one `[[events]]` block per
   event with a title and an ISO 8601 start time. A timestamp without an offset
   is interpreted in the local timezone. Events appear in local time.

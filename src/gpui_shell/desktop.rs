@@ -3,6 +3,7 @@
 mod github;
 mod local;
 mod lyrics;
+mod notes;
 
 use std::{
     collections::HashMap,
@@ -32,7 +33,8 @@ use crate::{
 };
 
 use desktop_widgets::{
-    DesktopData, DesktopHost, DesktopTask, GitHubSnapshot, LyricsFrame, MediaAction, Shown,
+    DesktopData, DesktopHost, DesktopTask, GinkgoNotes, GitHubSnapshot, LyricsFrame, MediaAction,
+    Shown,
 };
 use local::LocalData;
 
@@ -177,7 +179,7 @@ impl DesktopHost for Desktop {
             shown: Shown {
                 clock: runtime.config.clock,
                 weather: runtime.config.weather,
-                tasks: runtime.config.tasks,
+                tasks: runtime.config.tasks || runtime.config.ginkgo_notes,
                 agenda: runtime.config.agenda,
                 system: runtime.config.system,
                 now_playing: runtime.config.now_playing,
@@ -189,6 +191,7 @@ impl DesktopHost for Desktop {
             weather: runtime.weather.as_ref(),
             weather_failed: runtime.weather_failed,
             tasks: &runtime.local.tasks,
+            notes: runtime.config.ginkgo_notes.then_some(&runtime.notes),
             agenda: &runtime.local.agenda,
             hardware: &runtime.hardware,
             system_info: runtime.system_info.as_ref(),
@@ -269,6 +272,8 @@ struct Runtime {
     task_write: Option<Task<()>>,
     local_poll: Option<Task<()>>,
     github_poll: Option<Task<()>>,
+    notes: GinkgoNotes,
+    notes_poll: Option<Task<()>>,
     weather: Option<WeatherState>,
     weather_failed: bool,
     hardware: HardwareSnapshot,
@@ -303,6 +308,8 @@ impl Runtime {
             task_write: None,
             local_poll: None,
             github_poll: None,
+            notes: GinkgoNotes::Loading,
+            notes_poll: None,
             weather: None,
             weather_failed: false,
             hardware: HardwareSnapshot::default(),
@@ -337,6 +344,9 @@ impl Runtime {
                 .filter(|name| !name.trim().is_empty())
         {
             runtime.github_poll = Some(Self::start_github(login, cx));
+        }
+        if runtime.config.ginkgo_notes {
+            runtime.notes_poll = Some(Self::start_notes(cx));
         }
         runtime
     }
@@ -589,6 +599,38 @@ impl Runtime {
         })
     }
 
+    fn start_notes(cx: &Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                // Never read notes while the session is locked.
+                let Ok(locked) = this.update(cx, |runtime, _| runtime.locked) else {
+                    break;
+                };
+                if !locked {
+                    let result = cx.background_spawn(async { notes::fetch() }).await;
+                    let notes = match result {
+                        Ok(notes) => GinkgoNotes::Ready(notes),
+                        Err(error) => {
+                            log::debug!("desktop GinkGo notes: {error:#}");
+                            GinkgoNotes::Unavailable
+                        }
+                    };
+                    if this
+                        .update(cx, |runtime, cx| {
+                            if replace_if_changed(&mut runtime.notes, &notes) {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(NOTES_INTERVAL).await;
+            }
+        })
+    }
+
     fn toggle(
         &mut self,
         task: DesktopTask,
@@ -647,6 +689,8 @@ impl Runtime {
         }));
     }
 }
+
+const NOTES_INTERVAL: Duration = Duration::from_secs(60);
 
 fn replace_if_changed<T: Clone + PartialEq>(current: &mut T, new: &T) -> bool {
     if current == new {

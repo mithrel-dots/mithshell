@@ -23,7 +23,7 @@ impl LocalData {
             tasks: config
                 .tasks_file
                 .as_deref()
-                .filter(|_| config.tasks)
+                .filter(|_| config.tasks && !config.ginkgo_notes)
                 .and_then(|path| fs::read_to_string(path).ok())
                 .map_or_else(Vec::new, |text| tasks(&text)),
             agenda: config

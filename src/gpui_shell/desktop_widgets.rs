@@ -17,8 +17,8 @@ use gpui::{
 };
 
 pub(super) use model::{
-    AgendaEvent, DesktopData, DesktopHost, DesktopTask, GitHubActivity, GitHubSnapshot,
-    LyricsFrame, MediaAction, Shown, TimedLine,
+    AgendaEvent, DesktopData, DesktopHost, DesktopTask, GinkgoNotes, GitHubActivity,
+    GitHubSnapshot, LyricsFrame, MediaAction, Shown, TimedLine,
 };
 
 use super::{island::Colors, styles};
@@ -126,7 +126,11 @@ impl Content {
         Self {
             shown: data.shown,
             weather: data.weather.is_some(),
-            tasks: data.tasks.len(),
+            tasks: match data.notes {
+                Some(GinkgoNotes::Ready(notes)) => notes.len(),
+                Some(_) => 0,
+                None => data.tasks.len(),
+            },
             events: data.agenda.len(),
             media: data.media.is_some(),
             lyrics: data

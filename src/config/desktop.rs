@@ -14,6 +14,8 @@ pub struct DesktopWidgetsConfig {
     pub lyrics: bool,
     pub lyrics_remote: bool,
     pub github: bool,
+    /// Shows recent GinkGo note titles in the Tasks slot instead of the checklist.
+    pub ginkgo_notes: bool,
     pub tasks_file: Option<PathBuf>,
     pub agenda_file: Option<PathBuf>,
     pub disk_path: Option<PathBuf>,
@@ -31,6 +33,7 @@ impl DesktopWidgetsConfig {
             || self.now_playing
             || self.lyrics
             || self.github
+            || self.ginkgo_notes
     }
 }
 
@@ -58,5 +61,7 @@ mod tests {
         assert!(lyrics.desktop_widgets.lyrics);
         assert!(lyrics.desktop_widgets.lyrics_remote);
         assert!(!lyrics.desktop_widgets.now_playing);
+        let notes: AppConfig = toml::from_str("[desktop_widgets]\nginkgo_notes = true").unwrap();
+        assert!(notes.desktop_widgets.ginkgo_notes && notes.desktop_widgets.enabled());
     }
 }

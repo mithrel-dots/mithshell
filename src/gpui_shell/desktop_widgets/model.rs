@@ -16,6 +16,15 @@ pub(in crate::gpui_shell) struct DesktopTask {
     pub done: bool,
 }
 
+/// Recent GinkGo note titles shown in the Tasks slot, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpui_shell) enum GinkgoNotes {
+    #[default]
+    Loading,
+    Unavailable,
+    Ready(Vec<String>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpui_shell) struct AgendaEvent {
     pub starts_at: glib::DateTime,
@@ -94,6 +103,8 @@ pub(in crate::gpui_shell) struct DesktopData<'a> {
     pub weather: Option<&'a WeatherState>,
     pub weather_failed: bool,
     pub tasks: &'a [DesktopTask],
+    /// `Some` when GinkGo notes take the Tasks slot.
+    pub notes: Option<&'a GinkgoNotes>,
     /// Upcoming events in start order.
     pub agenda: &'a [AgendaEvent],
     pub hardware: &'a HardwareSnapshot,

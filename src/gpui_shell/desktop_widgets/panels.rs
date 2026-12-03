@@ -6,9 +6,9 @@ use gpui::{
 };
 
 use super::{
-    DesktopData, DesktopHost, EVENT_ROW, Frame, LINE, LYRIC_ACTIVE, LYRIC_DIVIDER, LYRIC_FAR,
-    LYRIC_GAP, LYRIC_NEAR, LYRIC_TOP, LyricsFrame, MediaAction, TASK_ROW, TimedLine, format,
-    heading, lyrics_block, panel, panel_box,
+    DesktopData, DesktopHost, EVENT_ROW, Frame, GinkgoNotes, LINE, LYRIC_ACTIVE, LYRIC_DIVIDER,
+    LYRIC_FAR, LYRIC_GAP, LYRIC_NEAR, LYRIC_TOP, LyricsFrame, MediaAction, TASK_ROW, TimedLine,
+    format, heading, lyrics_block, panel, panel_box,
 };
 use crate::gpui_shell::{
     icons,
@@ -153,7 +153,30 @@ fn forecast<V: DesktopHost>(frame: &Frame<'_, '_, V>, state: &WeatherState) -> D
     }))
 }
 
+/// Read-only: notes are edited in GinkGo, so rows take no clicks.
+fn notes<V: DesktopHost>(frame: &Frame<'_, '_, V>, notes: &GinkgoNotes) -> AnyElement {
+    let body = match notes {
+        GinkgoNotes::Loading => muted(frame, "Loading notes"),
+        GinkgoNotes::Unavailable => muted(frame, "GinkGo unavailable"),
+        GinkgoNotes::Ready(notes) if notes.is_empty() => muted(frame, "No notes"),
+        GinkgoNotes::Ready(notes) => div().flex().flex_col().gap(frame.px(2.)).children(
+            notes.iter().take(frame.limits.tasks).map(|title| {
+                div()
+                    .flex()
+                    .items_center()
+                    .h(frame.px(TASK_ROW))
+                    .px(frame.px(6.))
+                    .child(label(frame, 15., title.clone()).flex_1())
+            }),
+        ),
+    };
+    panel(frame, "Notes".into(), body).into_any_element()
+}
+
 pub(super) fn tasks<V: DesktopHost>(frame: &Frame<'_, '_, V>, data: &DesktopData) -> AnyElement {
+    if let Some(state) = data.notes {
+        return notes(frame, state);
+    }
     if data.tasks.is_empty() {
         return panel(frame, "Tasks".into(), muted(frame, "No tasks")).into_any_element();
     }
