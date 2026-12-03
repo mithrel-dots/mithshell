@@ -47,6 +47,7 @@ static BASE: LazyLock<Sheet> = LazyLock::new(|| {
             include_str!("style.css"),
             include_str!("island.css"),
             LOCK_DEFAULTS,
+            super::desktop_widgets::DEFAULT_CSS,
         ]
         .join("\n"),
         true,

@@ -50,7 +50,10 @@ fn parse_response(body: &str) -> Result<WeatherState> {
     Ok(WeatherState {
         provider: super::WeatherProvider::Wttr,
         location,
-        current_c: current.temp_c.parse().unwrap_or_default(),
+        current_c: current
+            .temp_c
+            .parse()
+            .context("wttr.in returned an invalid current temperature")?,
         condition: condition_from_code(&current.weather_code),
         description: current
             .weather_desc

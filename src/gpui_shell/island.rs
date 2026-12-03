@@ -50,6 +50,7 @@ pub(super) use geometry::rounded_region;
 use geometry::{Frame, Layout};
 use presentation::OsdFace;
 use transition::{Animation, Sample, Stage};
+pub(super) use visuals::weather_icon;
 
 #[derive(Clone, Debug)]
 pub(super) enum Page {
@@ -207,6 +208,13 @@ pub(super) fn open(
         },
     )?;
     Ok(window.read(cx)?.layer.window.clone())
+}
+
+pub(super) fn desktop_top_inset(config: &AppConfig, output: Size<Pixels>) -> Pixels {
+    let layout = Layout::new(config, output);
+    layout
+        .layer_zone()
+        .max(layout.shadow_headroom() + layout.scaled(48.))
 }
 
 impl Island {

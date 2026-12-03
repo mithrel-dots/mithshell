@@ -42,6 +42,21 @@ width_scale = 1.0
 left = "none"
 right = "none"
 
+[desktop_widgets]
+# Each widget is opt-in. The desktop follows [shell].monitors.
+clock = false
+weather = false
+tasks = false
+agenda = false
+system = false
+now_playing = false
+github = false
+# Relative paths resolve next to this config. Absolute paths and ~/ work too.
+# tasks_file = "tasks.md"    # Markdown: - [ ] Open item or - [x] Completed item
+# agenda_file = "agenda.toml" # See the README for the [[events]] format
+# disk_path = "/"           # Report usage for the filesystem containing this path
+# github_user = "octocat"   # Optional MITHSHELL_GITHUB_TOKEN enables the heatmap
+
 [launcher]
 # "independent" keeps the separate launcher; "integrated" requests an
 # island-replacing launcher that emerges from and merges back into the island.

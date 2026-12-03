@@ -108,6 +108,68 @@ do not silently fall back to another monitor.
 The resting pill uses the Top layer. Expanded dashboard, weather and search
 views use Overlay so their controls can receive input above other panels.
 
+### Desktop widgets
+
+Enable any of the seven widgets in `[desktop_widgets]`. They appear over the
+compositor's wallpaper and under normal windows on the outputs in
+`[shell].monitors`. The desktop surface reserves no workspace and receives
+pointer input only over active task and playback controls.
+
+```toml
+[desktop_widgets]
+clock = true
+weather = true
+tasks = true
+agenda = true
+system = true
+now_playing = true
+github = true
+tasks_file = "tasks.md"
+agenda_file = "agenda.toml"
+disk_path = "/"
+github_user = "octocat"
+```
+
+- **Clock** uses the local timezone. **Weather** uses the same provider and city
+  as the island's `[weather]` section.
+- **Tasks** reads a Markdown checklist with one `- [ ] Title` or `- [x] Title`
+  per line. Clicking a row writes its new state back into the checklist.
+- **Agenda** reads upcoming events from a TOML file. Use one `[[events]]` block per
+  event with a title and an ISO 8601 start time. A timestamp without an offset
+  is interpreted in the local timezone. Events appear in local time.
+
+  ```toml
+  [[events]]
+  starts_at = "2027-01-15T15:00:00+01:00"
+  title = "Project review"
+  ```
+
+- **System** uses shell hardware telemetry and reports disk usage for the
+  filesystem containing `disk_path`, which defaults to `/`.
+- **Now playing** uses the active MPRIS player's track, artwork, and available
+  playback controls.
+- **GitHub** polls the selected user's public profile and recent public
+  activity. Set `MITHSHELL_GITHUB_TOKEN` in the daemon's environment to
+  add that user's contributions calendar through GitHub GraphQL.
+
+Relative paths are resolved beside the selected shell config file. Absolute
+paths and `~/` also work. Run `mithshell reload` to apply config changes.
+Edits to the checklist and agenda files appear automatically.
+
+To verify the layer, input, and reload on a private 3840×2160 Hyprland output,
+build the debug binary, then run the nested harness with `awww` installed.
+The check compares clock and task regions against a compositor capture of the
+wallpaper and verifies that glyphs and the separator follow two image palettes.
+The optional screenshot uses local task and agenda fixtures. Add
+`--wallpaper /absolute/path/to/image` to replace the test backdrop.
+
+```sh
+cargo build --locked
+python3 scripts/run-outside-dismiss-hyprland.py --private-client \
+  python3 scripts/check-desktop-widgets.py "$PWD/target/debug/mithshell" \
+  --screenshot /tmp/mithshell-desktop-widgets.png
+```
+
 ### Animation settings
 
 Use a global duration multiplier to make transitions slower or faster while

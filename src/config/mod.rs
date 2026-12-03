@@ -1,6 +1,8 @@
+mod desktop;
 mod motion;
 mod paths;
 
+pub use desktop::DesktopWidgetsConfig;
 pub use motion::{MotionConfig, MotionEasing, MotionOverride, PeekGeometryConfig};
 pub(crate) use paths::xdg_dir;
 pub use paths::{
@@ -25,6 +27,7 @@ pub const DEFAULT_SOURCE_COLOR: &str = "#9aa7ff";
 pub struct AppConfig {
     pub shell: ShellConfig,
     pub circles: CirclesConfig,
+    pub desktop_widgets: DesktopWidgetsConfig,
     pub launcher: LauncherConfig,
     pub media: MediaConfig,
     pub battery: BatteryConfig,

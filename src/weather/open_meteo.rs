@@ -105,7 +105,7 @@ fn parse_response(body: &str, geo: &GeoResponse) -> Result<WeatherState> {
         current_c: current
             .temperature_2m
             .map(|value| value.round() as i32)
-            .unwrap_or_default(),
+            .context("open-meteo response had no current temperature")?,
         condition,
         description: description.to_owned(),
         days,
@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn tolerates_missing_temperatures_and_current() {
+    fn distinguishes_missing_current_from_a_real_zero_degrees() {
         let body = r#"{
             "current": {"time": "2026-08-04T09:15", "temperature_2m": null, "weather_code": null},
             "daily": {
@@ -269,7 +269,9 @@ mod tests {
             city: String::new(),
             country: String::new(),
         };
-        let state = parse_response(body, &geo).unwrap();
+        assert!(parse_response(body, &geo).is_err());
+        let body = body.replace(r#""temperature_2m": null"#, r#""temperature_2m": 0"#);
+        let state = parse_response(&body, &geo).unwrap();
         assert_eq!(state.current_c, 0);
         assert_eq!(state.condition, WeatherCondition::Unknown);
         assert_eq!(state.location, "Unknown location");

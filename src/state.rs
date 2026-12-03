@@ -227,7 +227,7 @@ pub struct BatteryState {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemInfoState {
     pub hostname: String,
     pub os_name: String,
@@ -254,7 +254,7 @@ pub enum WeatherCondition {
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WeatherDay {
     /// ISO `YYYY-MM-DD`.
     pub date: String,
@@ -267,7 +267,7 @@ pub struct WeatherDay {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WeatherState {
     pub provider: WeatherProvider,
     pub location: String,

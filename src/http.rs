@@ -1,8 +1,4 @@
-//! Shared blocking HTTP client for background pollers (weather, and future
-//! network-backed features). Built on `ureq` rather than an async client:
-//! nothing else in this codebase runs an async executor, and every network
-//! call here happens on a dedicated `thread::spawn` poller, so blocking I/O
-//! is the right shape.
+//! Shared, time-bounded blocking HTTP client for background pollers.
 
 use std::{sync::LazyLock, time::Duration};
 
@@ -19,9 +15,13 @@ static AGENT: LazyLock<Agent> = LazyLock::new(|| {
         .into()
 });
 
+pub(crate) fn agent() -> &'static Agent {
+    &AGENT
+}
+
 /// Fetches `url` and returns the response body as a string.
 pub fn get(url: &str) -> Result<String> {
-    AGENT
+    agent()
         .get(url)
         .call()
         .with_context(|| format!("request to {url} failed"))?

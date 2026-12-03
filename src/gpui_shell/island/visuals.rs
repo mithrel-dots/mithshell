@@ -166,7 +166,7 @@ pub(super) fn spectrum(levels: VisualizerLevels, reveal: f32, colors: Colors, sc
         .child(bars)
 }
 
-pub(super) fn weather_icon(
+pub(in crate::gpui_shell) fn weather_icon(
     condition: crate::state::WeatherCondition,
     side: Pixels,
     colors: Colors,

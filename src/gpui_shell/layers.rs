@@ -49,7 +49,7 @@ impl Role {
     }
 }
 
-fn options(
+pub(super) fn options(
     display: DisplayId,
     extent: Size<Pixels>,
     layer: LayerShellOptions,

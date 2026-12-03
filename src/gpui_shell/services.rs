@@ -104,7 +104,7 @@ pub(super) fn attach(
             .islands
             .values()
             .any(|(_, handle)| handle.get().read(cx).is_ok_and(Island::hardware_visible));
-        shell.publish_system(visible, cx);
+        shell.publish_system(visible || shell.config.desktop_widgets.system, cx);
     });
     let (tx, rx) = async_channel::unbounded();
     media::start_listener(tx);

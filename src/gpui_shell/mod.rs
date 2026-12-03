@@ -1,6 +1,8 @@
 //! Native GPUI frontend: the only shell. It speaks the IPC wire protocol and
 //! runs the service workers.
 mod circles;
+mod desktop;
+mod desktop_widgets;
 mod icons;
 mod island;
 mod launcher;
@@ -83,6 +85,7 @@ struct Shell {
     system_cache: system::SystemState,
     islands: HashMap<String, (DisplayId, layers::LayerHandle<Island>)>,
     launchers: HashMap<String, Launcher>,
+    desktop: desktop::Hosts,
     tarragon: Option<Sender<TarragonCommand>>,
     tarragon_plugins: usize,
     tarragon_results: Option<(u64, usize)>,
@@ -315,6 +318,7 @@ impl Shell {
             system_cache,
             islands: HashMap::new(),
             launchers: HashMap::new(),
+            desktop: Default::default(),
             tarragon: tarragon.as_ref().map(|worker| worker.sender.clone()),
             tarragon_plugins: 0,
             tarragon_results: None,
@@ -408,6 +412,8 @@ impl Shell {
             }
             false
         });
+        self.desktop
+            .reconcile(&self.config, &self.config_path, &available, &self.model, cx);
         for (name, (id, _)) in available {
             if self.islands.contains_key(&name) {
                 continue;
