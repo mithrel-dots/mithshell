@@ -98,6 +98,7 @@ pub(super) struct Island {
     volume_draft: Option<(controls::VolumeHold, Task<()>)>,
     volume_drag: Option<controls::Drag>,
     history_scroll: ScrollHandle,
+    tray_scroll: ScrollHandle,
     setting_brightness: bool,
     tabs_focus: [FocusHandle; 2],
     calendar_day: Option<glib::DateTime>,
@@ -189,6 +190,7 @@ pub(super) fn open(
                     volume_draft: None,
                     volume_drag: None,
                     history_scroll: ScrollHandle::new(),
+                    tray_scroll: ScrollHandle::new(),
                     setting_brightness: false,
                     tabs_focus: [cx.focus_handle(), cx.focus_handle()],
                     calendar_day: None,
@@ -832,7 +834,15 @@ impl Island {
                             .flex_1()
                             .text_color(colors.text)
                             .child(header.caption.clone()),
-                    ),
+                    )
+                    .when(header.other_sources > 0, |s| {
+                        s.child(
+                            div()
+                                .flex_none()
+                                .text_color(colors.muted)
+                                .child(format!("+{}", header.other_sources)),
+                        )
+                    }),
             );
         }
         row.child(
@@ -890,21 +900,32 @@ impl Island {
         })
         .when(!header.tray.is_empty(), |s| {
             s.child(
-                panel::row()
-                    .id("header-tray")
-                    .gap(self.layout.scaled(3.))
-                    .max_w(self.layout.scaled(120.))
-                    .overflow_x_scroll()
+                div()
+                    .relative()
                     .flex_none()
-                    .children(header.tray.iter().map(|item| {
-                        TrayUi::button(
-                            &self.tray_ui,
-                            item,
-                            self.layout.scaled(14.4),
-                            colors.text,
-                            None,
-                        )
-                    })),
+                    .child(
+                        panel::row()
+                            .id("header-tray")
+                            .gap(self.layout.scaled(3.))
+                            .max_w(self.layout.scaled(120.))
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tray_scroll)
+                            .flex_none()
+                            .children(header.tray.iter().map(|item| {
+                                TrayUi::button(
+                                    &self.tray_ui,
+                                    item,
+                                    self.layout.scaled(14.4),
+                                    colors.text,
+                                    None,
+                                )
+                            })),
+                    )
+                    .child(TrayUi::scroll_indicator(
+                        &self.tray_scroll,
+                        self.layout.scale,
+                        colors,
+                    )),
             )
         })
     }

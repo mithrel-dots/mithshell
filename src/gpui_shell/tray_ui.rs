@@ -6,9 +6,9 @@ use std::{cell::Cell, rc::Rc};
 
 use glib::variant::ToVariant;
 use gpui::{
-    AccessibleAction, AnyWindowHandle, App, Bounds, ClickEvent, Context, Div, Entity, MouseButton,
-    Pixels, Render, Rgba, Role, ScrollDelta, Stateful, Subscription, Window, WindowHandle, div,
-    prelude::*, px,
+    AccessibleAction, AnyWindowHandle, App, Bounds, ClickEvent, Context, DispatchPhase, Div,
+    Entity, MouseButton, Pixels, Render, Rgba, Role, ScrollDelta, ScrollEvent, ScrollHandle,
+    Stateful, Subscription, Window, WindowHandle, canvas, div, fill, point, prelude::*, px, size,
 };
 
 use super::{
@@ -188,6 +188,77 @@ impl TrayUi {
                 permit.is_current()
             })
         });
+    }
+
+    /// Paint from the laid-out viewport so resizing and partially visible icons
+    /// are reflected in the thumb on the same frame.
+    pub(super) fn scroll_indicator(
+        scroll: &ScrollHandle,
+        scale: f32,
+        colors: Colors,
+    ) -> impl IntoElement {
+        let scroll = scroll.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let max = scroll.max_offset().x;
+                let viewport = scroll.bounds().size.width;
+                if max <= px(0.) || viewport <= px(0.) {
+                    return;
+                }
+                let inset = px(8. * scale);
+                let width = bounds.size.width - 2. * inset;
+                if width > px(0.) {
+                    let height = px(2. * scale);
+                    let origin = point(bounds.left() + inset, bounds.bottom() - height - px(scale));
+                    let thumb = (width * (viewport / (viewport + max)))
+                        .max(px(6. * scale))
+                        .min(width);
+                    let offset = (width - thumb) * (-scroll.offset().x / max).clamp(0., 1.);
+                    window.paint_quad(
+                        fill(Bounds::new(origin, size(width, height)), colors.outline)
+                            .corner_radii(height),
+                    );
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(origin + point(offset, px(0.)), size(thumb, height)),
+                            colors.primary,
+                        )
+                        .corner_radii(height),
+                    );
+                }
+
+                // Give an overflowing viewport first refusal before the icon's SNI Scroll action.
+                let scroll = scroll.clone();
+                let view = window.current_view();
+                window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || !scroll.bounds().contains(&event.position)
+                    {
+                        return;
+                    }
+                    let delta = match event.delta {
+                        ScrollDelta::Lines(p) => {
+                            let d = if p.x.abs() > p.y.abs() { p.x } else { p.y };
+                            viewport.max(px(96.)) * (d / 9.)
+                        }
+                        ScrollDelta::Pixels(p) => {
+                            if p.x.abs() > p.y.abs() {
+                                p.x
+                            } else {
+                                p.y
+                            }
+                        }
+                    };
+                    let x = (scroll.offset().x + delta).clamp(-max, px(0.));
+                    scroll.set_offset(point(x, px(0.)));
+                    cx.stop_propagation();
+                    cx.notify(view);
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
     }
 
     pub(super) fn button(

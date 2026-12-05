@@ -1,7 +1,4 @@
-use gpui::{
-    App, DispatchPhase, Div, Entity, Pixels, Role, ScrollDelta, ScrollEvent, ScrollHandle, canvas,
-    div, point, prelude::*, px,
-};
+use gpui::{App, Div, Entity, Pixels, Role, ScrollHandle, div, prelude::*, px};
 
 use super::surface::border_width;
 use crate::{
@@ -58,6 +55,16 @@ pub(super) fn render(
     let mut pages = div().size_full().relative();
     if row_opacity < 1. {
         let count = items.len();
+        let positions = if config.compact_style == TrayCompactStyle::CountWithIcons {
+            compact_preview_layout(f64::from(scale), count.min(config.max_compact_icons))
+        } else {
+            Vec::new()
+        };
+        let label = if !positions.is_empty() && positions.len() < count {
+            format!("+{}", count - positions.len())
+        } else {
+            count.to_string()
+        };
         let mut content = div()
             .id("tray-count")
             .role(Role::Group)
@@ -71,29 +78,25 @@ pub(super) fn render(
             .child(styles::apply(
                 cx,
                 &format!("{surface} stack overlay label.circle-tray-count.circle-scaled-text"),
-                div().text_color(colors.text).child(count.to_string()),
+                div().text_color(colors.text).child(label),
             ));
-        if config.compact_style == TrayCompactStyle::CountWithIcons {
-            let positions =
-                compact_preview_layout(f64::from(scale), count.min(config.max_compact_icons));
-            for (item, (x, y, size)) in items.iter().zip(positions) {
-                let origin =
-                    (32. * scale).ceil() / 2. - f32::from(border_width(scale)) - size as f32 / 2.;
-                content = content.child(
-                    div()
-                        .id(item.key.clone())
-                        .absolute()
-                        .left(px(origin + x as f32))
-                        .top(px(origin + y as f32))
-                        .child(styles::tray(
-                            cx,
-                            item,
-                            &format!("{surface} stack overlay image"),
-                            px(size as f32),
-                            colors.text,
-                        )),
-                );
-            }
+        for (item, (x, y, size)) in items.iter().zip(positions) {
+            let origin =
+                (32. * scale).ceil() / 2. - f32::from(border_width(scale)) - size as f32 / 2.;
+            content = content.child(
+                div()
+                    .id(item.key.clone())
+                    .absolute()
+                    .left(px(origin + x as f32))
+                    .top(px(origin + y as f32))
+                    .child(styles::tray(
+                        cx,
+                        item,
+                        &format!("{surface} stack overlay image"),
+                        px(size as f32),
+                        colors.text,
+                    )),
+            );
         }
         pages = pages.child(
             div()
@@ -138,47 +141,17 @@ pub(super) fn render(
                     .size(m.button)
                 })),
         );
-    let scroll = scroll.clone();
-    // GTK gives an overflowing row's viewport first refusal on the wheel.
-    // Only when all icons fit should a wheel turn become an SNI Scroll call.
     pages
-        .child(div().size_full().opacity(row_opacity).child(row))
-        .when(mode != Mode::Compact, |pages| {
-            pages.child(
-                canvas(
-                    |_, _, _| (),
-                    move |_, _, window, _| {
-                        let scroll = scroll.clone();
-                        let view = window.current_view();
-                        window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
-                            let max = scroll.max_offset().x;
-                            if phase != DispatchPhase::Capture || max <= px(0.) {
-                                return;
-                            }
-                            let delta = match event.delta {
-                                ScrollDelta::Lines(p) => {
-                                    let d = if p.x.abs() > p.y.abs() { p.x } else { p.y };
-                                    scroll.bounds().size.width.max(px(96.)) * (d / 9.)
-                                }
-                                ScrollDelta::Pixels(p) => {
-                                    if p.x.abs() > p.y.abs() {
-                                        p.x
-                                    } else {
-                                        p.y
-                                    }
-                                }
-                            };
-                            let x = (scroll.offset().x + delta).clamp(-max, px(0.));
-                            scroll.set_offset(point(x, px(0.)));
-                            cx.stop_propagation();
-                            cx.notify(view);
-                        });
-                    },
-                )
-                .absolute()
-                .size_0(),
-            )
-        })
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .opacity(row_opacity)
+                .child(row)
+                .when(mode != Mode::Compact, |row| {
+                    row.child(TrayUi::scroll_indicator(scroll, scale, colors))
+                }),
+        )
         .when(mode == Mode::Compact, |pages| {
             pages.child(div().absolute().inset_0().occlude())
         })

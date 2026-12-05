@@ -379,17 +379,19 @@ The circle presentation contract is:
   leaving the central island in its normal compact presentation during playback.
 * An assigned module with no content has no visible circle or reserved spacing;
   it remains assigned and does not move back into the dashboard or pill.
-* Tray circles count all tracked items. `compact_style = "count"` (the default)
-  shows only the count; `"count-with-icons"` adds up to `max_compact_icons` tiny
-  icons around it (default **4**). A limit of **0** is valid and leaves just the
-   count. Hover expansion must expose every item regardless of the compact limit.
-   The expanded tray fits its contents up to `max_expanded_icons` (default **8**
-   visible icons; **0** uses **1**). Its width follows icon size and shell scale.
-   Use the mouse wheel or horizontal scrolling to reach overflow icons.
+* Tray circles show the total in the default `compact_style = "count"` mode.
+  With `"count-with-icons"`, up to `max_compact_icons` previews surround the
+  count (default **4**). When some icons are previewed and others are hidden,
+  **+N** gives the number hidden. A preview limit of **0** shows just the total.
+  The expanded tray fits up to `max_expanded_icons` (default **8**, minimum
+  effective value **1**). A horizontal scroll indicator appears when the icons
+  exceed the available width. Scroll with the wheel or trackpad to see the rest.
   Disabled or empty trays have no circle; missing icons use a fallback.
 * Media circles remain available for a valid titled selected player, including
   paused and stopped players, so controls remain reachable. The compact view and
-  expanded controls use the same player. Application or fallback icons are
+  expanded controls use the same player. With multiple sources, the compact
+  badge counts the other sources and the expanded footer shows the selected
+  position. Scroll over the circle to switch sources. Application or fallback icons are
   sufficient when artwork is unavailable. No valid titled player means no circle.
 * Notification circles show a bell and the **retained history count**, including
   expired popups until removed. Viewing history neither marks it read nor clears

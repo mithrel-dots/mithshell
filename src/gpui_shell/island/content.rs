@@ -84,6 +84,7 @@ pub(super) struct Header {
     pub battery: Option<u8>,
     pub levels: Option<VisualizerLevels>,
     pub playing: bool,
+    pub other_sources: usize,
     pub uptime: Option<u64>,
     pub last_update: Option<u64>,
 }
@@ -98,6 +99,7 @@ impl Header {
         let caption = self.caption.chars().take(60).count() as f32;
         80. + dots
             + (8. * caption)
+            + if self.other_sources > 0 { 22. } else { 0. }
             + if self.battery.is_some() && !self.playing {
                 45.
             } else {
@@ -356,6 +358,7 @@ impl Content {
             levels: (config.media.visualizer && (legacy.is_some() || compact_spectrum))
                 .then_some(state.visualizer),
             playing: legacy.is_some(),
+            other_sources: legacy.map_or(0, |m| m.players.len().saturating_sub(1)),
         };
         match tab {
             None if hover => Self::Peek(header, Hardware::from(state)),

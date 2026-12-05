@@ -38,29 +38,44 @@ use super::Settings;
 pub(super) struct Media {
     model: Entity<ShellState>,
     track: Option<Box<MediaPlayer>>,
+    source_position: Option<(usize, usize)>,
     observed_at: Instant,
 }
 
 impl Media {
     pub(super) fn new(model: &Entity<ShellState>, selected: Option<&str>, cx: &App) -> Self {
         let state = model.read(cx);
+        let (track, source_position) = Self::snapshot(state, selected);
         Self {
             model: model.clone(),
-            track: Self::track(state, selected).cloned().map(Box::new),
+            track: track.cloned().map(Box::new),
+            source_position,
             observed_at: state.media_observed_at,
         }
     }
 
-    fn track<'a>(state: &'a ShellState, selected: Option<&str>) -> Option<&'a MediaPlayer> {
-        state
-            .media
-            .as_ref()?
+    fn snapshot<'a>(
+        state: &'a ShellState,
+        selected: Option<&str>,
+    ) -> (Option<&'a MediaPlayer>, Option<(usize, usize)>) {
+        let Some(media) = &state.media else {
+            return (None, None);
+        };
+        let track = media
             .player_for_service(selected)
-            .filter(|m| !m.title.trim().is_empty() && !m.service.trim().is_empty())
+            .filter(|m| !m.title.trim().is_empty() && !m.service.trim().is_empty());
+        let position = track.filter(|_| media.players.len() > 1).and_then(|track| {
+            media
+                .players
+                .iter()
+                .position(|p| p.service == track.service)
+                .map(|index| (index + 1, media.players.len()))
+        });
+        (track, position)
     }
 
     pub(super) fn refresh(&mut self, state: &ShellState, selected: Option<&str>) -> bool {
-        let track = Self::track(state, selected);
+        let (track, source_position) = Self::snapshot(state, selected);
         let changed = self.track.as_deref() != track
             || track.is_some_and(|track| {
                 track.status == PlaybackStatus::Playing
@@ -70,7 +85,9 @@ impl Media {
             self.track = track.cloned().map(Box::new);
         }
         self.observed_at = state.media_observed_at;
-        changed
+        let position_changed = self.source_position != source_position;
+        self.source_position = source_position;
+        changed || position_changed
     }
 }
 
@@ -578,6 +595,11 @@ pub(super) fn render(
         .overflow_hidden()
         .role(Role::Group)
         .aria_label(format!("Media: {}", track.title))
+        .when_some(media.source_position, |s, (index, total)| {
+            s.aria_description(format!(
+                "Source {index} of {total}. Scroll to switch sources."
+            ))
+        })
         .font_family("Adwaita Sans")
         .text_color(text);
     if geo.expansion > 0. {
@@ -687,7 +709,13 @@ pub(super) fn render(
                             d,
                         )
                     })
-                    .child(time_readout(&p, now)),
+                    .child(match media.source_position {
+                        Some((index, total)) => format!(
+                            "{}   ·   Source {index}/{total}   ·   Scroll to switch",
+                            time_readout(&p, now)
+                        ),
+                        None => time_readout(&p, now),
+                    }),
             );
         }
     }
@@ -737,6 +765,31 @@ pub(super) fn render(
                         .in_circle(art_px)
                         .into_any_element()
                 }),
+        );
+    }
+    if let Some((_, total)) = media.source_position
+        && expansion < 0.7
+    {
+        root = root.child(
+            div()
+                .absolute()
+                .left(art_origin.x)
+                .top(art_origin.y + art_px * 0.50)
+                .w(art_px)
+                .flex()
+                .justify_center()
+                .opacity(1. - expansion / 0.7)
+                .child(
+                    div()
+                        .rounded_full()
+                        .px(px(2. * scale))
+                        .bg(colors.surface)
+                        .text_color(text)
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(9. * scale))
+                        .line_height(px(11. * scale))
+                        .child(format!("+{}", total - 1)),
+                ),
         );
     }
     let model = model.clone();
