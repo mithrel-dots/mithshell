@@ -16,7 +16,6 @@ use gpui::{
 };
 
 use super::Shell;
-use crate::config::ShellConfig;
 
 pub(super) struct Outputs(u32);
 
@@ -48,16 +47,11 @@ impl Outputs {
     }
 }
 
-pub(super) fn configured(
-    config: &ShellConfig,
-    cx: &App,
-) -> HashMap<String, (DisplayId, Size<Pixels>)> {
+pub(super) fn connected(cx: &App) -> HashMap<String, (DisplayId, Size<Pixels>)> {
     cx.displays()
         .into_iter()
         .filter_map(|display| {
-            let name = display
-                .connector_name()
-                .filter(|name| !name.is_empty() && config.shows_on(name))?;
+            let name = display.connector_name().filter(|name| !name.is_empty())?;
             let size = display.bounds().size;
             (size.width > Pixels::ZERO && size.height > Pixels::ZERO)
                 .then(|| (name.to_owned(), (display.id(), size)))

@@ -48,15 +48,10 @@ pub(super) struct Style {
 }
 
 impl Style {
-    pub(super) fn new(config: &AppConfig, width: Pixels, colors: Colors) -> Self {
-        let configured = config.shell.scale as f32;
+    pub(super) fn new(config: &AppConfig, monitor: &str, width: Pixels, colors: Colors) -> Self {
         Self {
             colors,
-            scale: if configured.is_finite() && configured > 0. {
-                configured
-            } else {
-                (f32::from(width) / 2560.).clamp(1., 1.45)
-            },
+            scale: config.shell.scale_for(monitor, width.into()),
         }
     }
 
@@ -571,12 +566,12 @@ mod tests {
         let mut config = AppConfig::default();
         config.shell.top_margin = 12;
         config.shell.exclusive_zone = 90;
-        config.shell.scale = 0.75;
+        config.shell.monitor_scales.insert("DP-1".into(), 0.75);
         config.notifications.gap = 8;
         let display = DisplayId::new(1);
         let output = size(px(1920.), px(1080.));
         let colors = Colors::from(&crate::theme::generate(&config.theme).unwrap());
-        let style = Style::new(&config, output.width, colors);
+        let style = Style::new(&config, "DP-1", output.width, colors);
         config.notifications.position = NotificationPosition::BelowPill;
         let stack = ToastStack::new(display, vec![], &config, output, style, false);
         assert_eq!(stack.layer.anchor, Anchor::TOP);
@@ -588,7 +583,6 @@ mod tests {
         assert_eq!(overlay.layer.layer, Layer::Overlay);
         assert_eq!(overlay.layer.margin.unwrap().0, px(9.));
         assert_eq!(overlay.size, size(px(210.), px(27.)));
-        config.shell.scale = 0.;
-        assert_eq!(Style::new(&config, px(3840.), colors).scale, 1.45);
+        assert_eq!(Style::new(&config, "DP-2", px(3840.), colors).scale, 1.45);
     }
 }

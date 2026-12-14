@@ -81,18 +81,25 @@ impl Launcher {
     pub(super) fn open(
         cx: &mut App,
         display: DisplayId,
-        island: &LayerHandle<Island>,
+        island: Option<&LayerHandle<Island>>,
         sender: Sender<TarragonCommand>,
-        shell: &ShellConfig,
+        config: &crate::config::AppConfig,
     ) -> Result<Self> {
-        let available = cx
+        let shell = &config.shell;
+        let output = cx
             .find_display(display)
-            .context("launcher display disconnected")?
-            .bounds()
-            .size;
-        let (rem, pill) = island.get().update(cx, |island, window, _| {
-            (window.rem_size(), island.central_bounds().size)
-        })?;
+            .context("launcher display disconnected")?;
+        let available = output.bounds().size;
+        let (rem, pill) = match island {
+            Some(handle) => handle.get().update(cx, |island, window, _| {
+                (window.rem_size(), island.central_bounds().size)
+            })?,
+            None => island::launcher_origin(
+                config,
+                output.connector_name().unwrap_or_default(),
+                available,
+            ),
+        };
         let extent = size(rem * (WIDE_WIDTH / 16.), rem * (620. / 16.)).min(&available);
         let top = (available.height * 0.2)
             .min((available.height - extent.height - rem * (56. / 16.)).max(px(0.)))
@@ -126,7 +133,7 @@ impl Launcher {
         )?;
         if let Err(error) = window.update(cx, |view, window, cx| -> Result<()> {
             view.arm_dismissal(window, cx)?;
-            view.companion = Some(LayerHost::companion(island, cx));
+            view.companion = island.map(|handle| LayerHost::companion(handle, cx));
             cx.notify();
             Ok(())
         })? {

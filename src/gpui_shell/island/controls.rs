@@ -74,11 +74,14 @@ fn wheel_step(delta: ScrollDelta) -> i8 {
 
 impl Island {
     pub(super) fn scroll_workspace(&self, delta: ScrollDelta, cx: &mut App) {
-        if let Some(m) = self.model.read(cx).hyprland.monitor(&self.monitor) {
+        let snapshot = &self.model.read(cx).hyprland;
+        let output =
+            content::workspace_output(snapshot, &self.monitor, self.config.shell.workspace_monitor);
+        if let Some(m) = snapshot.monitor(output) {
             let current = m.active_workspace.id;
             let next = current.saturating_add(wheel_step(delta).into()).max(1);
             if current > 0 && next != current {
-                switch_workspace(self.monitor.clone(), next, cx);
+                switch_workspace(m.name.clone(), next, self.monitor.clone(), cx);
             }
         }
     }

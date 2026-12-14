@@ -93,6 +93,7 @@ Monitor selection uses exact Wayland connector names from
 ```toml
 [shell]
 monitors = ["DP-1", "DP-2"]
+workspace_monitor = "local"
 top_margin = 6
 exclusive_zone = 48
 scale = 0
@@ -101,9 +102,26 @@ scale = 0
 `scale = 0` automatically scales the island up on wide, unscaled outputs. Set
 an explicit value such as `1.25` or `1.45` to override it.
 
+Use `[shell.monitor_scales]` to override `[shell].scale` by connector name.
+Unlisted monitors keep the global setting. A value of `0` selects automatic
+sizing for that monitor. Each surface uses the scale of the monitor it appears
+on, including the launcher on monitors without a pill. Following another
+monitor's workspaces leaves the pill's scale unchanged.
+
+```toml
+[shell.monitor_scales]
+DP-1 = 1.6
+DP-2 = 1.25
+```
+
 Use `monitors = ["*"]` to display one island on every connected output. Run
 `mithshell reload` after changing the file. Unknown output names are logged and
 do not silently fall back to another monitor.
+
+Set `workspace_monitor = "focused"` to show the focused monitor's workspaces on
+every pill. The dots, dashboard, and workspace controls follow Hyprland focus.
+The default `"local"` uses each pill's own monitor, which is also the fallback
+when Hyprland reports no focus.
 
 The resting pill uses the Top layer. Expanded dashboard, weather and search
 views use Overlay so their controls can receive input above other panels.
@@ -402,7 +420,9 @@ The circle presentation contract is:
 
 `launcher.presentation` accepts `"independent"` (the default, separate launcher
 surface with the island still present) or `"integrated"` (a launcher replacing the
-island, emerging from it and merging back when closed).
+island, emerging from it and merging back when closed). Search works on every
+connected output, even when `[shell].monitors` lists only one. On outputs
+without a pill, either setting opens a separate launcher.
 
 In either mode, press **Ctrl+Shift+O** in the launcher or click **Open as regular
 window** beside the reload button. Your query, results, and selection move to a
@@ -677,7 +697,9 @@ mithshell theme palette
 mithshell theme reset
 ```
 
-Targets can be `focused`, `all`, or an exact configured output. Persistent
+Targets can be `focused`, `all`, or an exact configured output. For `search`,
+these targets include all connected outputs. You can also use `close` to dismiss
+a launcher on an output without a pill. Persistent
 theme commands write an override to `$XDG_STATE_HOME/mithshell/theme.toml`;
 `theme reset` removes it and reapplies the main configuration.
 

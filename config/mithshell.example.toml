@@ -1,11 +1,20 @@
 [shell]
 # Use ["*"] for every connected output, or list exact Hyprland output names.
 monitors = ["*"]
+# Show workspaces from each pill's own monitor ("local") or the "focused" one.
+# Search is available on every connected monitor, including those without a pill.
+workspace_monitor = "local"
 top_margin = 6
 exclusive_zone = 48
 # Legacy fallback when [shell.motion] is absent: animation_ms = 280
 # 0 selects an automatic scale from each monitor's logical width.
 scale = 0
+
+# Optional per-output overrides also apply to launchers without a pill.
+# Unlisted outputs use the global scale above. Use 0 for automatic sizing.
+# [shell.monitor_scales]
+# DP-1 = 1.6
+# DP-2 = 1.25
 
 # Larger values mean longer/slower transitions; 0 makes transitions instant.
 # This table supersedes shell.animation_ms, including its old zero/default rules.

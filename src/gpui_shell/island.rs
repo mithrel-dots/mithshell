@@ -114,6 +114,17 @@ pub(super) struct Island {
     subscriptions: Vec<Subscription>,
 }
 
+/// Starting frame for a standalone launcher on an output without an island.
+pub(super) fn launcher_origin(
+    config: &AppConfig,
+    monitor: &str,
+    output: Size<Pixels>,
+) -> (Pixels, Size<Pixels>) {
+    let layout = Layout::new(config, monitor, output);
+    let frame = layout.target(&Content::Pill(Header::default()), None);
+    (layout.scaled(16.), frame.extent())
+}
+
 pub(super) fn open(
     cx: &mut App,
     display: DisplayId,
@@ -122,7 +133,7 @@ pub(super) fn open(
     model: Entity<ShellState>,
 ) -> Result<LayerHandle<Island>> {
     let output = super::Outputs::logical_size(display, cx).context("island output disconnected")?;
-    let layout = Layout::new(config, output);
+    let layout = Layout::new(config, &monitor, output);
     let config = config.clone();
     let state = model.read(cx);
     let locked = state.locked.clone();
@@ -212,8 +223,8 @@ pub(super) fn open(
     Ok(window.read(cx)?.layer.window.clone())
 }
 
-pub(super) fn desktop_top_inset(config: &AppConfig, output: Size<Pixels>) -> Pixels {
-    let layout = Layout::new(config, output);
+pub(super) fn desktop_top_inset(config: &AppConfig, monitor: &str, output: Size<Pixels>) -> Pixels {
+    let layout = Layout::new(config, monitor, output);
     layout
         .layer_zone()
         .max(layout.shadow_headroom() + layout.scaled(48.))
@@ -229,7 +240,7 @@ impl Island {
         if self.layout.output == output {
             return;
         }
-        self.layout = Layout::new(&self.config, output);
+        self.layout = Layout::new(&self.config, &self.monitor, output);
         let size = self.layout.backing_extent();
         if size != self.size {
             self.size = size;
@@ -961,7 +972,8 @@ impl Island {
     }
 
     fn workspace(&self, chip: &Chip, dot: bool, cx: &App) -> impl IntoElement {
-        let monitor = self.monitor.clone();
+        let monitor = chip.monitor.clone();
+        let feedback = self.monitor.clone();
         let id = chip.id;
         let colors = self.colors;
         let mut path = if dot {
@@ -995,7 +1007,7 @@ impl Island {
             .rounded_full()
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                switch_workspace(monitor.clone(), id, cx);
+                switch_workspace(monitor.clone(), id, feedback.clone(), cx);
             });
         if dot {
             button
@@ -1057,11 +1069,10 @@ pub(super) fn control(
         .focus_visible(move |s| s.bg(colors.primary).text_color(colors.on_primary))
 }
 
-fn switch_workspace(monitor: String, id: i64, cx: &mut App) {
+fn switch_workspace(dispatch_monitor: String, id: i64, feedback: String, cx: &mut App) {
     let Some(permit) = super::action_permit(cx) else {
         return;
     };
-    let dispatch_monitor = monitor.clone();
     let dispatch_permit = permit.clone();
     let switched = cx.background_executor().spawn(async move {
         hyprland::switch_workspace_if(&dispatch_monitor, id, &|| dispatch_permit.is_current())
@@ -1069,7 +1080,7 @@ fn switch_workspace(monitor: String, id: i64, cx: &mut App) {
     // Keep the dashboard's focus role through the compositor dispatch.
     cx.spawn(async move |cx| match switched.await {
         Ok(()) if permit.is_current() => {
-            cx.update(|cx| super::workspace_feedback(monitor, id, permit, cx))
+            cx.update(|cx| super::workspace_feedback(feedback, id, permit, cx))
         }
         Err(error) => log::warn!("workspace switch failed: {error:#}"),
         Ok(()) => {}
@@ -1198,30 +1209,47 @@ mod tests {
     }
 
     #[test]
+    fn standalone_launcher_and_desktop_inset_use_target_scale() {
+        let mut config = AppConfig::default();
+        config.shell.scale = 1.;
+        config.shell.monitor_scales.insert("DP-2".into(), 1.5);
+        let output = size(px(1920.), px(1080.));
+        assert_eq!(launcher_origin(&config, "DP-1", output).0, px(16.));
+        assert_eq!(launcher_origin(&config, "DP-2", output).0, px(24.));
+        assert_eq!(desktop_top_inset(&config, "DP-2", output), px(81.));
+    }
+
+    #[test]
     fn expanded_width_matches_gtk_at_auto_and_explicit_scales() {
         let page = Content::Weather(Header::default(), None, false);
         let mut config = AppConfig::default();
         let output = size(px(3840.), px(2160.));
         assert_eq!(
-            Layout::new(&config, output).target(&page, None).width,
+            Layout::new(&config, "DP-1", output)
+                .target(&page, None)
+                .width,
             px(704.)
         );
 
         config.shell.scale = 2.;
         assert_eq!(
-            Layout::new(&config, output).target(&page, None).width,
+            Layout::new(&config, "DP-1", output)
+                .target(&page, None)
+                .width,
             px(866.)
         );
         let narrow = size(px(640.), px(480.));
         assert_eq!(
-            Layout::new(&config, narrow).target(&page, None).width,
+            Layout::new(&config, "DP-1", narrow)
+                .target(&page, None)
+                .width,
             narrow.width
         );
     }
 
     #[test]
     fn compact_input_does_not_cover_corners_or_the_closed_dashboard() {
-        let layout = Layout::new(&AppConfig::default(), size(px(1920.), px(1080.)));
+        let layout = Layout::new(&AppConfig::default(), "DP-1", size(px(1920.), px(1080.)));
         let frame = Frame {
             width: px(224.),
             height: px(32.),
@@ -1245,7 +1273,7 @@ mod tests {
     fn peek_unrolls_behind_the_header_and_leaves_its_shoulders_click_through() {
         let mut config = AppConfig::default();
         config.shell.motion = Some(crate::config::MotionConfig::default());
-        let layout = Layout::new(&config, size(px(1024.), px(220.)));
+        let layout = Layout::new(&config, "DP-1", size(px(1024.), px(220.)));
         let peek = Content::Peek(Header::default(), Default::default());
         let frame = layout.target(&peek, Some(px(270.)));
         assert_eq!(frame.width, px(500.));

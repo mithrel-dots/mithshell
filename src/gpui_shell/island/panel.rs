@@ -219,7 +219,10 @@ impl Island {
                             .gap_0()
                             .child(
                                 caption(
-                                    &format!("{}  //  WORKSPACE {workspace}", self.monitor),
+                                    &format!(
+                                        "{}  //  WORKSPACE {workspace}",
+                                        data.workspace_monitor
+                                    ),
                                     colors,
                                 )
                                 .truncate(),

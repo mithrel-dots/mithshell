@@ -153,7 +153,7 @@ impl Hosts {
             {
                 return handle
                     .update(cx, |view, window, cx| {
-                        let inset = island::desktop_top_inset(app_config, live_size);
+                        let inset = island::desktop_top_inset(app_config, name, live_size);
                         if replace_if_changed(&mut view.reserved_top, &inset) {
                             cx.notify();
                         }
@@ -174,7 +174,7 @@ impl Hosts {
             match Desktop::open(
                 display,
                 size,
-                island::desktop_top_inset(app_config, size),
+                island::desktop_top_inset(app_config, name, size),
                 runtime.clone(),
                 cx,
             ) {

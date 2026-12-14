@@ -438,7 +438,7 @@ impl Presenter {
                 .monitor(&name)
                 .is_some_and(|m| m.fullscreen);
             self.fullscreen.insert(name.clone(), fullscreen);
-            let style = Style::new(&self.config, bounds.size.width, self.colors);
+            let style = Style::new(&self.config, &name, bounds.size.width, self.colors);
             let overlay;
             if config.position == NotificationPosition::Pill {
                 let search_open = self

@@ -46,10 +46,24 @@ impl From<&Palette> for Colors {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Chip {
+    pub monitor: String,
     pub id: i64,
     pub name: String,
     pub active: bool,
     pub occupied: bool,
+}
+
+pub(super) fn workspace_output<'a>(
+    snapshot: &'a HyprlandSnapshot,
+    local: &'a str,
+    source: crate::config::WorkspaceMonitor,
+) -> &'a str {
+    match source {
+        crate::config::WorkspaceMonitor::Local => local,
+        crate::config::WorkspaceMonitor::Focused => {
+            snapshot.focused_monitor().map_or(local, |m| &m.name)
+        }
+    }
 }
 
 fn workspaces(snapshot: &HyprlandSnapshot, output: &str) -> Vec<Chip> {
@@ -58,6 +72,7 @@ fn workspaces(snapshot: &HyprlandSnapshot, output: &str) -> Vec<Chip> {
         .workspaces_for(output)
         .into_iter()
         .map(|workspace| Chip {
+            monitor: workspace.monitor.clone(),
             id: workspace.id,
             name: workspace.name.clone(),
             active: active.is_some_and(|a| a.id == workspace.id),
@@ -187,6 +202,7 @@ impl From<&Notification> for NotificationRow {
 
 #[derive(PartialEq)]
 pub(super) struct Dashboard {
+    pub workspace_monitor: String,
     pub workspace: Option<i64>,
     pub hardware: Hardware,
     pub workspaces: Vec<Chip>,
@@ -319,6 +335,7 @@ impl Content {
         compact_spectrum: bool,
     ) -> Self {
         let hyprland = &state.hyprland;
+        let output = workspace_output(hyprland, output, config.shell.workspace_monitor);
         let workspaces = workspaces(hyprland, output);
         let active = hyprland
             .active_window
@@ -371,6 +388,7 @@ impl Content {
             Some(Tab::Dashboard) => Self::Dashboard(
                 header,
                 Box::new(Dashboard {
+                    workspace_monitor: output.to_owned(),
                     workspace: hyprland.monitor(output).map(|m| m.active_workspace.id),
                     hardware: Hardware::from(state),
                     workspaces: workspaces.into_iter().take(10).collect(),
@@ -518,6 +536,7 @@ mod tests {
             Content::Dashboard(
                 Header::default(),
                 Box::new(Dashboard {
+                    workspace_monitor: String::new(),
                     workspace: None,
                     hardware: Hardware::default(),
                     workspaces: Vec::new(),
@@ -545,6 +564,47 @@ mod tests {
         assert!(!dashboard(Some(Vec::new())).shows_history());
         assert!(!dashboard(None).shows_history());
         assert!(!Content::Pill(Header::default()).shows_history());
+    }
+
+    #[test]
+    fn focused_workspaces_follow_focus_and_keep_their_click_target() {
+        use crate::config::WorkspaceMonitor::{Focused, Local};
+        let mut snapshot = HyprlandSnapshot::default();
+        for id in 1..=2 {
+            let name = format!("DP-{id}");
+            snapshot.monitors.push(HyprlandMonitor {
+                id,
+                name: name.clone(),
+                focused: id == 2,
+                fullscreen: false,
+                reserved: [0; 4],
+                active_workspace: WorkspaceRef {
+                    id,
+                    name: id.to_string(),
+                },
+                special_workspace: WorkspaceRef::default(),
+            });
+            snapshot.workspaces.push(Workspace {
+                id,
+                name: id.to_string(),
+                monitor: name,
+                windows: 0,
+            });
+        }
+        let dots = |snapshot: &HyprlandSnapshot, source| {
+            compact_dots(&workspaces(
+                snapshot,
+                workspace_output(snapshot, "DP-1", source),
+            ))
+        };
+        assert_eq!(dots(&snapshot, Local)[0].id, 1);
+        let shown = dots(&snapshot, Focused);
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].active);
+        assert_eq!(shown[0].id, 2);
+        snapshot.monitors[1].focused = false;
+        assert_eq!(dots(&snapshot, Focused)[0].id, 1);
+        assert_eq!(shown[0].monitor, "DP-2");
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub use paths::{
 };
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -57,6 +58,7 @@ impl AppConfig {
 pub struct ShellConfig {
     /// Exact Wayland connector names, or a single `*` entry for every output.
     pub monitors: Vec<String>,
+    pub workspace_monitor: WorkspaceMonitor,
     pub top_margin: i32,
     pub exclusive_zone: i32,
     pub animation_ms: u32,
@@ -65,22 +67,48 @@ pub struct ShellConfig {
     pub motion: Option<MotionConfig>,
     /// UI scale. Values <= 0 select a scale from the monitor's logical width.
     pub scale: f64,
+    /// Exact connector names override the global scale, including automatic sizing.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub monitor_scales: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMonitor {
+    #[default]
+    Local,
+    Focused,
 }
 
 impl Default for ShellConfig {
     fn default() -> Self {
         Self {
             monitors: vec!["*".to_owned()],
+            workspace_monitor: WorkspaceMonitor::default(),
             top_margin: 6,
             exclusive_zone: 48,
             animation_ms: 280,
             motion: None,
             scale: 0.0,
+            monitor_scales: BTreeMap::new(),
         }
     }
 }
 
 impl ShellConfig {
+    pub fn scale_for(&self, connector: &str, logical_width: f32) -> f32 {
+        let scale = self
+            .monitor_scales
+            .get(connector)
+            .copied()
+            .unwrap_or(self.scale) as f32;
+        if scale.is_finite() && scale > 0. {
+            scale
+        } else {
+            (logical_width / 2560.).clamp(1., 1.45)
+        }
+    }
+
     pub fn shows_on(&self, connector: &str) -> bool {
         self.monitors
             .iter()
@@ -636,6 +664,38 @@ mod tests {
                 "accepted {source}"
             );
         }
+    }
+
+    #[test]
+    fn monitor_scales_override_global_scale_even_without_an_island() {
+        let config: AppConfig = toml::from_str(
+            r#"
+            [shell]
+            monitors = ["DP-1"]
+            scale = 1.6
+            [shell.monitor_scales]
+            DP-2 = 1.25
+            HDMI-A-1 = 0
+        "#,
+        )
+        .unwrap();
+        let shell = config.shell;
+        assert_eq!(shell.scale_for("DP-1", 3840.), 1.6);
+        assert_eq!(shell.scale_for("DP-2", 5120.), 1.25);
+        assert_eq!(shell.scale_for("DP-20", 1920.), 1.6);
+        assert_eq!(shell.scale_for("HDMI-A-1", 1920.), 1.);
+        assert_eq!(shell.scale_for("HDMI-A-1", 3840.), 1.45);
+    }
+
+    #[test]
+    fn workspace_monitor_defaults_to_local_and_accepts_focused() {
+        assert_eq!(
+            ShellConfig::default().workspace_monitor,
+            WorkspaceMonitor::Local
+        );
+        let config: AppConfig = toml::from_str("[shell]\nworkspace_monitor = 'focused'").unwrap();
+        assert_eq!(config.shell.workspace_monitor, WorkspaceMonitor::Focused);
+        assert!(toml::from_str::<AppConfig>("[shell]\nworkspace_monitor = 'all'").is_err());
     }
 
     #[test]

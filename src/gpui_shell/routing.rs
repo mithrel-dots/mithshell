@@ -59,7 +59,7 @@ pub(super) fn notification_route<T>(
 
 pub(super) fn target_names<T>(
     snapshot: &HyprlandSnapshot,
-    islands: &HashMap<String, T>,
+    outputs: &HashMap<String, T>,
     target: &MonitorTarget,
     routing: Option<(&NotificationConfig, Urgency)>,
 ) -> Result<Vec<String>> {
@@ -69,13 +69,13 @@ pub(super) fn target_names<T>(
         MonitorTarget::All => None,
     };
     let mut names = match target {
-        MonitorTarget::All => islands.keys().cloned().collect(),
+        MonitorTarget::All => outputs.keys().cloned().collect(),
         MonitorTarget::Named(name) => vec![name.clone()],
         MonitorTarget::Focused => vec![
             source
                 .map(|monitor| monitor.name.clone())
-                .or_else(|| islands.keys().next().cloned())
-                .context("no island output is available")?,
+                .or_else(|| outputs.keys().next().cloned())
+                .context("no output is available")?,
         ],
     };
 
@@ -90,7 +90,7 @@ pub(super) fn target_names<T>(
         let mut usable: Vec<_> = snapshot
             .monitors
             .iter()
-            .filter(|monitor| !monitor.fullscreen && islands.contains_key(&monitor.name))
+            .filter(|monitor| !monitor.fullscreen && outputs.contains_key(&monitor.name))
             .collect();
         usable.sort_by_key(|monitor| monitor.id);
 
@@ -119,9 +119,9 @@ pub(super) fn target_names<T>(
         }
     }
 
-    names.retain(|name| islands.contains_key(name));
+    names.retain(|name| outputs.contains_key(name));
     if names.is_empty() {
-        bail!("no configured island matches target {target:?}");
+        bail!("no available output matches target {target:?}");
     }
     Ok(names)
 }

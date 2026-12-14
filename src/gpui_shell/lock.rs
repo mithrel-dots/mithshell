@@ -25,7 +25,7 @@ use zeroize::Zeroize;
 use super::{icons::Icon, styles};
 
 use crate::{
-    config::{AppConfig, LockConfig},
+    config::{AppConfig, LockConfig, ShellConfig},
     lock::{
         self, AuthAnswer, AuthAttempt, AuthEvent, AuthRequest, LockIntent, Outcome,
         logind::{self, LogindCommand, LogindEvent, SleepDelay, TrustedUnlock, UnlockTarget},
@@ -75,7 +75,7 @@ pub(super) struct Presentation {
     palette: Palette,
     system: SystemSnapshot,
     weather: Option<WeatherState>,
-    scale: f64,
+    shell: ShellConfig,
     animation: Duration,
     backdrop: LockConfig,
 }
@@ -95,7 +95,7 @@ impl Presentation {
             palette: palette.clone(),
             system: system.clone(),
             weather: weather.cloned(),
-            scale: config.shell.scale,
+            shell: config.shell.clone(),
             animation,
             backdrop: config.lock.clone(),
         }
@@ -1100,11 +1100,14 @@ impl Render for Screen {
         let color = |text: &str| Rgba::try_from(text).unwrap_or_else(|_| rgb(0));
         let primary = color(&palette.primary);
         let muted = color(&palette.on_surface_variant);
-        let scale = if presentation.scale > 0.0 && presentation.scale.is_finite() {
-            presentation.scale as f32
-        } else {
-            (f32::from(w.viewport_size().width) / 2560.).clamp(1., 1.45)
-        };
+        let display = w.display(cx);
+        let monitor = display
+            .as_ref()
+            .and_then(|d| d.connector_name())
+            .unwrap_or_default();
+        let scale = presentation
+            .shell
+            .scale_for(monitor, w.viewport_size().width.into());
         w.set_rem_size(px(16. * scale));
         let density = if scale >= 1.6 {
             ".scale-large"

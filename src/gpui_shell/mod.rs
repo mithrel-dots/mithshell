@@ -83,6 +83,7 @@ struct Shell {
     weather_generation: theme::Generation,
     weather_poller: weather::Poller,
     system_cache: system::SystemState,
+    displays: HashMap<String, DisplayId>,
     islands: HashMap<String, (DisplayId, layers::LayerHandle<Island>)>,
     launchers: HashMap<String, Launcher>,
     desktop: desktop::Hosts,
@@ -316,6 +317,7 @@ impl Shell {
             weather_generation,
             weather_poller,
             system_cache,
+            displays: HashMap::new(),
             islands: HashMap::new(),
             launchers: HashMap::new(),
             desktop: Default::default(),
@@ -394,7 +396,23 @@ impl Shell {
     }
 
     fn reconcile(&mut self, cx: &mut App) {
-        let available = outputs::configured(&self.config.shell, cx);
+        let mut available = outputs::connected(cx);
+        let displays: HashMap<_, _> = available
+            .iter()
+            .map(|(name, (id, _))| (name.clone(), *id))
+            .collect();
+        self.launchers.retain(|name, launcher| {
+            if displays
+                .get(name)
+                .is_some_and(|id| self.displays.get(name) == Some(id))
+            {
+                return true;
+            }
+            launcher.close(cx);
+            false
+        });
+        self.displays = displays;
+        available.retain(|name, _| self.config.shell.shows_on(name));
         self.islands.retain(|name, (id, handle)| {
             if let Some(&(display_id, size)) = available.get(name)
                 && display_id == *id
@@ -407,9 +425,6 @@ impl Shell {
             let _ = handle
                 .get()
                 .update(cx, |_, window, _| window.remove_window());
-            if let Some(launcher) = self.launchers.remove(name) {
-                launcher.close(cx);
-            }
             false
         });
         self.desktop
@@ -465,23 +480,18 @@ impl Shell {
             bail!("TarraGon is not connected");
         }
         let sender = self.tarragon.as_ref().context("TarraGon is disabled")?;
-        for name in self.targets(target, None, cx)? {
-            let (display, island) = &self.islands[&name];
+        for name in
+            routing::target_names(&self.model.read(cx).hyprland, &self.displays, target, None)?
+        {
+            let display = self.displays[&name];
+            let island = self.islands.get(&name).map(|(_, handle)| handle);
             if let Some(launcher) = self.launchers.get(&name)
                 && launcher.present(cx)
             {
                 continue;
             }
-            let launcher = match self.config.launcher.presentation {
-                config::LauncherPresentation::Independent => {
-                    let launcher =
-                        Launcher::open(cx, *display, island, sender.clone(), &self.config.shell)?;
-                    island
-                        .get()
-                        .update(cx, |view, w, cx| view.show(Page::Compact, w, cx))?;
-                    launcher
-                }
-                config::LauncherPresentation::Integrated => {
+            let launcher = match (self.config.launcher.presentation, island) {
+                (config::LauncherPresentation::Integrated, Some(island)) => {
                     island.get().update(cx, |island, w, cx| {
                         let host = cx.weak_entity();
                         let (launcher, view) = Launcher::mount(
@@ -505,6 +515,16 @@ impl Shell {
                         island.set_launcher(Some(view), w, cx);
                         launcher
                     })?
+                }
+                _ => {
+                    let launcher =
+                        Launcher::open(cx, display, island, sender.clone(), &self.config)?;
+                    if let Some(island) = island {
+                        island
+                            .get()
+                            .update(cx, |view, w, cx| view.show(Page::Compact, w, cx))?;
+                    }
+                    launcher
                 }
             };
             self.launchers.insert(name, launcher);
@@ -601,22 +621,33 @@ impl Shell {
             | Close { ref monitor }
             | Open { ref monitor }
             | Weather { ref monitor } => {
-                for name in self.targets(monitor, None, cx)? {
+                let names = if matches!(command, Close { .. } | Toggle { .. }) {
+                    let hosts: HashMap<_, _> = self
+                        .islands
+                        .keys()
+                        .chain(self.launchers.keys())
+                        .map(|name| (name.clone(), ()))
+                        .collect();
+                    routing::target_names(&self.model.read(cx).hyprland, &hosts, monitor, None)?
+                } else {
+                    self.targets(monitor, None, cx)?
+                };
+                for name in names {
                     // A closing launcher stays registered so a reopen revives it.
                     let launcher = self.launchers.get(&name);
                     let search_open = launcher.is_some_and(|l| l.is_open(cx));
                     if let Some(launcher) = launcher {
                         launcher.dismiss(cx);
                     }
-                    self.islands[&name]
-                        .1
-                        .get()
-                        .update(cx, |island, w, cx| match command {
-                            Toggle { .. } if !search_open => island.toggle(w, cx),
-                            Weather { .. } => island.show(Page::Weather, w, cx),
-                            Open { .. } => island.show(Page::Dashboard, w, cx),
-                            _ => island.show(Page::Compact, w, cx),
-                        })?;
+                    let Some((_, island)) = self.islands.get(&name) else {
+                        continue;
+                    };
+                    island.get().update(cx, |island, w, cx| match command {
+                        Toggle { .. } if !search_open => island.toggle(w, cx),
+                        Weather { .. } => island.show(Page::Weather, w, cx),
+                        Open { .. } => island.show(Page::Dashboard, w, cx),
+                        _ => island.show(Page::Compact, w, cx),
+                    })?;
                 }
                 self.sync_notices(cx);
                 match command {

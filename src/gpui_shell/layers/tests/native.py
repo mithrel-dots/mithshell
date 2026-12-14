@@ -42,6 +42,8 @@ def configure(path, connector):
     path.write_text(f"""[shell]
 monitors = [{json.dumps(connector)}]
 scale = 1
+[shell.monitor_scales]
+MS-SEARCH-2 = 1.25
 [notifications]
 position = "pill"
 overlay_over_fullscreen = "normal"
@@ -148,6 +150,7 @@ def launchers(shell, server):
                 shell.config.write_text(shell.config.read_text() + '\n[launcher]\npresentation="integrated"\n')
                 shell.command("reload")
                 shell.wait("reload", shell.idle)
+            launcher_without_island(shell, expect_query)
             for action in ["edge", "Escape", "detach"]:
                 if integrated and action != "detach":
                     shell.command("open" if action == "edge" else "weather", "--monitor", shell.name)
@@ -196,6 +199,36 @@ def launchers(shell, server):
                     assert shell.island()["launcher_detached"]
                     shell.command("close", "--monitor", shell.name)
                     shell.wait("detached window closed", lambda: not shell.island()["search_open"])
+
+
+def launcher_without_island(shell, expect_query):
+    hot = "MS-SEARCH-2"
+    output("hyprctl", "output", "create", "headless", hot)
+    focus = (f'hl.dsp.focus({{monitor="{hot}"}})' if (shell.runtime / "hyprland.lua").exists()
+             else f"focusmonitor {hot}")
+    output("hyprctl", "dispatch", focus)
+    shell.wait("focus on output without island", lambda: any(
+        m["name"] == hot and m["focused"] for m in shell.status()["hyprland"]["monitors"]))
+    shell.command("search", "--monitor", "focused")
+    launcher = shell.wait("standalone launcher", lambda: shell.layer("search", OVERLAY, hot))
+    # The standalone host is 620 logical pixels tall before the output override.
+    assert launcher["h"] == 775, launcher
+    assert shell.island()["scale"] == 1
+    assert set(shell.status()["windows"]) == {shell.name}
+    assert not shell.layer("island", TOP, hot) and not shell.layer("island", OVERLAY, hot)
+    output("wtype", "-d", "30", "--", "standalone")
+    expect_query("standalone")
+    shell.command("close", "--monitor", hot)
+    shell.wait("standalone launcher closed", lambda: not shell.layer("search", OVERLAY, hot))
+    shell.command("search", "--monitor", "all")
+    shell.wait("launchers on both outputs", lambda: shell.layer("search", OVERLAY, hot)
+               and shell.island().get("search_open"))
+    shell.command("close", "--monitor", "all")
+    shell.wait("both launchers closed", lambda: shell.idle() and not shell.layer("search", OVERLAY, hot))
+    shell.command("search", "--monitor", hot)
+    shell.wait("standalone launcher reopened", lambda: shell.layer("search", OVERLAY, hot))
+    output("hyprctl", "output", "remove", hot)
+    shell.wait("unplug releases standalone launcher", shell.idle)
 
 
 def fullscreen(shell):
