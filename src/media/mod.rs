@@ -179,6 +179,7 @@ fn query_active_media(connection: &gio::DBusConnection) -> Result<Option<MediaSt
             players.push(player);
         }
     }
+    deduplicate_spotify_players(&mut players, |service| connection_pid(connection, service));
     let Some(active) = players
         .iter()
         .find(|player| player.status == PlaybackStatus::Playing)
@@ -188,6 +189,78 @@ fn query_active_media(connection: &gio::DBusConnection) -> Result<Option<MediaSt
         return Ok(None);
     };
     Ok(Some(MediaState::from_player(active, players)))
+}
+
+fn deduplicate_spotify_players(
+    players: &mut Vec<MediaPlayer>,
+    mut owner_pid: impl FnMut(&str) -> Option<u32>,
+) {
+    let Some(spotify) = players
+        .iter()
+        .find(|player| player.player == "spotify")
+        .cloned()
+    else {
+        return;
+    };
+    let mut spotify_pid = None;
+    players.retain(|player| {
+        // The native Spotify client can also publish this track through its
+        // embedded Chromium. Never hide a separate browser's media session.
+        if !player.player.starts_with("chromium.instance")
+            || !is_spotify_track_alias(&spotify, player)
+        {
+            return true;
+        }
+        !spotify_pid
+            .get_or_insert_with(|| owner_pid(&spotify.service))
+            .is_some_and(|pid| owner_pid(&player.service) == Some(pid))
+    });
+}
+
+fn is_spotify_track_alias(spotify: &MediaPlayer, chromium: &MediaPlayer) -> bool {
+    let (Some(native_length), Some(browser_length)) = (spotify.length_us, chromium.length_us)
+    else {
+        return false;
+    };
+    if native_length <= 0
+        || browser_length <= 0
+        || native_length.abs_diff(browser_length) > 1_000_000
+    {
+        return false;
+    }
+
+    let title = spotify.title.trim();
+    let browser_title = chromium.title.trim();
+    let artist = spotify.artist.as_deref().map(str::trim);
+    if let Some(browser_artist) = chromium.artist.as_deref().map(str::trim)
+        && !browser_artist.is_empty()
+        && artist != Some(browser_artist)
+    {
+        return false;
+    }
+    browser_title == title
+        || browser_title
+            .rsplit_once('•')
+            .is_some_and(|(name, credit)| name.trim() == title && Some(credit.trim()) == artist)
+}
+
+fn connection_pid(connection: &gio::DBusConnection, service: &str) -> Option<u32> {
+    connection
+        .call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            Some(&(service,).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            1_000,
+            None::<&gio::Cancellable>,
+        )
+        .ok()?
+        .get::<(u32,)>()
+        .map(|(pid,)| pid)
+        .filter(|&pid| pid != 0)
 }
 
 fn query_properties(
@@ -401,6 +474,57 @@ mod tests {
             ("PlaybackStatus".to_owned(), status.to_variant()),
             ("Metadata".to_owned(), metadata.to_variant()),
         ])
+    }
+
+    fn spotify_endpoints() -> (MediaPlayer, MediaPlayer) {
+        let player = |name, title| {
+            let mut player = media_player_from_properties(
+                &format!("{MPRIS_PREFIX}{name}"),
+                &properties("Playing", title),
+                None,
+            )
+            .unwrap();
+            player.length_us = Some(293_201_000);
+            player
+        };
+        let mut spotify = player("spotify", "ACES");
+        spotify.artist = Some("Fall Out Boy".into());
+        spotify.art_url = Some("https://i.scdn.co/image/cover".into());
+        let chromium = player("chromium.instance11645", "ACES • Fall Out Boy");
+        (spotify, chromium)
+    }
+
+    #[test]
+    fn filters_only_spotifys_own_matching_chromium_endpoint() {
+        let (spotify, chromium) = spotify_endpoints();
+        let mut browser = chromium.clone();
+        browser.service = format!("{MPRIS_PREFIX}chromium.instance900");
+        browser.player = "chromium.instance900".into();
+        let mut players = vec![chromium, browser.clone(), spotify.clone()];
+        deduplicate_spotify_players(&mut players, |service| {
+            Some(if service == browser.service {
+                900
+            } else {
+                11645
+            })
+        });
+        assert_eq!(players, [browser, spotify]);
+    }
+
+    #[test]
+    fn keeps_chromium_when_owner_or_track_cannot_be_matched() {
+        let (spotify, chromium) = spotify_endpoints();
+        let mut players = vec![chromium.clone(), spotify.clone()];
+        deduplicate_spotify_players(&mut players, |_| None);
+        assert_eq!(players, [chromium.clone(), spotify.clone()]);
+
+        let mut wrong_artist = chromium.clone();
+        wrong_artist.title = "ACES • Other Artist".into();
+        let mut wrong_length = chromium;
+        wrong_length.length_us = Some(212_000_000);
+        let mut players = vec![wrong_artist.clone(), wrong_length.clone(), spotify.clone()];
+        deduplicate_spotify_players(&mut players, |_| Some(11645));
+        assert_eq!(players, [wrong_artist, wrong_length, spotify]);
     }
 
     #[test]

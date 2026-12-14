@@ -177,7 +177,8 @@ github_user = "octocat"
   in `[desktop_widgets]`. Each row shows used space on that mounted filesystem.
   An unavailable mount shows a dash. An empty list uses `disk_path`.
 - **Now playing** uses the active MPRIS player's track, artwork, and available
-  playback controls.
+  playback controls. When Spotify and its embedded Chromium both report the
+  same track, Mithshell uses the native Spotify player.
 - **Lyrics** follows the active MPRIS player's position, including pause and
   seek. It reads time-tagged LRC from `xesam:asText` or from a sibling
   `.lrc` file for a local track, such as `Night Transit.lrc` next to

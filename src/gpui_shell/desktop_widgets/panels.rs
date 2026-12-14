@@ -677,7 +677,7 @@ pub(super) fn lyrics<V: DesktopHost>(
             muted(frame, format!("{REST} Instrumental")).into_any_element()
         }
         LyricsFrame::Loading => muted(frame, "Looking for lyrics…").into_any_element(),
-        LyricsFrame::Missing => muted(frame, "No lyrics for this track").into_any_element(),
+        LyricsFrame::Missing => muted(frame, "No matching lyrics").into_any_element(),
     }
 }
 
