@@ -164,9 +164,9 @@ def exercise(ctx, bus):
 
         x, y, w, h = (rect[k] for k in ("x", "y", "w", "h"))
         ctx.point(x + w - 2, y + 1, click=True)
-        # GTK e816bbb swallows the corner. GPUI deliberately forwards it to the client.
-        gpui = ctx.status().get("backend") == "gpui"
-        if gpui:
+        # GTK e816bbb swallows the corner. GPUI and Rune deliberately forward it to the client.
+        native_region = ctx.status().get("backend") in ("gpui", "rune")
+        if native_region:
             native.wait("transparent corner delivers press and release to underlay", lambda: buttons() == click * 2)
         corner_buttons = buttons()[len(click):]
         corner_signals = received(fresh)
@@ -176,7 +176,7 @@ def exercise(ctx, bus):
         native.wait("center invokes and closes the same revision", lambda: received(fresh) == default_click)
         native.wait("overlay removed after activation", lambda: not layer(OVERLAY))
         native.require(buttons() == click + corner_buttons, "the center also delivered input to the underlay")
-        if gpui:
+        if native_region:
             hovering = notify("Hold while hovered", transient=True, timeout=1500)
             native.wait("hoverable fullscreen pill", lambda: layer(OVERLAY, ("3",)))
             ctx.point(x + w // 2, y + h // 2)

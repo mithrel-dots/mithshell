@@ -136,7 +136,7 @@ def run(case, binary):
             require(native.peer_credentials(ipc) == (pid, os.geteuid()), "notification owner is not the IPC peer")
             require(os.getpgid(pid) == os.getpgrp() and Path(f"/proc/{pid}/exe").samefile(binary),
                     "IPC peer is not the supplied private shell")
-        island = "mithshell-island" if status().get("backend") == "gpui" else "mithshell"
+        island = "mithshell-island" if status().get("backend") in ("gpui", "rune") else "mithshell"
         wait("both islands mapped", lambda: {n for n, _ in native.mapped_layers(island)} == names
              and status()["windows"].keys() == names, process=proc)
 

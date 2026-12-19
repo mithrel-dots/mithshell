@@ -41,6 +41,7 @@ use crate::{
     motion,
     state::OsdState,
 };
+pub(super) use content::clip_lines;
 use content::{Chip, Content, Header};
 use geometry::{Frame, Layout};
 pub(super) use presentation::OsdFace;

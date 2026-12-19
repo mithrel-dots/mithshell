@@ -312,11 +312,25 @@ pub(super) fn label(
     weight: f32,
     color: Rgba,
 ) -> El {
+    let lines = line_height(paint(path).text_size.unwrap_or(size));
+    label_on_lines(path, content, (size, lines), weight, color)
+}
+
+/// `label` with its font size and line height given.
+pub(super) fn label_on_lines(
+    path: &str,
+    content: impl rune::IntoTextStr,
+    (size, line_height): (f32, f32),
+    weight: f32,
+    color: Rgba,
+) -> El {
     let own = paint(path);
-    let mut font = font(path, size);
-    font.size = own.text_size.unwrap_or(size);
-    font.weight = own.weight.unwrap_or(weight);
-    font.line_height = line_height(font.size);
+    let font = TextStyle {
+        size: own.text_size.unwrap_or(size),
+        weight: own.weight.unwrap_or(weight),
+        line_height,
+        ..font(path, size)
+    };
     apply(path, rune::text(content))
         .font(font)
         .color(own.color.unwrap_or(color).into())

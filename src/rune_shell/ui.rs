@@ -242,6 +242,7 @@ pub(super) struct State {
     view: Rc<dyn Root>,
     /// The surface's text field, if it has one. Rune edits it in place, so it can't live in a view.
     pub(super) edit: TextEdit,
+    moving: bool,
 }
 
 pub(super) type Handle = OverlayHandle<State>;
@@ -464,7 +465,9 @@ pub(super) fn spec(namespace: &'static str, size: (f32, f32)) -> OverlaySpec<Sta
         if frame == Frame::Moving {
             tx.wake_after(Duration::ZERO);
         }
-        frame != Frame::Idle
+        // The last moving frame drew just short of the end.
+        let landed = std::mem::replace(&mut state.moving, frame == Frame::Moving);
+        frame != Frame::Idle || landed
     }
     fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         state.view.key(event, tx) || layers::is_escape(event) && layers::dismiss(true)
@@ -516,6 +519,7 @@ impl<V: View> Surface<V> {
         let state = State {
             view: root.clone(),
             edit: TextEdit::default(),
+            moving: false,
         };
         let parts = ThreadGuard::new((spec, state));
         let handle = app().overlay(move || parts.into_inner());

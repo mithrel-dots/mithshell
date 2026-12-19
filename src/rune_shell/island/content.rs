@@ -125,7 +125,7 @@ pub(super) const HISTORY_BODY_LINES: usize = 6;
 pub(super) const HISTORY_SUMMARY_LINES: usize = 2;
 
 /// Rune's line clamp only counts wrapped lines, so hard line breaks are capped here.
-fn clip_lines(text: &str, max: usize) -> String {
+pub(in crate::rune_shell) fn clip_lines(text: &str, max: usize) -> String {
     let mut lines = text.split('\n');
     let kept: Vec<&str> = lines.by_ref().take(max).collect();
     let more = lines.next().is_some();
