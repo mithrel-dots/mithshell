@@ -1,0 +1,167 @@
+use rune::{El, KeyEvent, PointerEvent, TextEdit, Tx};
+
+use super::*;
+use crate::rune_shell::{
+    layers::{Layered, Role},
+    ui::{Frame as Turn, State, View},
+};
+
+impl View for Island {
+    const OBSERVES_MODEL: bool = true;
+
+    fn attached(&mut self, me: &Me<Self>) {
+        self.me = Some(me.clone());
+        self.host.attach(me);
+        self.tray_ui.borrow_mut().attach(me);
+        if self.column.is_none() {
+            self.circles =
+                Circles::new(&self.output, &self.monitor, &self.tray_ui, &self.config, me);
+        }
+        self.refresh();
+        self.sync_clock();
+        self.sync_layers();
+    }
+
+    fn view(&self, me: &Me<Self>, edit: &TextEdit, cx: &mut rune::Cx<State>) -> El {
+        // Nothing of the desktop's stays readable or reachable while the session is locked.
+        if locked() {
+            return rune::el();
+        }
+        if let Some(column) = &self.column {
+            return self.column_view(me, column);
+        }
+        let mut root = rune::el()
+            .w_full()
+            .h_full()
+            .children(kit::input(&self.input_region()))
+            .on_pointer_move_local(me.on_with(|island, event: PointerEvent, tx| {
+                if !island.set_pointer(Some((event.x, event.y))) {
+                    tx.live_only();
+                }
+            }))
+            .on_hover_change(me.on_with(|island, inside: bool, _| {
+                if !inside {
+                    island.set_pointer(None);
+                }
+            }));
+        if let Some(previous) = self.outgoing.as_ref().filter(|_| self.sample.outgoing > 0.) {
+            root = root.child(self.page(me, previous, true, edit, cx));
+        }
+        root.child(self.page(me, &self.content, false, edit, cx))
+    }
+
+    fn poll(&mut self, tx: &mut Tx) -> Turn {
+        if std::mem::take(&mut self.blur) {
+            tx.blur();
+        }
+        let mut turn = match &self.launcher {
+            Some(view) if self.content.stage() == Stage::Search => view.borrow_mut().poll(tx),
+            _ => Turn::Idle,
+        };
+        if let Some((start, animation)) = &self.animation {
+            let elapsed = start.elapsed();
+            if elapsed >= animation.duration {
+                self.finish_animation();
+                turn = Turn::Changed;
+            } else {
+                self.sample = animation.sample(elapsed);
+                self.apply_frame();
+                turn = Turn::Moving;
+            }
+        }
+        let stage = self.content.stage();
+        if !stage.persistent() {
+            self.pill_border = Default::default();
+        } else {
+            let default = self.pill_border_default();
+            if self.pill_border.step(geometry::face_style(stage), default) {
+                turn = Turn::Moving;
+            }
+        }
+        if self.decorative_motion()
+            && let Some(header) = self.content.header()
+        {
+            let wave =
+                self.config.battery.wave && header.battery.is_some_and(|p| (1..100).contains(&p));
+            let reveal = header.levels.is_some()
+                && self.spectrum.amount(Instant::now()) != f32::from(self.spectrum.target);
+            if reveal {
+                turn = Turn::Moving;
+            } else if wave && turn != Turn::Moving {
+                // Only the wave repaints, without rebuilding the view.
+                self.wave_frame.bump();
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+        turn
+    }
+
+    fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        match &self.launcher {
+            Some(view) if self.content.stage() == Stage::Search => view.borrow_mut().key(event, tx),
+            _ => false,
+        }
+    }
+
+    fn model_changed(&mut self, _: &mut Tx) -> bool {
+        self.refresh()
+    }
+}
+
+impl Layered for Island {
+    fn dismiss(&mut self, escape: bool, tx: &mut Tx) {
+        if escape {
+            if self.osd.is_some() {
+                return self.dismiss_osd();
+            }
+            if self.content.stage() == Stage::Weather && tx.focus_within(calendar::KEY) {
+                return tx.blur();
+            }
+            if let Some(view) = &self.launcher
+                && view.borrow_mut().before_escape(tx)
+            {
+                return;
+            }
+        }
+        if self.launcher.is_some() {
+            crate::rune_shell::request_from_island(IpcCommand::Close {
+                monitor: MonitorTarget::Named(self.monitor.clone()),
+            });
+        } else {
+            self.hovered = false;
+            self.show(Page::Compact);
+        }
+    }
+}
+
+impl Island {
+    /// A tray menu opened or closed.
+    pub(in crate::rune_shell) fn tray_changed(&mut self) {
+        if !self.tray_ui.borrow().menu_open() && self.pointer.is_none() {
+            self.hovered = false;
+        }
+        self.refresh();
+    }
+
+    pub(super) fn sync_layers(&mut self) {
+        let raised = self.tray_ui.borrow().menu_open()
+            || self.circles.as_ref().is_some_and(Circles::full_active);
+        let stage = self.content.stage();
+        let role = if self.column.is_some() || locked() {
+            Role::Resting
+        } else if matches!(stage, Stage::Dashboard | Stage::Weather | Stage::Search) {
+            Role::Modal
+        } else if raised {
+            Role::Raised
+        } else {
+            Role::Resting
+        };
+        self.host.request(role);
+        let central = self.central_bounds();
+        if let Some(circles) = &mut self.circles {
+            circles.place(central, self.layout.output, self.layout.scale);
+            circles.set_raised(self.host.role() != Role::Resting);
+            circles.set_hidden(stage == Stage::Search);
+        }
+    }
+}

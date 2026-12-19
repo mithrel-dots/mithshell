@@ -185,7 +185,6 @@ impl RequestLifetime {
         ))
     }
 
-    #[cfg(feature = "gpui-shell")]
     pub(crate) fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
@@ -623,8 +622,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    #[cfg(feature = "gpui-shell")]
-    use crate::gpui_shell::run;
+    use crate::rune_shell::run;
 
     struct SocketFixture(PathBuf);
 

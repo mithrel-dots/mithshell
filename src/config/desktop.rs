@@ -31,7 +31,6 @@ pub struct DesktopWidgetsConfig {
 }
 
 impl DesktopWidgetsConfig {
-    #[cfg(feature = "gpui-shell")]
     pub(crate) fn enabled(&self) -> bool {
         self.clock
             || self.weather

@@ -106,15 +106,12 @@ pub enum TarragonCommand {
     Select(TarragonSelection),
     Status,
     Reload,
-    #[cfg(feature = "gpui-shell")]
     ScopedAction(ActionPermit, Box<TarragonCommand>),
 }
 
-#[cfg(feature = "gpui-shell")]
 #[derive(Default)]
 pub(crate) struct ActionGate(std::sync::Mutex<(u64, bool)>);
 
-#[cfg(feature = "gpui-shell")]
 impl ActionGate {
     pub(crate) fn set_locked(&self, locked: bool) {
         let mut state = self.0.lock().unwrap();
@@ -142,18 +139,15 @@ impl ActionGate {
     }
 }
 
-#[cfg(feature = "gpui-shell")]
 #[derive(Clone)]
 pub struct ActionPermit(Arc<ActionGate>, u64);
 
-#[cfg(feature = "gpui-shell")]
 impl std::fmt::Debug for ActionPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ActionPermit")
     }
 }
 
-#[cfg(feature = "gpui-shell")]
 impl ActionPermit {
     /// Claim a local dispatch step. Never hold the gate across a service call.
     pub(crate) fn is_current(&self) -> bool {
@@ -171,7 +165,6 @@ pub struct SearchInput {
     pub id: u64,
     pub text: String,
     pub destination: Option<Destination>,
-    #[cfg(feature = "gpui-shell")]
     pub(crate) permit: Option<ActionPermit>,
 }
 
@@ -182,13 +175,11 @@ impl SearchInput {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             text,
             destination: None,
-            #[cfg(feature = "gpui-shell")]
             permit: None,
         }
     }
 
     fn can_replay(&self) -> bool {
-        #[cfg(feature = "gpui-shell")]
         if self
             .permit
             .as_ref()
@@ -498,7 +489,6 @@ impl Session {
                 .and_then(|d| d.context.as_deref()),
             ui_features: &["navigation", "action_offers"],
         };
-        #[cfg(feature = "gpui-shell")]
         if let Some(permit) = &input.permit {
             if !transport.send_action(request, permit).await? {
                 return Ok(false);
@@ -506,8 +496,6 @@ impl Session {
         } else {
             transport.send(request).await?;
         }
-        #[cfg(not(feature = "gpui-shell"))]
-        transport.send(request).await?;
         self.awaiting_ack.push_back(input.id);
         crate::latency::mark_write();
         Ok(true)
@@ -522,7 +510,6 @@ impl Session {
         events: &Sender<TarragonEvent>,
     ) -> Result<bool> {
         let write_deadline = Instant::now() + IO_TIMEOUT;
-        #[cfg(feature = "gpui-shell")]
         let (command, permit) = match command {
             TarragonCommand::ScopedAction(permit, command) => (*command, Some(permit)),
             command => (command, None),
@@ -585,10 +572,8 @@ impl Session {
             TarragonCommand::Reload => Request::Reload {
                 client_id: CLIENT_ID,
             },
-            #[cfg(feature = "gpui-shell")]
             TarragonCommand::ScopedAction(..) => return Ok(false),
         };
-        #[cfg(feature = "gpui-shell")]
         if let Some(permit) = permit {
             if timeout_at(write_deadline, transport.send_action(request, &permit)).await?? {
                 return Ok(true);
@@ -619,14 +604,12 @@ pub fn start_listener(
     spawn_listener(event_sender, Arc::default())
 }
 
-#[cfg(feature = "gpui-shell")]
 pub(crate) struct Listener {
     pub(crate) sender: Sender<TarragonCommand>,
     worker: thread::JoinHandle<()>,
     deadline: Arc<OnceLock<Instant>>,
 }
 
-#[cfg(feature = "gpui-shell")]
 impl Listener {
     pub(crate) fn start(events: Sender<TarragonEvent>) -> Self {
         let deadline = Arc::default();
@@ -988,7 +971,6 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "gpui-shell")]
     fn scoped_query(gate: &Arc<ActionGate>, text: &str) -> SearchInput {
         SearchInput {
             permit: Some(gate.permit()),
@@ -996,7 +978,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gpui-shell")]
     #[tokio::test]
     async fn query_waiting_for_its_first_unix_write_is_retired_by_lock() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -1042,7 +1023,6 @@ mod tests {
         assert_eq!(session.awaiting_ack, [fresh.id]);
     }
 
-    #[cfg(feature = "gpui-shell")]
     #[tokio::test(start_paused = true)]
     async fn reconnect_replays_only_live_queries_and_still_cleans_up_while_locked() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1123,7 +1103,6 @@ mod tests {
         assert!(current.is_empty());
     }
 
-    #[cfg(feature = "gpui-shell")]
     #[tokio::test]
     async fn lock_retires_unsent_actions_even_after_the_gate_reopens() {
         use tokio::io::{AsyncBufReadExt, BufReader};

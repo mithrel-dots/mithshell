@@ -22,7 +22,6 @@ use crate::state::{
 pub(crate) struct PendingVolume(Cell<Option<(u8, Instant)>>);
 
 impl PendingVolume {
-    #[cfg(feature = "gpui-shell")]
     pub(crate) fn clear(&self) {
         self.0.set(None);
     }
@@ -223,7 +222,6 @@ pub fn start_audio_mutation_worker(
     thread::spawn(move || run_audio_mutations(receiver, &mut WpctlAudioBackend, |m| (m, || true)))
 }
 
-#[cfg(feature = "gpui-shell")]
 pub(crate) fn start_scoped_audio_mutation_worker(
     receiver: async_channel::Receiver<(crate::tarragon::ActionPermit, AudioMutation)>,
 ) {
@@ -692,7 +690,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "gpui-shell")]
     #[test]
     fn audio_worker_rechecks_queued_and_follow_up_operations() {
         use crate::tarragon::ActionGate;

@@ -42,13 +42,13 @@ mod workspace_source {
             workspace::v1::client::__interfaces::*,
         };
         wayland_scanner::generate_interfaces!(
-            "vendor/gpui-linux-gpui-unofficial/src/linux/wayland/client/hyprland-workspace-image-capture-source-v1.xml"
+            "protocols/hyprland-workspace-image-capture-source-v1.xml"
         );
     }
 
     use self::__interfaces::*;
     wayland_scanner::generate_client_code!(
-        "vendor/gpui-linux-gpui-unofficial/src/linux/wayland/client/hyprland-workspace-image-capture-source-v1.xml"
+        "protocols/hyprland-workspace-image-capture-source-v1.xml"
     );
 }
 use workspace_source::hyprland_workspace_image_capture_source_manager_v1 as source;

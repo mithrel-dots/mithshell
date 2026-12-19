@@ -99,7 +99,6 @@ pub enum NotificationEvent {
 /// non-resident action closures owned atomically by the worker.
 #[derive(Debug, Clone)]
 pub enum NotificationCommand {
-    #[cfg(feature = "gpui-shell")]
     Scoped(crate::tarragon::ActionPermit, Box<NotificationCommand>),
     Close {
         target: NotificationIdentity,
@@ -159,7 +158,6 @@ fn apply_command(
     live: &mut HashMap<u32, Notification>,
     command: NotificationCommand,
 ) -> Vec<CommandEffect> {
-    #[cfg(feature = "gpui-shell")]
     if let NotificationCommand::Scoped(permit, command) = command {
         if matches!(*command, NotificationCommand::Scoped(..)) {
             return Vec::new();
@@ -169,7 +167,6 @@ fn apply_command(
             .unwrap_or_default();
     }
     let target = match &command {
-        #[cfg(feature = "gpui-shell")]
         NotificationCommand::Scoped(..) => unreachable!(),
         NotificationCommand::Close { target, .. }
         | NotificationCommand::InvokeAction { target, .. } => *target,
@@ -181,7 +178,6 @@ fn apply_command(
         return Vec::new();
     };
     match command {
-        #[cfg(feature = "gpui-shell")]
         NotificationCommand::Scoped(..) => unreachable!(),
         NotificationCommand::Close { reason, .. } => {
             live.remove(&target.id);
@@ -542,7 +538,6 @@ mod tests {
         assert_eq!(live[&7], replacement);
     }
 
-    #[cfg(feature = "gpui-shell")]
     #[test]
     fn worker_revokes_old_user_commands_but_accepts_fresh_and_passive_commands() {
         let gate = std::sync::Arc::new(crate::tarragon::ActionGate::default());

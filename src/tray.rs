@@ -1259,7 +1259,6 @@ pub(crate) fn submenu_layout(
     read_layout(&connection, service, menu_path, parent, -1)
 }
 
-#[cfg(feature = "gpui-shell")]
 pub(crate) fn current_menu_row(
     service: &str,
     path: &str,

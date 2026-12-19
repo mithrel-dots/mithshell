@@ -138,7 +138,6 @@ impl Transport {
         Ok(())
     }
 
-    #[cfg(feature = "gpui-shell")]
     pub(super) async fn send_action(
         &mut self,
         request: Request<'_>,

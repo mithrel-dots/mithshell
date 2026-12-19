@@ -2,20 +2,16 @@
 //! Tree-sitter keeps quoted strings, comments and unsupported nested at-rules
 //! from leaking declarations into unrelated controls.
 use std::collections::HashMap;
-#[cfg(feature = "gpui-shell")]
 use tree_sitter::Node;
 use tree_sitter::Parser;
 
-#[cfg(feature = "gpui-shell")]
 mod imports;
 
-#[cfg(feature = "gpui-shell")]
 pub(crate) type Declarations = Vec<(String, String)>;
 
 #[derive(Default)]
 pub(crate) struct Sheet {
     pub names: HashMap<String, String>,
-    #[cfg(feature = "gpui-shell")]
     pub rules: Vec<(Vec<String>, Declarations)>,
 }
 
@@ -101,7 +97,6 @@ impl Sheet {
             {
                 self.names.insert(name.into(), value.trim().into());
             }
-            #[cfg(feature = "gpui-shell")]
             if _read_rules {
                 self.read_rule(node, &css);
                 // GTK's user CssProvider leaves prefers-color-scheme at its
@@ -126,7 +121,6 @@ impl Sheet {
         }
     }
 
-    #[cfg(feature = "gpui-shell")]
     fn read_rule(&mut self, node: Node<'_>, css: &str) {
         if node.kind() != "rule_set" {
             return;
@@ -160,7 +154,7 @@ impl Sheet {
     }
 }
 
-#[cfg(all(test, feature = "gpui-shell"))]
+#[cfg(test)]
 mod tests {
     use super::Sheet;
 

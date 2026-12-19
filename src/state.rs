@@ -514,7 +514,6 @@ impl TrayIcon {
         }
     }
 
-    #[cfg(any(feature = "gpui-shell", test))]
     pub(crate) fn theme_path(&self) -> Option<&std::path::Path> {
         match self {
             Self::Sources { theme_path, .. } => theme_path.as_deref(),

@@ -49,7 +49,6 @@ pub(crate) enum Icon {
 }
 
 /// Every non-parameterised icon, for coverage probing and tests.
-#[cfg(any(feature = "gpui-shell", test))]
 pub(crate) const SIMPLE_ICONS: &[Icon] = &[
     Icon::Close,
     Icon::Search,
@@ -96,7 +95,6 @@ const BATTERY_STEPS: [(u8, char); 5] = [
 
 impl Icon {
     /// Every glyph the shell's own chrome can draw.
-    #[cfg(feature = "gpui-shell")]
     pub(crate) fn glyphs() -> impl Iterator<Item = char> {
         SIMPLE_ICONS
             .iter()

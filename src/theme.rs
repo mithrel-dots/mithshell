@@ -28,7 +28,6 @@ use crate::{
 };
 
 pub(crate) mod css;
-#[cfg(feature = "gpui-shell")]
 pub(crate) mod desktop;
 
 const OVERRIDE_FILE: &str = "theme.toml";

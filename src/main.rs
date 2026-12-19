@@ -2,16 +2,14 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use mithshell::cli::Cli;
-#[cfg(feature = "gpui-shell")]
-use mithshell::gpui_shell::run;
+use mithshell::rune_shell::run;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    #[cfg(feature = "gpui-shell")]
     if matches!(cli.command, mithshell::cli::Command::Daemon { .. }) {
         // GLib's date formatting uses LC_TIME. Leave numeric parsing and the
         // other locale categories alone.
-        // SAFETY: This is before GPUI or any daemon worker threads start.
+        // SAFETY: This is before Rune or any daemon worker threads start.
         unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
     }
 

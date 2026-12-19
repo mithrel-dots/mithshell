@@ -27,12 +27,6 @@ use crate::{
     motion::{Profile, Transition},
 };
 
-#[cfg(feature = "gpui-shell")]
-#[path = "gpui_shell/voice.rs"]
-mod gpu;
-#[cfg(feature = "gpui-shell")]
-pub use gpu::Voice;
-
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(16);
 const MAX_MESSAGE_BYTES: u64 = 65_536;
