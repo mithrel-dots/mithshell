@@ -25,6 +25,53 @@ static uint32_t now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000);
 }
+static uint32_t button_code(const char *name) {
+    return strcmp(name, "right") == 0 ? BTN_RIGHT : strcmp(name, "middle") == 0 ? BTN_MIDDLE : BTN_LEFT;
+}
+/* One device for a whole recording: "glide X Y MS", "press BUTTON", "release BUTTON" and
+ * "wheel STEPS" lines, each answered when delivered. Glides ease in and out like a hand. */
+static void stream(struct wl_display *display, struct zwlr_virtual_pointer_v1 *pointer,
+                   double x, double y, uint32_t width, uint32_t height) {
+    char line[128], name[16];
+    double to_x, to_y;
+    int amount;
+    while (fgets(line, sizeof line, stdin)) {
+        if (sscanf(line, "glide %lf %lf %d", &to_x, &to_y, &amount) == 3) {
+            const int steps = amount / 4 > 0 ? amount / 4 : 1;
+            struct timespec at;
+            clock_gettime(CLOCK_MONOTONIC, &at);
+            for (int i = 1; i <= steps; i++) {
+                const double t = (double)i / steps, eased = t * t * t * (t * (6 * t - 15) + 10);
+                /* Fixed point in 1/16 px: whole pixels make a slow glide visibly stutter. */
+                zwlr_virtual_pointer_v1_motion_absolute(pointer, now_ms(),
+                    (x + (to_x - x) * eased) * 16, (y + (to_y - y) * eased) * 16, width * 16, height * 16);
+                zwlr_virtual_pointer_v1_frame(pointer);
+                wl_display_flush(display);
+                at.tv_nsec += 4000000;
+                at.tv_sec += at.tv_nsec / 1000000000;
+                at.tv_nsec %= 1000000000;
+                if (i < steps)
+                    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &at, NULL);
+            }
+            x = to_x;
+            y = to_y;
+        } else if (sscanf(line, "press %15s", name) == 1 || sscanf(line, "release %15s", name) == 1) {
+            zwlr_virtual_pointer_v1_button(pointer, now_ms(), button_code(name), line[0] == 'p');
+            zwlr_virtual_pointer_v1_frame(pointer);
+        } else if (sscanf(line, "wheel %d", &amount) == 1) {
+            zwlr_virtual_pointer_v1_axis_source(pointer, WL_POINTER_AXIS_SOURCE_WHEEL);
+            zwlr_virtual_pointer_v1_axis_discrete(pointer, now_ms(), WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                                  wl_fixed_from_int(10 * amount), amount);
+            zwlr_virtual_pointer_v1_frame(pointer);
+        } else {
+            fprintf(stderr, "unknown pointer command: %s", line);
+            exit(1);
+        }
+        assert(wl_display_roundtrip(display) >= 0);
+        puts("ok");
+        fflush(stdout);
+    }
+}
 int main(int argc, char **argv) {
     assert(argc == 5 || argc == 6);
     struct wl_display *display = wl_display_connect(NULL);
@@ -46,8 +93,12 @@ int main(int argc, char **argv) {
     zwlr_virtual_pointer_v1_motion_absolute(pointer, now_ms(), atoi(argv[1]), atoi(argv[2]), width, height);
     zwlr_virtual_pointer_v1_frame(pointer);
     wl_display_roundtrip(display);
-    if (!tap)
+    if (strcmp(action, "stream") == 0) {
+        stream(display, pointer, atoi(argv[1]), atoi(argv[2]), width, height);
+        action = "move-only";
+    } else if (!tap) {
         usleep(80000);
+    }
     int drag = strcmp(action, "drag") == 0;
     if (strcmp(action, "wheel-down") == 0 || strcmp(action, "wheel-right") == 0) {
         uint32_t axis = strcmp(action, "wheel-right") == 0 ?
@@ -56,11 +107,7 @@ int main(int argc, char **argv) {
         zwlr_virtual_pointer_v1_axis_discrete(pointer, now_ms(), axis, wl_fixed_from_int(10), 1);
         zwlr_virtual_pointer_v1_frame(pointer);
     } else if (tap || drag || strcmp(action, "left") == 0 || strcmp(action, "middle") == 0 || strcmp(action, "right") == 0) {
-        uint32_t button = BTN_LEFT;
-        if (strcmp(action, "right") == 0)
-            button = BTN_RIGHT;
-        else if (strcmp(action, "middle") == 0)
-            button = BTN_MIDDLE;
+        const uint32_t button = button_code(action);
         zwlr_virtual_pointer_v1_button(pointer, now_ms(), button, 1);
         zwlr_virtual_pointer_v1_frame(pointer);
         wl_display_roundtrip(display);
