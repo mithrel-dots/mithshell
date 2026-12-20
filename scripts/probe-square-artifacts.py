@@ -99,10 +99,10 @@ def probe(ctx, destination, expect_clean, no_pill_shadow):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--expect-clean", action="store_true", help="check GPUI scale-1 geometry")
+    parser.add_argument("--expect-clean", action="store_true", help="check scale-1 geometry of the native shells")
     parser.add_argument("--no-pill-shadow", action="store_true", help="disable pill shadow as a control")
     args = parser.parse_args()
     native["GATES"]["squares"] = lambda ctx: probe(ctx, args.destination, args.expect_clean, args.no_pill_shadow)

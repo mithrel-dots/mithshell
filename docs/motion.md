@@ -1,6 +1,6 @@
 # Transition motion contract
 
-> The GTK frontend that parts of this document describe has been removed; it survives on `main` and at `e816bbb`. The profiles in `src/motion.rs` are shared by GPUI.
+> The GTK frontend that parts of this document describe has been removed; it survives at `e816bbb`. The profiles in `src/motion.rs` drive the Rune frontend.
 
 `src/motion.rs` provides clock-independent transition profiles for island,
 launcher, and circle integration. All durations below are milliseconds.

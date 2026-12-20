@@ -16,7 +16,7 @@ hover = runpy.run_path(str(Path(__file__).with_name("check-hover-rollout.py")))
 native = hover["native"]
 output, wait = native["output"], native["wait"]
 parser = argparse.ArgumentParser()
-parser.add_argument("backend", choices=("gpui", "gtk"))
+parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
 parser.add_argument("binary", type=Path)
 parser.add_argument("protocol", type=Path)
 parser.add_argument("dest", type=Path)
@@ -109,7 +109,7 @@ def exercise(ctx):
             assert case["first_view"] == first and case["after"]["view"] == last, case["label"]
             assert not case["island_remounts"], f"{case['label']} retired a painted island layer"
             assert not case["double_headers"], f"{case['label']} painted two headers"
-            if args.backend == "gpui":
+            if args.backend != "gtk":
                 assert case["keyboard_enters"] and case["keyboard_leaves"], case["label"]
 
 

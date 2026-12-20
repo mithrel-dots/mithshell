@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the keyboard/AT-SPI gate against one built mithshell (GTK or GPUI).
+"""Run the keyboard/AT-SPI gate against one built mithshell (any frontend).
 
     python3 scripts/check-native-accessibility.py /absolute/path/to/mithshell
 

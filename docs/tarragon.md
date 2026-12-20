@@ -1,6 +1,6 @@
 # TarraGon frontend
 
-Mithshell includes a native GTK4 frontend for the TarraGon daemon. TarraGon
+Mithshell includes a native launcher for the TarraGon daemon. TarraGon
 owns discovery, querying, ranking, plugin lifecycle, and action execution;
 Mithshell only presents the protocol data. New result-producing plugins do not
 require Mithshell changes.
@@ -159,8 +159,8 @@ current preview.
 
 ### Text and source
 
-Regular UTF-8 text files are shown in a read-only monospace `GtkTextView`
-inside a two-axis `GtkScrolledWindow`. Long files and long lines can therefore
+Regular UTF-8 text files are shown in a read-only monospace view
+that scrolls on both axes. Long files and long lines can therefore
 be scrolled vertically and horizontally without moving the outer island.
 
 Mithshell uses Tree-sitter highlight queries for:
@@ -181,14 +181,14 @@ Mithshell uses Tree-sitter highlight queries for:
 Language detection uses filename, extension, and Python/shell shebangs, with a
 plain-text fallback. Metadata includes language, encoding, file size, filename,
 and line count. Preview input is bounded to 512 KiB and 5,000 lines; larger
-files clearly report truncation. Tree-sitter byte ranges are converted to GTK
-character offsets before tags are applied, including for multibyte UTF-8 text.
+files clearly report truncation. Tree-sitter byte ranges become styled text
+runs, including for multibyte UTF-8 text.
 
 ### Images
 
-PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, and AVIF paths are displayed in a
-contained `GtkPicture`. Image headers provide format and resolution without
-decoding the complete image on GTK's main thread. Metadata also includes file
+PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, and AVIF paths are scaled to fit
+the preview. Image headers provide format and resolution without
+decoding the complete image on the UI thread. Metadata also includes file
 size and filename.
 
 ### Video
@@ -262,7 +262,7 @@ the user's next edit. Selections and reloads are never replayed.
 The worker sends one empty request to `tarragon.ui.open`, subscribes to the
 returned session's `.out` subject and flushes before publishing to `.in`.
 Each query, selection and control is one JSON publish. The worker continues
-receiving and decoding while GTK renders. It sends an empty publish after
+receiving and decoding while the UI renders. It sends an empty publish after
 30 idle seconds and the raw bytes `close` on shutdown. The Unix adapter uses
 one persistent socket, newline-delimited JSON and a best-effort `detach` at
 shutdown.

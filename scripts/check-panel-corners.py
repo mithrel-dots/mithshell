@@ -114,5 +114,5 @@ if __name__ == "__main__":
             yield
 
     native["GATES"]["panel-corners"] = lambda ctx: probe(ctx, args)
-    native["inside"]("gpui", args.binary.resolve(strict=True), "panel-corners",
+    native["inside"]("rune", args.binary.resolve(strict=True), "panel-corners",
                      animations=True, desktop=setup, monitor="DP-1")

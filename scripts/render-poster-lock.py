@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Private client: lock the GPUI daemon in nested Hyprland and save the lock screen as a poster tile.
+"""Private client: lock the daemon in nested Hyprland and save the lock screen as a poster tile.
 
 Run by render-poster.py through run-outside-dismiss-hyprland.py --private-client; it reuses the
 private lock fixture named by MITHSHELL_LOCK_FIXTURE (kept outside the repository: fake login1,

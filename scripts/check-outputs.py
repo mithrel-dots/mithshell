@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-r"""Check native GPUI output discovery before Hyprland IPC is available.
+r"""Check native output discovery before Hyprland IPC is available.
 
     python3 scripts/run-outside-dismiss-hyprland.py --private-client \
-        python3 scripts/check-gpui-outputs.py /absolute/path/to/mithshell
+        python3 scripts/check-outputs.py /absolute/path/to/mithshell
 """
 import json
 import os
@@ -16,7 +16,7 @@ import sys
 
 def main(binary):
     pointer = os.environ["MITHSHELL_PRIVATE_POINTER"]
-    smoke = runpy.run_path(str(Path(__file__).with_name("smoke-gpui-shell.py")))
+    smoke = runpy.run_path(str(Path(__file__).with_name("smoke-shell.py")))
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     # Checks SO_PEERCRED on the nested Wayland and Hyprland control sockets.
     smoke["private_environment"](runtime)

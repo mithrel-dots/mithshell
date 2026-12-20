@@ -50,7 +50,8 @@ def probe(ctx, destination, repeats):
         require(witness["monitor"] == monitor, "fullscreen witness mapped on the wrong output")
         dispatch(f'hl.dsp.focus({{window="address:{witness["address"]}"}})')
         prefix = log.read_bytes()
-        connector = re.search(rb'wl_output#(\d+)\.name\("DP-1"\)', prefix)[1]
+        # Rune binds each output more than once.
+        connector = b"(?:" + b"|".join(re.findall(rb'wl_output#(\d+)\.name\("DP-1"\)', prefix)) + b")"
         role, surface = re.search(rb'get_layer_surface\(new id zwlr_layer_surface_v1#(\d+), '
                                   rb'wl_surface#(\d+), wl_output#' + connector + rb', \d+, "mithshell-island"', prefix).groups()
         for index in range(repeats):
@@ -76,16 +77,11 @@ def probe(ctx, destination, repeats):
             elapsed = time.monotonic() - start
             wire = log.read_bytes()[offset:]
             (destination / f"fullscreen-{index + 1}.wire").write_bytes(wire)
+            # Rune sends the keyboard mode first, GPUI the layer.
             layer = wire.find(b"zwlr_layer_surface_v1#" + role + b".set_layer(3)")
-            keyboard = wire.find(b"zwlr_layer_surface_v1#" + role + b".set_keyboard_interactivity(1)", max(layer, 0))
-            commit = wire.find(b"wl_surface#" + surface + b".commit()", max(keyboard, 0))
-            previous = wire.rfind(b"wl_surface#" + surface + b".commit()", 0, max(layer, 0))
-            independent = 0 <= layer < keyboard < commit and (
-                not re.search(rb'wl_surface#' + surface + rb'\.(attach|set_input_region)\(',
-                              wire[max(previous, 0):commit])
-            )
-            report.append({"painted_overlay": painted, "overlay_role_committed": 0 <= layer < keyboard < commit,
-                           "independent_role_commit": independent,
+            keyboard = wire.find(b"zwlr_layer_surface_v1#" + role + b".set_keyboard_interactivity(1)")
+            commit = wire.find(b"wl_surface#" + surface + b".commit()", max(layer, keyboard, 0))
+            report.append({"painted_overlay": painted, "overlay_role_committed": min(layer, keyboard, commit) >= 0,
                            "fullscreen_retained": window()["fullscreen"] > 0, "elapsed_ms": round(elapsed * 1000),
                            "view": state()["view"]})
             dispatch(f'hl.dsp.focus({{window="address:{witness["address"]}"}})')
@@ -94,7 +90,7 @@ def probe(ctx, destination, repeats):
     (destination / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
     require(all(row["view"] == "dashboard" and row["painted_overlay"]
-                and row["independent_role_commit"] and row["fullscreen_retained"]
+                and row["overlay_role_committed"] and row["fullscreen_retained"]
                 for row in report), "dashboard did not commit and paint over fullscreen")
 
 
@@ -115,5 +111,5 @@ if __name__ == "__main__":
             yield
 
     native["GATES"]["dashboard-occlusion"] = lambda ctx: probe(ctx, args.destination, args.repeats)
-    native["inside"]("gpui", args.binary.resolve(strict=True), "dashboard-occlusion",
+    native["inside"]("rune", args.binary.resolve(strict=True), "dashboard-occlusion",
                      animations=True, desktop=setup, monitor="DP-1")

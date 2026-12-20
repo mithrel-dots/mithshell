@@ -87,7 +87,7 @@ def build(stage):
     roots.mkdir(exist_ok=True)
     if not (roots / "ca.der").is_file():
         shutil.copyfile(certificate, roots / "ca.der")
-    for name in ("src", "vendor", "config", "protocols"):
+    for name in ("src", "config", "protocols"):
         link = stage / name
         if not link.is_symlink():
             link.symlink_to(ROOT / name, target_is_directory=True)

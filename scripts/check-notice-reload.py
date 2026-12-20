@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check notification reload and the original retained dashboard action on a private seat.
 
-    python3 -B scripts/check-notice-reload.py --gtk "$GTK_BIN" --gpui "$GPUI_BIN"
+    python3 -B scripts/check-notice-reload.py --gtk "$GTK_BIN" --rune "$RUNE_BIN"
 
 Uses check-native-parity.py's private compositor, sandbox and activation-free bus.
 Also requires dbus-python, PyGObject and tesseract (English). No captures are saved.
@@ -66,7 +66,7 @@ def dashboard_word(ctx, word):
     if not layer:
         return None
     painted = layer
-    if ctx.backend == "gpui":
+    if ctx.backend != "gtk":
         view = ctx.status()["windows"][ctx.monitor]
         painted = dict(layer, h=view["height"], y=layer["y"] + view["y"])
     if painted["h"] <= 150:

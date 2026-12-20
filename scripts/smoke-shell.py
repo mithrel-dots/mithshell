@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-r"""Native GPUI smoke test. From the repository root, with an already-built port:
+r"""Native smoke test. From the repository root, with an already-built shell:
 
     python3 scripts/run-outside-dismiss-hyprland.py --private-client \
-        python3 scripts/smoke-gpui-shell.py /absolute/path/to/mithshell
+        python3 scripts/smoke-shell.py /absolute/path/to/mithshell
 
 Pass --offline-commands before the binary to run the same isolation, reload and
-theme transaction checks on either GTK or GPUI, with global services disabled.
+theme transaction checks on any frontend, with global services disabled.
 Append --tray to exercise native StatusNotifier controls and DBusMenu with a
 private fixture (also requires Python GObject introspection for Gio).
 
@@ -93,10 +93,9 @@ def daemon_sandbox(runtime, binary, *, private_tmp=False):
     socket_name = Path(os.environ["MITHSHELL_SOCKET"]).name
     sandbox.extend(["--bind", str(runtime), str(runtime), "--bind", str(runtime), "/fixture",
                     "--ro-bind", binary, "/mithshell", "--setenv", "MITHSHELL_SOCKET", f"/fixture/{socket_name}",
-                    "--setenv", "PATH", "/no-helpers"])
-    # The shell resolves CSS font families with these two.
-    for tool in ("fc-list", "fc-match"):
-        sandbox.extend(["--symlink", f"/usr/bin/{tool}", f"/no-helpers/{tool}"])
+                    "--setenv", "PATH", "/helpers"])
+    for tool in ("fc-list", "fc-match"):  # the Rune shell lists installed fonts with these
+        sandbox.extend(["--ro-bind", f"/usr/bin/{tool}", f"/helpers/{tool}"])
     for node in Path("/dev").glob("nvidia*"):
         sandbox.extend(["--dev-bind", str(node), str(node)])
     for name in ("backlight", "power_supply", "hwmon", "thermal", "net"):
@@ -419,11 +418,11 @@ def exercise(binary, config, monitor, desktop, server, process):
     def view(name, target=connector):
         wait(f"{target} {name} view", lambda: status()["windows"].get(target, {}).get("view") == name)
 
-    wait("mapped GPUI island", lambda: connector in mapped(ISLAND), seconds=25, process=process)
+    wait("mapped island", lambda: connector in mapped(ISLAND), seconds=25, process=process)
     data = status()
     # The secure private PAM/login1 runner owns all lock transactions.
-    if data["backend"] != "gpui" or data["lock_supported"] is not True:
-        raise AssertionError("expected native GPUI session-lock support")
+    if data["backend"] not in ("rune", "gpui") or data["lock_supported"] is not True:
+        raise AssertionError("expected native session-lock support")
     if data["lock"] is not None or data["lock_blocked"] is not False:
         raise AssertionError("expected an initially unheld session lock")
     view("compact")
@@ -472,10 +471,10 @@ def exercise(binary, config, monitor, desktop, server, process):
     output(binary, "reload")
     output("gdbus", "wait", "--session", "--timeout=5", watcher)
     assert owner(bus) == notice_owner, "reloading replaced the notification service"
-    output(*call, "GPUI smoke", "Private fixture", "[]", "{}", "2500")
+    output(*call, "Shell smoke", "Private fixture", "[]", "{}", "2500")
     wait("mapped notification", lambda: connector in mapped(TOAST))
     wait("notification popup expiry", lambda: not mapped(TOAST))
-    if not any(n["summary"] == "GPUI smoke" for n in status()["notifications"]):
+    if not any(n["summary"] == "Shell smoke" for n in status()["notifications"]):
         raise AssertionError("expired popup missing from history")
 
     configure(config, HOTPLUG)
@@ -561,7 +560,7 @@ def main(*, animations=False):
                 if offline:
                     offline_commands(binary, config, monitor["name"], server, proc)
                 elif tray:
-                    from gpui_tray_fixture import exercise_tray
+                    from tray_fixture import exercise_tray
                     def reload_tray(enabled):
                         configure(config, monitor["name"], tray=enabled, position="pill")
                         output(binary, "reload")
@@ -585,7 +584,7 @@ def main(*, animations=False):
 
 if __name__ == "__main__":
     def timeout(_signal, _frame):
-        raise TimeoutError("GPUI smoke exceeded the 75-second private-client budget")
+        raise TimeoutError("Shell smoke exceeded the 75-second private-client budget")
 
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(75)  # Unwind the fixture before the harness's hard 90-second kill.

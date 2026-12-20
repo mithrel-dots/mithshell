@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Real colors.css on the GTK or GPUI binary, in the existing private sandbox:
+"""Real colors.css on any frontend, in the existing private sandbox:
 
     python3 scripts/run-outside-dismiss-hyprland.py --private-client \
         python3 scripts/check-css-contract.py gtk /absolute/path/to/mithshell
 
-Use gpui for the candidate. JSON reports each observation even on a mismatch.
+Use rune for the candidate. JSON reports each observation even on a mismatch.
 """
 import argparse
 import json
@@ -179,7 +179,7 @@ def exercise(ctx):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     suite["GATES"]["css"] = exercise

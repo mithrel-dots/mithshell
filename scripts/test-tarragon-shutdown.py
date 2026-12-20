@@ -2,7 +2,7 @@
 r"""Run each case against a fresh compositor, from the repository root:
 
     python3 scripts/run-outside-dismiss-hyprland.py --private-client \
-        python3 -B scripts/test-gpui-tarragon-shutdown.py resume /absolute/path/to/mithshell
+        python3 -B scripts/test-tarragon-shutdown.py resume /absolute/path/to/mithshell
 
 Repeat with `stall` and `isolated` (--no-global-services) instead of `resume`.
 Uses the native smoke fixture's socket checks, sandbox, private bus and daemon.
@@ -19,11 +19,11 @@ import sys
 import time
 from unittest.mock import patch
 
-smoke = importlib.import_module("smoke-gpui-shell")
+smoke = importlib.import_module("smoke-shell")
 
 
 def stop_compositor(compositor):
-    # Only the harness compositor is stopped. The daemon takes GPUI's
+    # Only the harness compositor is stopped. The daemon takes its
     # normal Wayland-disconnect → event-loop return → shutdown path.
     signal.pidfd_send_signal(compositor, signal.SIGTERM)
     assert select.select([compositor], [], [], 3)[0], "private compositor did not exit"
@@ -33,7 +33,7 @@ def isolated(compositor, binary, config, connector, server, process):
     smoke.wait("private IPC socket", lambda: Path(os.environ["MITHSHELL_SOCKET"]).is_socket(),
                process=process)
     state = json.loads(smoke.output(binary, "status", "--json"))["data"]
-    assert state["backend"] == "gpui" and not state["tarragon"]["connected"]
+    assert state["backend"] in ("rune", "gpui") and not state["tarragon"]["connected"]
     stop_compositor(compositor)
     assert process.wait(timeout=3) == 1, "Wayland disconnect must surface as a daemon error"
     assert not select.select([server], [], [], 0)[0], "disabled listener contacted TarraGon"
@@ -72,7 +72,7 @@ def exercise(case, compositor, binary, config, monitor, desktop, server, process
         started = time.monotonic()
         stop_compositor(compositor)
         if case == "resume":
-            time.sleep(.65)  # longer than GPUI's 200 ms quit-observer allowance
+            time.sleep(.65)  # longer than the shell's 200 ms quit-observer allowance
             assert process.poll() is None, "daemon exited before the peer resumed reading"
             assert json.loads(incoming.readline()) == {"type": "end", "query_id": query_id}
             assert json.loads(incoming.readline()) == {"type": "detach", "client_id": "mithshell"}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check theme image errors over real CLI/daemon IPC. Each file/mode gets a fresh private daemon.
 
-    python3 -B scripts/check-wallpaper.py --gtk "$GTK_BIN" --gpui "$GPUI_BIN"
+    python3 -B scripts/check-wallpaper.py --gtk "$GTK_BIN" --rune "$RUNE_BIN"
 
 Uses the check-native-parity.py sandbox and Python 3.11+. Use e.g. --gate transient-truncated
 to run one case. A complete 8193x1 PNG crosses the 8192-pixel limit using only one scanline.

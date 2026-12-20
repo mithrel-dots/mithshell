@@ -16,7 +16,7 @@ from gi.repository import GLib
 import numpy as np
 from PIL import Image
 
-from gpui_tray_fixture import MENU_COLOR, Peer, WATCHER
+from tray_fixture import MENU_COLOR, Peer, WATCHER
 
 HERE = Path(__file__).resolve().parent
 hover = runpy.run_path(str(HERE / "check-hover-rollout.py"))
@@ -178,7 +178,7 @@ def probe(ctx, args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("protocol", type=Path)
     parser.add_argument("config", type=Path)

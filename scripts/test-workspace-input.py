@@ -22,7 +22,7 @@ import time
 from PIL import ImageChops, ImageFilter
 
 
-smoke = runpy.run_path(str(Path(__file__).with_name("smoke-gpui-shell.py")))
+smoke = runpy.run_path(str(Path(__file__).with_name("smoke-shell.py")))
 output, wait, capture = smoke["output"], smoke["wait"], smoke["capture"]
 TARGET = "TAP-2"
 WORKSPACE = 82
@@ -197,7 +197,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--prime-osd", action="store_true",
                         help="diagnostic only: show and expire a brightness OSD first")
-    parser.add_argument("binary", help="absolute path to the GTK or GPUI executable")
+    parser.add_argument("binary", help="absolute path to the mithshell executable")
     args = parser.parse_args()
     if not __debug__:
         sys.exit("run without Python optimization: the workspace gate requires assertions")

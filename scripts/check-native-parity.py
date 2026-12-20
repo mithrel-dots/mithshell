@@ -2,9 +2,9 @@
 r"""Check native shell behavior, using a fresh private compositor per gate.
 
     python3 scripts/check-native-parity.py --gtk /absolute/path/to/mithshell
-    python3 scripts/check-native-parity.py --gpui /absolute/path/to/mithshell
+    python3 scripts/check-native-parity.py --rune /absolute/path/to/mithshell
 
-Both flags may be supplied. Requires the private Weston/Hyprland harness,
+--gtk, --gpui and --rune can be combined. Requires the private Weston/Hyprland harness,
 bubblewrap, grim, wtype, gdbus and Python with Pillow, NumPy, dbus-python and PyGObject.
 Use --gate anime --gate media for the two artwork contracts, or --gate outputs
 for automatic named-output hotplug. By default all three run independently and
@@ -31,7 +31,7 @@ from PIL import Image
 from native_parity import art
 
 HERE = Path(__file__).resolve()
-smoke = runpy.run_path(str(HERE.with_name("smoke-gpui-shell.py")))
+smoke = runpy.run_path(str(HERE.with_name("smoke-shell.py")))
 output, wait, mapped_layers = smoke["output"], smoke["wait"], smoke["mapped_layers"]
 QUERY = "@anime search Cowboy Bebop"
 MPRIS_NAME = "org.mpris.MediaPlayer2.turntable"
@@ -262,15 +262,15 @@ def media(ctx, artwork=None):
             if slot["module"] != "media" or slot.get("mode") != ("hoverexpanded" if expanded else "compact"):
                 return None
             rect = slot.get("frame")
-            namespace = f"mithshell-circle-{side}" if ctx.backend == "gpui" else ctx.island
+            namespace = f"mithshell-circle-{side}" if ctx.backend != "gtk" else ctx.island
             layers = dict(mapped_layers(namespace))
             host = layers.get(ctx.monitor)
             if rect is None or host is None:
                 return None
-            if ctx.backend == "gpui" and side == "left" and mapped_layers("mithshell-circle-right"):
+            if ctx.backend != "gtk" and side == "left" and mapped_layers("mithshell-circle-right"):
                 return None
             x, y, w, h = (round(rect[key]) for key in ("x", "y", "width", "height"))
-            # GTK slots are window-relative; GPUI slots are output-relative.
+            # GTK slots are window-relative; native slots are output-relative.
             # Use the actual frame so adjoining shadows cannot merge the pill
             # and circle into one candidate. Geometry alone proves no paint.
             if ctx.backend == "gtk":
@@ -419,9 +419,9 @@ def inside(backend, binary, gate, *, artwork=None, animations=False, desktop=Non
         configure(ctx.config, ctx.monitor, 0 if gate == "media" else 1)
         sandbox = smoke["daemon_sandbox"](runtime, binary, private_tmp=True)
         # GdkPixbuf/glycin launches a child sandbox to decode file previews.
-        cmd = [*sandbox, "--ro-bind", shutil.which("bwrap"), "/helpers/bwrap", "--setenv", "PATH", "/helpers",
-               "--unshare-pid", "--unshare-uts", "--hostname", "studio", "--", "/mithshell", "daemon", "--config",
-                ctx.config, "--test-battery", "51"]
+        cmd = [*sandbox, "--ro-bind", shutil.which("bwrap"), "/helpers/bwrap", "--unshare-pid",
+               "--unshare-uts", "--hostname", "studio", "--", "/mithshell", "daemon", "--config",
+               ctx.config, "--test-battery", "51"]
         if not animations:
             cmd.append("--no-animations")
         with (desktop() if desktop else nullcontext()), (runtime / "shell.log").open("w") as log, \
@@ -440,13 +440,13 @@ def inside(backend, binary, gate, *, artwork=None, animations=False, desktop=Non
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for backend in ("gtk", "gpui"):
+    for backend in ("gtk", "gpui", "rune"):
         parser.add_argument("--" + backend, type=Path, help="built binary to check")
     parser.add_argument("--gate", choices=GATES, action="append", help="run only these gates (repeatable)")
     args = parser.parse_args()
-    binaries = {k: v.resolve() for k, v in (("gtk", args.gtk), ("gpui", args.gpui)) if v}
+    binaries = {k: v.resolve() for k in ("gtk", "gpui", "rune") if (v := getattr(args, k))}
     if not binaries or not all(v.is_file() and os.access(v, os.X_OK) for v in binaries.values()):
-        parser.error("supply --gtk and/or --gpui with executable paths")
+        parser.error("supply --rune, --gpui or --gtk with executable paths")
     keep = ("PATH", "TMPDIR", "MITHSHELL_TEST_WESTON", "MITHSHELL_TEST_NESTED_COMPAT",
             "LD_LIBRARY_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "LIBGL_ALWAYS_SOFTWARE")
     env = {k: os.environ[k] for k in keep if k in os.environ}

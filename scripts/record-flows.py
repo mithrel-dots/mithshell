@@ -14,7 +14,7 @@ Next to VIDEO.mp4 this writes VIDEO/ with, per scene, the clip, a contact sheet,
 and SCENE.json (captions, pacing measured from compositor presentation times, errors).
 
 Everything on screen is invented: tracks, notifications, files, weather, sensors and accounts.
-Needs what the harness and smoke-gpui-shell.py need, plus ffmpeg with h264_nvenc and drawtext,
+Needs what the harness and smoke-shell.py need, plus ffmpeg with h264_nvenc and drawtext,
 awww, wayland-protocols, GTK 4 for Python, NumPy, Pillow, dbus-python and python-cryptography.
 """
 import argparse
@@ -487,7 +487,7 @@ class TrayItem:
 
     def __init__(self, stage, title, icon, menu=None):
         from gi.repository import Gio
-        import gpui_tray_fixture as sni
+        import tray_fixture as sni
         V = sni.V
         self.clicked = []
         self.rows = {}
@@ -693,7 +693,7 @@ class Stage:
         (pam / "recording").write_text(f"auth [success=1 default=ignore] pam_exec.so expose_authtok quiet {checker}\n"
                                        "auth requisite pam_deny.so\nauth required pam_permit.so\n"
                                        "account required pam_permit.so\n")
-        smoke_sandbox = runpy.run_path(str(HERE / "smoke-gpui-shell.py"))["daemon_sandbox"]
+        smoke_sandbox = runpy.run_path(str(HERE / "smoke-shell.py"))["daemon_sandbox"]
         command = [*smoke_sandbox(self.runtime, self.binary, private_tmp=True), *self.machine.sandbox(),
                    "--ro-bind", str(pam), "/etc/pam.d", "--dir", HOME, "--bind", str(self.runtime / "home"), HOME,
                    "--setenv", "PATH", "/fixture/test-audio/bin", "--setenv", "HOME", str(self.runtime),
@@ -1474,7 +1474,7 @@ def check_pacing_inside(work):
     import numpy as np
     stage = Stage.__new__(Stage)  # just the recorder: no shell and no fixtures
     stage.name, stage.work, stage.runtime, stage.daemon = "pacing", work, Path(os.environ["XDG_RUNTIME_DIR"]), None
-    smoke = runpy.run_path(str(HERE / "smoke-gpui-shell.py"))
+    smoke = runpy.run_path(str(HERE / "smoke-shell.py"))
     smoke["private_environment"](stage.runtime)
     os.environ["RECORD_FLOWS_TOOLS"] = str(work)
     stage.run, stage._wait, stage.report = smoke["output"], smoke["wait"], {}

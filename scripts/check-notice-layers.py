@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check pill layer lifetime, native pointer delivery and the expired pill's history action.
 
-    python3 -B scripts/check-notice-layers.py --gtk "$GTK_BIN" --gpui "$GPUI_BIN"
+    python3 -B scripts/check-notice-layers.py --gtk "$GTK_BIN" --rune "$RUNE_BIN"
 
 Uses the private compositor and bus from check-native-parity.py. Requires wev and tesseract.
 """

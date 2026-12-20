@@ -256,7 +256,7 @@ if __name__ == "__main__":
             yield
 
     native["GATES"]["icon-centering"] = lambda ctx: probe(ctx, args.scale, args.destination)
-    offsets = native["inside"]("gpui", args.binary.resolve(strict=True), "icon-centering",
+    offsets = native["inside"]("rune", args.binary.resolve(strict=True), "icon-centering",
                                desktop=setup, monitor="DP-1")
     (args.destination / "offsets.json").write_text(json.dumps(offsets, indent=2) + "\n")
     print(json.dumps(offsets), flush=True)

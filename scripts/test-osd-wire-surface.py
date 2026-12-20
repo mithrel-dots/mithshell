@@ -4,7 +4,7 @@ import runpy
 import unittest
 
 
-gate = runpy.run_path(str(Path(__file__).with_name("check-gpui-osd-frames.py")))
+gate = runpy.run_path(str(Path(__file__).with_name("check-osd-frames.py")))
 count, UPDATES = gate["frame_counts"], gate["UPDATES"]
 NAMESPACE = "mithshell-island"
 

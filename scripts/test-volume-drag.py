@@ -17,7 +17,7 @@ import time
 from PIL import ImageChops
 
 
-smoke = runpy.run_path(str(Path(__file__).with_name("smoke-gpui-shell.py")))
+smoke = runpy.run_path(str(Path(__file__).with_name("smoke-shell.py")))
 output, wait = smoke["output"], smoke["wait"]
 SINK = "@DEFAULT_AUDIO_SINK@"
 DEBOUNCE_NS = 70_000_000

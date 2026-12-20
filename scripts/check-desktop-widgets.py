@@ -111,7 +111,7 @@ def check_tasks(frame, baseline, rect, primary):
 
 
 def main(args):
-    smoke = runpy.run_path(str(Path(__file__).with_name("smoke-gpui-shell.py")))
+    smoke = runpy.run_path(str(Path(__file__).with_name("smoke-shell.py")))
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     smoke["private_environment"](runtime)
     output, wait = smoke["output"], smoke["wait"]

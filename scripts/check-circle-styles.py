@@ -177,7 +177,7 @@ def check(ctx, painted, track, events, open_transport):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("--border-transition", action="store_true")
     parser.add_argument("--no-animations", action="store_true")
@@ -199,14 +199,14 @@ def main():
 
         if args.motion_preference == "portal":
             os.environ["GDK_DEBUG"] = "portals"
-            portal = runpy.run_path(str(Path(__file__).with_name("test-gpui-theme.py")))["theme_portal"]
+            portal = runpy.run_path(str(Path(__file__).with_name("test-theme.py")))["theme_portal"]
             with portal(enable_animations=False) as update:
                 def change(enabled):
                     update("org.gnome.desktop.interface", "enable-animations", enabled)
 
                 cases.extend([("enabled", lambda: change(True)), ("reduced_live", lambda: change(False)),
                               ("restored", lambda: change(True))])
-                if args.backend == "gpui":
+                if args.backend != "gtk":
                     cases.extend([("pinned", disable_animations), ("unpinned", settings.unlink)])
                 yield
         else:

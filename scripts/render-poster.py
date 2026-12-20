@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Render the GPUI shell's states headlessly and compose a poster.
+"""Render the shell's states headlessly and compose a poster.
 
   python3 scripts/render-poster.py BINARY OUTDIR [--user-config TOML] [--compose-only]
 
 Outside a compositor this launches one private Weston -> nested Hyprland session per
 config via run-outside-dismiss-hyprland.py (set MITHSHELL_TEST_WESTON and
 MITHSHELL_TEST_NESTED_COMPAT=1; wrap the whole command in your own flock/taskset),
-then composes OUTDIR/gpui-poster.png from OUTDIR/tiles/*.png. It reuses the
+then composes OUTDIR/poster.png from OUTDIR/tiles/*.png. It reuses the
 check-native-parity fixture (private bus, sandboxed daemon, fake battery), the
 launcher-preview fake search backend, the tray fixture and the MPRIS player.
 """
@@ -119,7 +119,7 @@ def render(ctx, out, cfg):
     if cfg == "user":
         from gi.repository import GLib
         sys.path.insert(0, str(HERE))
-        from gpui_tray_fixture import Peer
+        from tray_fixture import Peer
         icon = ctx.runtime / "tray-menu.png"
         Image.new("RGB", (32, 32), (31, 216, 142)).save(icon)
         loop = GLib.MainLoop()
@@ -265,7 +265,7 @@ def inner():
 
     native["smoke"]["daemon_sandbox"] = sandbox
     native["GATES"]["poster"] = lambda ctx: render(ctx, out, cfg)
-    native["inside"]("gpui", binary, "poster", animations=False, desktop=setup, monitor="DP-1")
+    native["inside"]("rune", binary, "poster", animations=False, desktop=setup, monitor="DP-1")
 
 
 # --------------------------------------------------------------------- compose
@@ -309,7 +309,7 @@ def compose(out):
     poster = Image.fromarray(bg.astype(np.uint8))
     d = ImageDraw.Draw(poster)
     d.text((M, 100), "mithshell", font=font(150, True), fill=(245, 245, 255))
-    d.text((M, 270), "GPUI frontend, headless renders of every shell state", font=font(44), fill=(200, 210, 235))
+    d.text((M, 270), "Rune frontend, headless renders of every shell state", font=font(44), fill=(200, 210, 235))
     for card, (x, y) in zip(cards, place):
         shadow = Image.new("RGBA", (cw + 120, card.height + 120), (0, 0, 0, 0))
         ImageDraw.Draw(shadow).rounded_rectangle((60, 70, cw + 60, card.height + 70), 28, fill=(0, 0, 0, 110))
@@ -317,7 +317,7 @@ def compose(out):
         mask = Image.new("L", card.size, 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, card.width - 1, card.height - 1), 28, fill=255)
         poster.paste(card, (x, y), mask)
-    poster.save(out / "gpui-poster.png")
+    poster.save(out / "poster.png")
     print("poster", poster.size, len(cards), "tiles")
 
 

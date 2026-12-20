@@ -128,7 +128,7 @@ def exercise(ctx):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     suite["GATES"]["css-dynamic"] = exercise

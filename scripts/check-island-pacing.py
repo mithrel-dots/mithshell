@@ -140,7 +140,7 @@ def probe(ctx, args):
             tail = file.read().decode(errors="replace")
         (args.destination / f"{label}.wire").write_text(tail)
         timing = wire(prefix + "\n-- END OF BASELINE --\n" + tail,
-                      "mithshell-circle-right" if circle_left is not None and args.backend == "gpui" else ctx.island,
+                      "mithshell-circle-right" if circle_left is not None and args.backend != "gtk" else ctx.island,
                       nominal)
         report["steps"][label] = {**timing, "visual": intervals(frames, nominal), "paint": intervals(pixels, nominal),
                                   "input_ns": input_at,
@@ -161,7 +161,7 @@ def probe(ctx, args):
     time.sleep(.65)
     record("idle", lambda: None)
     idle = report["steps"]["idle"]
-    if args.backend == "gpui" and not state()["battery_wave_visible"] and not idle["paint"]["count"]:
+    if args.backend != "gtk" and not state()["battery_wave_visible"] and not idle["paint"]["count"]:
         require(idle["requests"]["count"] == 0,
                 "settled compact island requested frames without a battery wave")
     y = state()["y"] + round(16 * state()["scale"])
@@ -207,13 +207,13 @@ def probe(ctx, args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("protocol", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--hz", type=int, choices=(60, 120), required=True)
-    parser.add_argument("--frame-cpu", action="store_true")
+    parser.add_argument("--frame-cpu", action="store_true", help="GPUI builds only")
     parser.add_argument("--second-hover", action="store_true", help="repeat the hover to separate cold from warm cost")
     parser.add_argument("--check", action="store_true", help="require median cadence near the output refresh")
     args = parser.parse_args()

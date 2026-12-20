@@ -76,4 +76,4 @@ if __name__ == "__main__":
             yield
 
     native["GATES"]["launcher-hover"] = lambda ctx: probe(ctx, args)
-    native["inside"]("gpui", args.binary.resolve(), "launcher-hover", animations=True, desktop=setup, monitor=DP)
+    native["inside"]("rune", args.binary.resolve(), "launcher-hover", animations=True, desktop=setup, monitor=DP)

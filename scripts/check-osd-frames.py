@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Check frozen GTK and GPUI binaries on the benchmark's private, single output.
+"""Check shell binaries on the benchmark's private, single output.
 
-    python3 scripts/check-gpui-osd-frames.py --gtk /path/to/gtk --gpui /path/to/gpui
+    python3 scripts/check-osd-frames.py --rune /path/to/rune [--gpui /path/to/gpui] [--gtk /path/to/gtk]
 
 Repeat with --osd-only to omit the dashboard before priming. Each backend gets
 two fresh compositors: ordinary rendering with grim, then WAYLAND_DEBUG without
@@ -191,7 +191,7 @@ def private_run(benchmark, binary, backend, probe, sequence):
         raise RuntimeError("requires the private-client harness and its activation-free session bus")
     ctl, compositor_pid, monitor = b["private_compositor"](runtime)  # verifies both sockets with SO_PEERCRED
     output = monitor["name"]
-    namespace = {"gtk": "mithshell", "gpui": b["ISLAND"]}[backend]
+    namespace = "mithshell" if backend == "gtk" else b["ISLAND"]
     config = runtime / "osd.toml"
     config.write_text(b["CONFIG"])
     path = runtime / "daemon.sock"
@@ -275,8 +275,8 @@ def private_run(benchmark, binary, backend, probe, sequence):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--gtk", required=True, type=Path)
-    parser.add_argument("--gpui", required=True, type=Path)
+    for backend in ("gtk", "gpui", "rune"):
+        parser.add_argument("--" + backend, type=Path)
     parser.add_argument("--benchmark", type=Path, default=HERE.with_name("benchmark-frontends.py"))
     parser.add_argument("--osd-only", action="store_true", help="prime from compact without ever opening dashboard")
     args = parser.parse_args()
@@ -288,7 +288,9 @@ def main():
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(HOME=env.get("TMPDIR", "/tmp"), LC_ALL="C.UTF-8")
     sequence = "osd-only" if args.osd_only else "dashboard"
-    binaries = {"gtk": args.gtk.resolve(), "gpui": args.gpui.resolve()}
+    binaries = {k: v.resolve() for k in ("gtk", "gpui", "rune") if (v := getattr(args, k))}
+    if not binaries:
+        parser.error("supply --rune, --gpui or --gtk with executable paths")
     for binary in binaries.values():
         if not binary.is_file() or not os.access(binary, os.X_OK):
             parser.error(f"not an executable: {binary}")

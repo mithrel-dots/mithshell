@@ -4,7 +4,7 @@
     python3 scripts/run-outside-dismiss-hyprland.py --private-client \
         python3 scripts/check-pill-transition.py gtk /path/to/mithshell
 
-Use gpui for the candidate. Native geometry motion is disabled in both cases.
+Use rune for the candidate. Native geometry motion is disabled in both cases.
 """
 import argparse
 import json
@@ -109,7 +109,7 @@ def exercise(ctx):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     suite["GATES"]["pill-transition"] = exercise

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Run real launcher EditableText calls on an isolated Wayland seat and AT-SPI bus.
 
-    python3 scripts/check-native-editable-text.py /path/to/frozen-gtk /path/to/gpui
-    python3 scripts/check-native-editable-text.py --gtk-only target/release/mithshell
+    python3 scripts/check-native-editable-text.py rune /path/to/mithshell [gtk /path/to/frozen-gtk]
 
 Requires the native accessibility gate's dependencies plus wl-copy/wl-paste.
 Each binary gets a fresh private session per presentation. No network is used.
@@ -74,14 +73,14 @@ def exercise(native, backend, mode, tree, wire, monitor, daemon, _ime):
         def changed(expected, offset):
             wire.expect("query", text=expected)
             value(expected)
-            if backend == "gpui":
+            if backend != "gtk":
                 assert text("GetNSelections") == 0 and caret() == offset
 
         sample, selected = "A🙂e\u0301Z", "🙂e\u0301"
         assert edit("SetTextContents", "s", sample)
         wire.expect("query", text=sample)
         value(sample)
-        if backend == "gpui":
+        if backend != "gtk":
             # No press has reached this surface yet. A cut cannot delete
             # anything if it cannot submit the clipboard offer.
             assert not edit("CutText", "ii", 1, 4)
@@ -97,7 +96,7 @@ def exercise(native, backend, mode, tree, wire, monitor, daemon, _ime):
         clipboard(selected)
         value(sample)
         no_query()
-        if backend == "gpui":
+        if backend != "gtk":
             assert tuple(text("GetSelection", "i", 0)) == (1, 4)
 
         # Ranges are explicit; the prior selection is not substituted.
@@ -121,12 +120,12 @@ def exercise(native, backend, mode, tree, wire, monitor, daemon, _ime):
         changed("A🙂oZ", 3)
         assert edit("InsertText", "isi", 2, "!", 1)
         changed("A🙂!oZ", 3)
-        # The frozen GTK inserts both scalars for ("éΩ", 2). GPUI follows
+        # The frozen GTK inserts both scalars for ("éΩ", 2). GPUI and Rune follow
         # libatspi's documented byte length, separate from the scalar position.
-        assert edit("InsertText", "isi", 2, "éΩ" if backend == "gpui" else "é", 2)
+        assert edit("InsertText", "isi", 2, "éΩ" if backend != "gtk" else "é", 2)
         current = "A🙂é!oZ"
         changed(current, 3)
-        if backend == "gpui":
+        if backend != "gtk":
             assert not edit("InsertText", "isi", -1, "!", 1)
             assert not edit("InsertText", "isi", 1, "éΩ", 1)
             assert not edit("InsertText", "isi", 1, "!", -2)
@@ -148,11 +147,11 @@ def exercise(native, backend, mode, tree, wire, monitor, daemon, _ime):
         wait("non-text offer reaches the private clipboard", lambda:
              "application/octet-stream" in output("wl-paste", "--list-types"), 3)
         pasted = edit("PasteText", "i", 1)
-        if backend == "gpui":
+        if backend != "gtk":
             assert not pasted and caret() == 3
         value(current)
         no_query()
-        if backend == "gpui":
+        if backend != "gtk":
             set_clipboard(b"valid prefix \xff")
             wait("invalid UTF-8 offer reaches the private clipboard", lambda:
                  "text/plain;charset=utf-8" in output("wl-paste", "--list-types"), 3)
@@ -181,11 +180,9 @@ if __name__ == "__main__":
         harness = runpy.run_path(str(HERE.with_name("check-native-accessibility.py")))
         if len(sys.argv) == 5 and sys.argv[1] == "--nested":
             harness["nested"](sys.argv[2], HERE, sys.argv[3:])
-        if len(sys.argv) != 3:
+        if len(sys.argv) < 3 or len(sys.argv) % 2 == 0:
             sys.exit(__doc__)
-        backends = (("gtk", sys.argv[2]),) if sys.argv[1] == "--gtk-only" else zip(
-            ("gtk", "gpui"), sys.argv[1:])
-        for backend, binary in backends:
+        for backend, binary in zip(sys.argv[1::2], sys.argv[2::2]):
             for mode in ("independent", "integrated"):
                 if result := harness["run_private"](HERE, binary, backend, mode):
                     sys.exit(result)

@@ -1,6 +1,6 @@
 # mithshell
 
-`mithshell` is a small native GPUI layer-shell surface for Hyprland. It rests as a
+`mithshell` is a small native layer-shell surface for Hyprland. It rests as a
 top-center workspace pill and expands into a focused dashboard with system
 controls. It includes workspaces, active window and media state, automatic
 volume OSD feedback, brightness and battery state, desktop notifications,
@@ -9,17 +9,22 @@ Material You colors, and a local IPC command line.
 The visual structure takes inspiration from the projects under `reference/`,
 while the implementation uses native Rust services rather than Quickshell.
 
-GPUI is the only frontend. The earlier GTK4 frontend lives on `main` (and at
-commit `e816bbb`) as a frozen reference. See [the GPUI port](docs/gpui-port.md)
-for the comparison and what is not ported.
+The frontend is written with [Rune](https://github.com/anomalyco/rune), a
+GPU-rendered Rust UI framework. Two earlier ones remain in the history: GPUI up
+to commit `ec55f8d` ([notes](docs/gpui-port.md)) and GTK4 up to `e816bbb`.
 
 ## Requirements
 
 On Arch Linux:
 
 ```sh
-sudo pacman -S pipewire pipewire-pulse wireplumber libpulse cava
+sudo pacman -S wayland libxkbcommon mesa fontconfig gdk-pixbuf2 pam \
+  pipewire pipewire-pulse wireplumber libpulse cava
 ```
+
+Mithshell renders with Vulkan, so also install the driver for your GPU
+(`vulkan-radeon`, `vulkan-intel` or `nvidia-utils`). It finds installed fonts
+with fontconfig's `fc-list` and `fc-match`.
 
 `wpctl` from WirePlumber provides volume reads and writes. Mithshell listens to
 `pactl subscribe` for immediate default-sink volume and mute changes, including
@@ -73,7 +78,11 @@ and offscreen benchmarks.
 
 ## Build
 
-The native overview needs GBM development files (provided by Mesa on Arch).
+Building needs Git, a C compiler (`base-devel` on Arch), and `rustup`, which
+installs the Rust version pinned in `rust-toolchain.toml` by itself. The first
+build downloads Rune from GitHub at the revision pinned in `Cargo.toml`. On
+distributions with separate development packages, install those of GBM, GLib,
+gdk-pixbuf and PAM.
 
 ```sh
 cargo build --release
@@ -588,7 +597,7 @@ They remain subject to the host's logind and Polkit policy; a rejected request
 is reported on the card instead of opening an authentication dialog behind the
 compositor-enforced lock.
 
-**Recovery.** GPUI deliberately refuses same-UID IPC `unlock`: use PAM at the
+**Recovery.** Mithshell deliberately refuses same-UID IPC `unlock`: use PAM at the
 lock screen or system-authorized login1 recovery for the same verified
 session. While a lock is pending or releasing, shell controls remain blocked.
 
@@ -599,7 +608,7 @@ screen; the new process cannot release the previous lock or authorize an unlock.
 
 ### Theming
 
-Mithshell's stylesheet (`src/gpui_shell/style.css`) references 15 `@ms_*` role colors
+Mithshell's stylesheet (`src/rune_shell/style.css`) references 15 `@ms_*` role colors
 (`ms_primary`, `ms_on_surface`, `ms_outline`, ...). Where those colors come
 from is controlled by `theme.engine`, and can always be overridden with a
 `colors.css` file.
@@ -663,7 +672,7 @@ Place a `colors.css` file next to `config.toml` (e.g.
 `$XDG_CONFIG_HOME/mithshell/colors.css`) and mithshell loads it as an
 additional stylesheet at a higher priority than the engine palette. It
 can override `@ms_*` colors or selectors in the built-in stylesheet, using
-a [documented subset of widget styles and selectors](docs/gpui-port.md#native-theme-support);
+a [documented subset of widget styles and selectors](docs/theme.md);
 there is no GTK CSS engine. See
 [`config/colors.example.css`](config/colors.example.css) for the full list of
 overridable color names. Changes are picked up by `mithshell reload`.
@@ -712,7 +721,7 @@ mithshell osd volume --value 60
 mithshell osd brightness --value 45 --timeout 1200
 
 mithshell lock
-mithshell unlock  # refused by GPUI; see Lock screen
+mithshell unlock  # refused; see Lock screen
 
 mithshell status --json
 mithshell reload
@@ -757,17 +766,30 @@ See [the repository map](docs/architecture.md) for module responsibilities and
 the island's idle, peek, and open presentations.
 
 Run `just check` before release. It checks formatting, runs Clippy and the
-regular Cargo tests, and builds the release binary. The private-compositor
-gates live in `scripts/` (for example `scripts/check-island-matrix.py`) and run
-under `scripts/run-outside-dismiss-hyprland.py --private-client`.
+regular Cargo tests, and builds the release binary.
+
+The checks in `scripts/` drive a built binary with a real pointer and keyboard in
+a private, headless Hyprland, and never touch your session. They need Hyprland,
+Weston, `bubblewrap`, `grim`, `wtype`, `wev`, `tesseract` (English) and Python with Pillow,
+NumPy, `dbus-python` and PyGObject. Each script's docstring has its exact command:
+
+```sh
+export MITHSHELL_TEST_CLIENT_TIMEOUT=300  # debug builds need more than the default 90 s
+python3 scripts/run-outside-dismiss-hyprland.py --private-client \
+  python3 scripts/smoke-shell.py "$PWD/target/debug/mithshell"
+python3 scripts/check-native-parity.py --rune "$PWD/target/debug/mithshell"
+```
+
+`MITHSHELL_TEST_WESTON` selects another Weston. If Hyprland fails to connect to
+it, set `MITHSHELL_TEST_NESTED_COMPAT=1`.
 
 Set `RUST_LOG=mithshell=debug` for IPC and service diagnostics. The daemon also
 accepts `--no-animations` for debugging or reduced-motion setups.
 
 ### Rendering
 
-The daemon renders through GPUI's wgpu backend (Vulkan) on its own Wayland
-layer-shell surfaces. Closed launcher windows release their native buffers, and
+The daemon renders with Rune's Vulkan renderer on its own Wayland layer-shell
+surfaces. `status --json` reports it per window as `"renderer": "Rune/Vulkan"`. Closed launcher windows release their native buffers, and
 closing the launcher releases its result rows and display-sized preview pixels.
 
 On glibc builds, the daemon pins the allocator's large-allocation threshold at
@@ -800,3 +822,5 @@ and `total`.
 Reading the numbers: `backend` is TarraGon's own cost, `build` is the shell's
 rendering work, and `paint` is mostly waiting for the next vsync, so it has a
 floor of roughly one frame interval.
+
+To compare two builds of the daemon, see [the frontend benchmark](docs/benchmarks/README.md).

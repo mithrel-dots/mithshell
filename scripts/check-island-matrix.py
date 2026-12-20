@@ -176,7 +176,7 @@ def probe(ctx, args):
     # The configured launcher fills the output vertically at scale 1.9.
     clip = ("90", "0", "1740", "1080") if args.config else ("460", "0", "1000", "920")
     log = ctx.runtime / "shell.log"
-    click = "tap" if args.backend == "gpui" else "left"
+    click = "tap" if args.backend != "gtk" else "left"
     config = tomllib.loads(ctx.config.read_text())["shell"]
     scale = config["scale"]
     top_margin = round(config.get("top_margin", 6) * scale)
@@ -235,7 +235,7 @@ def probe(ctx, args):
                 data = stream.read(w * h * 4)
                 require(len(data) == w * h * 4, "truncated screencopy")
                 image = np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)[:, :, 2::-1]
-                rows = args.backend == "gpui" and label in (
+                rows = args.backend != "gtk" and label in (
                     "hover-dashboard", "dashboard-hover", "hover-dashboard-reversed", "dashboard-hover-reversed",
                     "hover-media-compact-dashboard", "dashboard-media-compact-hover",
                     "dashboard-media-compact-hover-reversed")
@@ -344,7 +344,7 @@ def probe(ctx, args):
                    "org.freedesktop.Notifications.CloseNotification", str(int(notice)))
 
         def center():
-            return top_margin + round((24 if args.backend == "gpui" else 16) * scale)
+            return top_margin + round((24 if args.backend != "gtk" else 16) * scale)
 
         def header_click():
             current = state()
@@ -384,7 +384,7 @@ def probe(ctx, args):
 
         def view(name, current=None):
             current = state() if current is None else current
-            if args.media and name == "compact" and args.backend == "gpui":
+            if args.media and name == "compact" and args.backend != "gtk":
                 return current["view"] == "media" and not current["pointer_in_hover_region"]
             if args.media and args.backend == "gtk" and name in ("hover", "compact"):
                 expected = (411, 36) if name == "hover" else (403, 32)
@@ -471,13 +471,13 @@ def probe(ctx, args):
                         flags.append("media tooltip placement differs from frozen GTK")
                 if end == "compact" and "turntable" in tooltip:
                     flags.append("media title tooltip remained after pointer leave")
-            if args.media and args.backend == "gpui" and end == "hover" and not all(frames[-1]["cards"]):
+            if args.media and args.backend != "gtk" and end == "hover" and not all(frames[-1]["cards"]):
                 flags.append("playing-media peek did not paint CPU, RAM and NET")
             if end in feedback:
                 painted = [f for f in frames[3:] if width(f["osd"]) >= 90]
                 if not painted or (end in states and not view(end, result["after"])):
                     result.update(result="fail", reason="no destination OSD paint detected")
-                width_limit = 296 if args.backend == "gpui" else 342
+                width_limit = 296 if args.backend != "gtk" else 342
                 if any(height(f["osd"]) > 38 * scale or width(f["osd"]) > width_limit * scale for f in painted):
                     flags.append("oversized feedback")
                 # The workspace action also animates the compositor's desktop.
@@ -508,9 +508,9 @@ def probe(ctx, args):
                 result.update(result="fail", reason="destination view " + result["after"]["view"])
             if result["remounts"] or result["layer_changed"] or result["geometry_changes"]:
                 flags.append("island layer geometry changed")
-            if args.backend == "gpui" and result["region_commits_without_attach"]:
+            if args.backend != "gtk" and result["region_commits_without_attach"]:
                 flags.append("input region committed without a buffer attach")
-            if args.backend == "gpui" and label == "hover-dashboard" and not result["region_commits_with_attach"]:
+            if args.backend != "gtk" and label == "hover-dashboard" and not result["region_commits_with_attach"]:
                 flags.append("wire capture missed animated input commits")
             if any(f["slab"] for f in frames):
                 flags.append("stretched slab")
@@ -550,7 +550,7 @@ def probe(ctx, args):
                             flags.append("non-monotonic rollout size")
                             break
             if shared_cards:
-                if args.backend == "gpui":
+                if args.backend != "gtk":
                     flags.extend(card_jumps(frames))
                     flags.extend(dashboard_row_width_errors(frames))
                     if reverse:
@@ -636,7 +636,7 @@ def probe(ctx, args):
             check("hover-media-compact-dashboard", "hover", "dashboard",
                   states["dashboard"], route="click hovered media pill")
             def close_to_media_hover():
-                if args.backend == "gpui":
+                if args.backend != "gtk":
                     return header_click()
                 header_click()
                 wait("media header below the pointer", lambda: view("hover"))
@@ -713,7 +713,7 @@ def probe(ctx, args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("protocol", type=Path)
     parser.add_argument("destination", type=Path)

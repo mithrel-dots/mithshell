@@ -162,7 +162,7 @@ def exercise(ctx, protocol, destination, observe_only):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gpui", "gtk"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("protocol", type=Path)
     parser.add_argument("destination", type=Path)

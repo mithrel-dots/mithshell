@@ -4,7 +4,7 @@
     python3 scripts/run-outside-dismiss-hyprland.py --private-client \
         python3 scripts/check-shipped-shadows.py gtk /absolute/path/to/mithshell
 
-Use gpui for the candidate. Both binaries use the same pixel checks.
+Use rune for the candidate. Both binaries use the same pixel checks.
 """
 import argparse
 import json
@@ -135,7 +135,7 @@ def exercise(ctx):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     suite["GATES"]["shadows"] = exercise

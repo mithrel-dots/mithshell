@@ -122,7 +122,7 @@ def probe(ctx, protocol, destination, check_close_pacing):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("gtk", "gpui"))
+    parser.add_argument("backend", choices=("gtk", "gpui", "rune"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("protocol", type=Path)
     parser.add_argument("destination", type=Path)

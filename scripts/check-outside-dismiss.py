@@ -12,7 +12,7 @@ import threading
 
 from PIL import Image, ImageChops
 
-from gpui_tray_fixture import Gio, GLib, MENU_COLOR, Peer
+from tray_fixture import Gio, GLib, MENU_COLOR, Peer
 
 HERE = Path(__file__).resolve().parent
 native = runpy.run_path(str(HERE / "check-native-parity.py"))

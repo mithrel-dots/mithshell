@@ -2,7 +2,7 @@
 """Physically click KDE Connect Ring in a private dashboard.
 
     python3 scripts/check-kdeconnect.py gtk /absolute/path/to/frozen-gtk
-    python3 scripts/check-kdeconnect.py gpui /absolute/path/to/candidate
+    python3 scripts/check-kdeconnect.py rune /absolute/path/to/candidate
 
 Uses the native parity harness plus PyGObject and Tesseract (English).
 Each invocation starts its own Weston, Hyprland and activation-free D-Bus.
@@ -233,7 +233,7 @@ def exercise(ctx):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=["gtk", "gpui"])
+    parser.add_argument("backend", choices=["gtk", "gpui", "rune"])
     parser.add_argument("binary", type=Path)
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

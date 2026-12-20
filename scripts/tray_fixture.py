@@ -1,4 +1,4 @@
-"""Private real-SNI fixture for scripts/smoke-gpui-shell.py --tray."""
+"""Private real-SNI fixture for scripts/smoke-shell.py --tray."""
 from contextlib import closing
 import io
 import json

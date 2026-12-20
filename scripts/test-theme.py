@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Exercise actual GPUI pixels and the theme.engine = "gtk" gtk.css palette in a disposable compositor.
+"""Exercise actual pixels and the theme.engine = "gtk" gtk.css palette in a disposable compositor.
 
-    python3 scripts/test-gpui-theme.py /absolute/path/to/gpui/mithshell
+    python3 scripts/test-theme.py /absolute/path/to/mithshell
 
 Uses the existing private Weston -> Hyprland runner, grim, wtype, fc-match, fontTools and Pillow.
 """
@@ -122,7 +122,7 @@ def exercise(binary):
     if (not bus.startswith("unix:") or
             Path(f"/proc/{os.getppid()}/exe").resolve().name != "dbus-run-session"):
         raise RuntimeError("requires the private runner and activation-free D-Bus")
-    smoke = runpy.run_path(str(HERE.with_name("smoke-gpui-shell.py")))
+    smoke = runpy.run_path(str(HERE.with_name("smoke-shell.py")))
     smoke["private_environment"](runtime)  # checks SO_PEERCRED on both compositor sockets
     os.environ.update(DBUS_SESSION_BUS_ADDRESS=bus, GSETTINGS_BACKEND="keyfile",
                       GDK_BACKEND="wayland", GDK_DEBUG="portals", GTK_A11Y="none")
@@ -266,9 +266,9 @@ def exercise(binary):
             os.environ[key] = os.environ[key.upper()] = f"http://127.0.0.1:{refused.getsockname()[1]}"
         daemon = subprocess.Popen(command, stdout=sink, stderr=subprocess.STDOUT)
         try:
-            wait("private GPUI island", layer, seconds=25, process=daemon)
+            wait("private island", layer, seconds=25, process=daemon)
             if "libgtk-4.so" in Path(f"/proc/{daemon.pid}/maps").read_text():
-                raise AssertionError("GPUI daemon loaded GTK")
+                raise AssertionError("the daemon loaded GTK")
             palette(source="#109844", mode="dark")
             engine = json.loads(output(binary, "theme", "current", "--json"))["data"]
             pixels(engine["surface"][1:], 150)

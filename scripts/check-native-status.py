@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Check the frozen GTK e816bbb status contract on a private Weston → Hyprland seat.
 
-    python3 -B scripts/check-native-status.py --gtk "$GTK_BIN" --gpui "$GPUI_BIN"
-    python3 -B scripts/check-native-status.py --gpui "$GPUI_BIN" --strict
+    python3 -B scripts/check-native-status.py --gtk "$GTK_BIN" --rune "$RUNE_BIN"
+    python3 -B scripts/check-native-status.py --rune "$RUNE_BIN" --strict
 
-Diagnostic mode reports known GPUI gaps as OPEN. --strict requires every field
+Diagnostic mode reports known gaps of the native shells as OPEN. --strict requires every field
 and the dedicated fullscreen OSD mapping. Both modes fail on wrong types or
 incorrect reported state. Uses the native parity sandbox, grim, wtype and wev.
 """
@@ -312,7 +312,7 @@ def verdict(backend, result):
     if "error" in result or result["wrong_types"] or result["wrong_values"] or missing - OPEN_FIELDS:
         return "FAIL"
     if missing or not result["fullscreen_overlay_mapped"]:
-        return "OPEN" if backend == "gpui" else "FAIL"
+        return "OPEN" if backend != "gtk" else "FAIL"
     return "PASS"
 
 

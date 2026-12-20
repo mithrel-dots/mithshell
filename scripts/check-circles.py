@@ -2,7 +2,7 @@
 r"""Native left/right circle checks, with a private D-Bus, daemon and compositor:
 
     python3 scripts/run-outside-dismiss-hyprland.py --private-client \
-        python3 scripts/check-gpui-circles.py /absolute/path/to/mithshell
+        python3 scripts/check-circles.py /absolute/path/to/mithshell
 """
 import io
 import json
@@ -18,11 +18,11 @@ import threading
 from gi.repository import Gio, GLib
 from PIL import Image, ImageColor
 
-from gpui_tray_fixture import MENU_COLOR, NORMAL, Peer, WATCHER
+from tray_fixture import MENU_COLOR, NORMAL, Peer, WATCHER
 
 
 HERE = Path(__file__).resolve().parent
-SMOKE = runpy.run_path(str(HERE / "smoke-gpui-shell.py"))
+SMOKE = runpy.run_path(str(HERE / "smoke-shell.py"))
 output, wait = SMOKE["output"], SMOKE["wait"]
 BUS = "org.freedesktop.Notifications"
 NOTE_A = (251, 90, 26)
@@ -362,7 +362,7 @@ def main():
         sys.exit(__doc__)
     binary = Path(sys.argv[1])
     if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
-        sys.exit("expected an absolute path to an executable GPUI binary")
+        sys.exit("expected an absolute path to an executable mithshell binary")
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
     SMOKE["private_environment"](runtime)
     harness = runpy.run_path(str(HERE / "check-native-parity.py"))
