@@ -16,7 +16,7 @@ import numpy as np
 
 suite = runpy.run_path(str(Path(__file__).with_name("check-native-parity.py")))
 wait = suite["wait"]
-ipc = runpy.run_path(str(Path(__file__).with_name("benchmark-gpui.py")))["ipc"]
+ipc = runpy.run_path(str(Path(__file__).with_name("benchmark-frontends.py")))["ipc"]
 FILL = (43, 71, 89)
 
 

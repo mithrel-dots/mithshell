@@ -9,6 +9,8 @@ For Aquamarine fixed-version binding failures against Weston, explicitly set
 MITHSHELL_TEST_NESTED_COMPAT=1. That shim applies ONLY to Hyprland's parent
 connection. Usage: run-outside-dismiss-hyprland.py --private-client COMMAND...
 MITHSHELL_TEST_CLIENT_TIMEOUT overrides the 90-second client limit.
+MITHSHELL_TEST_TRACE_SERVER=1 writes the nested Hyprland's server-side Wayland
+trace to hyprland.log: every client commit, at no cost to the client.
 """
 from contextlib import ExitStack, suppress
 import ctypes
@@ -162,6 +164,8 @@ xwayland {
             compositor_env["XDG_SEAT"] = "seat0"
         if shim:
             compositor_env["LD_PRELOAD"] = str(shim)
+        if os.environ.get("MITHSHELL_TEST_TRACE_SERVER") == "1":
+            compositor_env["WAYLAND_DEBUG"] = "server"
         compositor = private_compositor(nested_cleanup, ["Hyprland", "-c", str(config)],
                                         env=compositor_env, stdout=log, stderr=log)
         try:

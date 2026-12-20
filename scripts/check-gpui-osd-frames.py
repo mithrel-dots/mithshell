@@ -8,7 +8,7 @@ two fresh compositors: ordinary rendering with grim, then WAYLAND_DEBUG without
 screencopy. JSON goes to stdout; a failed pixel or frame check exits nonzero.
 The wire probe requires one live layer surface that painted the final reference
 and stays mapped throughout the 64 updates. GTK must also present all 64 frames.
-Use --benchmark /other/worktree/scripts/benchmark-gpui.py if running separately.
+Use --benchmark /other/worktree/scripts/benchmark-frontends.py if running separately.
 """
 import argparse
 from contextlib import suppress
@@ -191,7 +191,7 @@ def private_run(benchmark, binary, backend, probe, sequence):
         raise RuntimeError("requires the private-client harness and its activation-free session bus")
     ctl, compositor_pid, monitor = b["private_compositor"](runtime)  # verifies both sockets with SO_PEERCRED
     output = monitor["name"]
-    namespace = b["NAMESPACES"][backend]
+    namespace = {"gtk": "mithshell", "gpui": b["ISLAND"]}[backend]
     config = runtime / "osd.toml"
     config.write_text(b["CONFIG"])
     path = runtime / "daemon.sock"
@@ -277,12 +277,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--gtk", required=True, type=Path)
     parser.add_argument("--gpui", required=True, type=Path)
-    parser.add_argument("--benchmark", type=Path, default=HERE.with_name("benchmark-gpui.py"))
+    parser.add_argument("--benchmark", type=Path, default=HERE.with_name("benchmark-frontends.py"))
     parser.add_argument("--osd-only", action="store_true", help="prime from compact without ever opening dashboard")
     args = parser.parse_args()
     benchmark = args.benchmark.resolve()
     if not benchmark.is_file():
-        parser.error("supply the benchmark's scripts/benchmark-gpui.py via --benchmark")
+        parser.error("supply the benchmark's scripts/benchmark-frontends.py via --benchmark")
     b = runpy.run_path(str(benchmark))
     keep = ("PATH", "TMPDIR", "MITHSHELL_TEST_WESTON", "MITHSHELL_TEST_NESTED_COMPAT", *b["DRIVER_ENV"])
     env = {k: os.environ[k] for k in keep if k in os.environ}

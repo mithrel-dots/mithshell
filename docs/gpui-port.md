@@ -335,6 +335,9 @@ measurement of either graphics toolkit.
 
 ## Reproduce
 
+These commands belong to `ec55f8d` and earlier. The GTK side has since been dropped from the build timer, the runtime
+benchmark (now [`benchmark-frontends.py`](benchmarks/README.md)) and the Nsight script.
+
 Use separate targets: both frontends produce a binary named `mithshell`.
 From the experiment checkout:
 

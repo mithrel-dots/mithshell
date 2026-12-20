@@ -62,7 +62,7 @@ static void ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
     uint64_t stamp = (((uint64_t)hi << 32) | lo) * 1000000000 + ns;
     if (digest) {
         uint64_t silhouette = 0, content = 0;
-        unsigned bottom = 0;
+        unsigned bottom = 0, painted_total = 0;
         unsigned char *bg = pixels + (flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT ? 0 : height - 1) * stride;
         for (unsigned row = 0; row < height; row += 2) {
             unsigned index = flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT ? height - row - 1 : row;
@@ -74,9 +74,11 @@ static void ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
                 painted_count += painted;
                 content = content * UINT64_C(1099511628211) ^ (p[0] | (p[1] << 8) | (p[2] << 16));
             }
+            painted_total += painted_count;
             if (painted_count >= 16) bottom = row;
         }
-        printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u\n", stamp, arrival, silhouette, content, bottom);
+        printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n", stamp, arrival, silhouette, content, bottom,
+               painted_total);
     } else {
         printf("%u %u %" PRIu64 " %" PRIu64 "\n", width, height, stamp, arrival);
         for (unsigned row = 0; row < height; row++) {

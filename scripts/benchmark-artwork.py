@@ -27,7 +27,8 @@ from types import SimpleNamespace
 
 HERE = Path(__file__).resolve()
 native = SimpleNamespace(**runpy.run_path(str(HERE.with_name("check-native-parity.py"))))
-bench = SimpleNamespace(**runpy.run_path(str(HERE.with_name("benchmark-gpui.py"))))
+bench = SimpleNamespace(**runpy.run_path(str(HERE.with_name("benchmark-frontends.py"))))
+BACKENDS = "gtk", "gpui"
 SECONDS, WARMUP, INTERVAL = 8, 2, 1
 # An odd count makes a frozen first frame fail the final source/selection check.
 INPUT_TIMES = tuple(range(1, SECONDS))
@@ -162,7 +163,7 @@ def private_job(job):
 def run(binaries, measure, runs):
     identities = {backend: bench.binary_info(path) for backend, path in binaries.items()}
     hashes = {info["sha256"] for info in identities.values()}
-    if measure and (set(binaries) != set(bench.NAMESPACES) or len(hashes) != 2):
+    if measure and (set(binaries) != set(BACKENDS) or len(hashes) != 2):
         raise ValueError("measurement requires two distinct release binaries")
 
     def launch(backend, scene, sources=None, devices=()):
@@ -193,12 +194,12 @@ def run(binaries, measure, runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for backend in bench.NAMESPACES:
+    for backend in BACKENDS:
         parser.add_argument("--" + backend, type=Path)
     parser.add_argument("--measure-frozen", action="store_true", help="enable sampling of the confirmed frozen pair")
     parser.add_argument("--runs", type=int, default=3, help="pairs of fresh measured runs (default: 3)")
     args = parser.parse_args()
-    binaries = {k: path.resolve() for k in bench.NAMESPACES if (path := getattr(args, k))}
+    binaries = {k: path.resolve() for k in BACKENDS if (path := getattr(args, k))}
     if not binaries or not all(path.is_file() and os.access(path, os.X_OK) for path in binaries.values()):
         parser.error("supply an executable --gtk and/or --gpui")
     if args.runs < 1 or (args.measure_frozen and len(binaries) != 2):

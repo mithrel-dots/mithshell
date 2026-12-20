@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 r"""Optional Nsight Systems Vulkan trial, independent of the resource benchmark.
 
-python3 scripts/profile-vulkan-osd.py --nsys /path/to/nsys --gtk /path/to/gtk/mithshell \
-    --gpui /path/to/gpui/mithshell --output /path/to/new-results-directory
+python3 scripts/profile-vulkan-osd.py --nsys /path/to/nsys --gpui /path/to/gpui/mithshell \
+    --rune /path/to/rune/mithshell --output /path/to/new-results-directory
 
 Uses the same MITHSHELL_TEST_WESTON / MITHSHELL_TEST_NESTED_COMPAT switches as
-benchmark-gpui.py. Keeps the original .nsys-rep, UTC-normalized SQLite, logs,
+benchmark-frontends.py. Keeps the original .nsys-rep, UTC-normalized SQLite, logs,
 IPC timestamps and per-trial JSON. Summed workload spans may overlap across
 queues; GPU workload ms/s is neither utilization nor time per displayed frame.
 The path-free summary.json can be shared independently of the raw reports.
@@ -28,7 +28,7 @@ from types import SimpleNamespace
 
 
 SCRIPT = Path(__file__).resolve()
-bench = SimpleNamespace(**runpy.run_path(str(SCRIPT.with_name("benchmark-gpui.py"))))
+bench = SimpleNamespace(**runpy.run_path(str(SCRIPT.with_name("benchmark-frontends.py"))))
 FLAGS = ["--trace=vulkan", "--vulkan-gpu-workload=individual", "--sample=none",
          "--cpuctxsw=none", "--gpuctxsw=false", "--gpu-metrics-devices=none", "--wait=primary"]
 PID_SQL = "((globalTid >> 24) & 0xffffff) = :pid"
@@ -139,7 +139,7 @@ def measure(profile, binary, path, ctl, compositor, output, backend):
 
     def mapped():
         layers = bench.hypr_json(ctl, compositor, "layers")
-        return bench.island_layer(layers, output, bench.NAMESPACES[backend], pid, ("2", "3"))
+        return bench.island_layer(layers, output, bench.ISLAND, pid, ("2", "3"))
 
     def evidence():
         status = call("status")["data"]
@@ -147,10 +147,9 @@ def measure(profile, binary, path, ctl, compositor, output, backend):
         if (window.get("view") != "osd" or not window.get("osd_visible", True)
                 or window.get("osd_opacity", 1) <= 0):
             raise ValueError("OSD not visible")
-        renderer = window.get("renderer")
-        if renderer != {"gtk": "GskVulkanRenderer", "gpui": "GPUI/WGPU"}[backend]:
-            raise RuntimeError(f"unexpected {backend} renderer: {renderer!r}")
-        return {"view": window["view"], "renderer": renderer, "adapter": window.get("adapter"), "layer": mapped()}
+        if status.get("backend") != backend:
+            raise RuntimeError(f"expected a {backend} daemon, got {status.get('backend')!r}")
+        return {"view": window["view"], "renderer": window.get("renderer"), "adapter": window.get("adapter"), "layer": mapped()}
 
     bench.observe(mapped, time.monotonic(), 5, profile)
     call("open", monitor="all")
@@ -190,7 +189,7 @@ def private_trial(nsys, backend, binary, dest):
     config.write_text(bench.CONFIG)
     env = dict(os.environ, XDG_DATA_DIRS=bench.DATA_DIRS, HYPRLAND_INSTANCE_SIGNATURE=ctl.parent.name,
                XDG_SESSION_TYPE="wayland", PIPEWIRE_RUNTIME_DIR=str(runtime), PIPEWIRE_REMOTE="no-pipewire",
-               PULSE_SERVER=f"unix:{runtime}/no-pulse", GSK_RENDERER="vulkan", NO_PROXY="", no_proxy="")
+               PULSE_SERVER=f"unix:{runtime}/no-pulse", NO_PROXY="", no_proxy="")
     # Bound capture also cleans up the isolated target if peer/readiness checks fail.
     command = [nsys, "profile", *FLAGS, "--duration=25", "--kill=sigterm", "-o", str(dest / "capture"),
                binary, "--socket", path, "daemon", "--config", config, "--no-global-services", "--no-animations"]
@@ -247,7 +246,7 @@ def write_summary(dest):
                                "updates": interval["acknowledged_updates"], "actual_osd_hz": interval["actual_osd_hz"],
                                **{k: v for k, v in gpu.items() if k != "groups"}})
     report["coverage"] = {}
-    for backend in ("gtk", "gpui"):
+    for backend in ("gpui", "rune"):
         runs = [r for r in report["runs"] if r["backend"] == backend]
         covered = [r for r in runs if r["clipped_gpu_ns"] is not None]
         gpu_ms = sum(r["clipped_gpu_ns"] for r in covered) / 1e6
@@ -259,23 +258,23 @@ def write_summary(dest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("nsys", "gtk", "gpui", "output"):
+    for name in ("nsys", "gpui", "rune", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
-    nsys, gtk, gpui = (p.resolve(strict=True) for p in (args.nsys, args.gtk, args.gpui))
-    for p in (nsys, gtk, gpui):
+    nsys, gpui, rune = (p.resolve(strict=True) for p in (args.nsys, args.gpui, args.rune))
+    for p in (nsys, gpui, rune):
         if not p.is_file() or not os.access(p, os.X_OK):
             parser.error(f"not an executable: {p}")
     dest = args.output.resolve()
     dest.mkdir(mode=0o700, parents=True, exist_ok=False)
-    binaries = {"gtk": gtk, "gpui": gpui, "nsys": nsys}
+    binaries = {"gpui": gpui, "rune": rune, "nsys": nsys}
     keys = ("PATH", "TMPDIR", "MITHSHELL_TEST_WESTON", "MITHSHELL_TEST_NESTED_COMPAT", *bench.DRIVER_ENV)
     env = {key: os.environ[key] for key in keys if key in os.environ}
     env.update(HOME=str(dest), LC_ALL="C.UTF-8", MITHSHELL_TEST_CLIENT_TIMEOUT="150", PYTHONDONTWRITEBYTECODE="1")
     info = {k: {"path": str(p), **bench.binary_info(p)} for k, p in binaries.items()}
     info["nsys"]["version"] = subprocess.check_output([nsys, "--version"], env=env, cwd=dest, text=True).strip()
     (dest / "binaries.json").write_text(json.dumps(info, indent=2) + "\n")
-    for number, backend in enumerate(("gtk", "gpui", "gtk", "gpui"), 1):
+    for number, backend in enumerate(("gpui", "rune", "gpui", "rune"), 1):
         folder = dest / f"{number}-{backend}"
         folder.mkdir(mode=0o700)
         subprocess.run([sys.executable, SCRIPT.with_name("run-outside-dismiss-hyprland.py"), "--private-client",

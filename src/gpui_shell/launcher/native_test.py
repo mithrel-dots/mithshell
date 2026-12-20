@@ -26,7 +26,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 smoke = runpy.run_path(str(ROOT / "scripts/smoke-gpui-shell.py"))
 wait, output, mapped = (smoke[k] for k in ("wait", "output", "mapped"))
-bench = runpy.run_path(str(ROOT / "scripts/benchmark-gpui.py"))
+bench = runpy.run_path(str(ROOT / "scripts/benchmark-frontends.py"))
 SECOND_OUTPUT = "LAUNCHER-2"
 
 

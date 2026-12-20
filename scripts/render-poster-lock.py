@@ -28,7 +28,7 @@ sys.path.insert(0, str(SECURE))
 from login1 import Login1, SESSION  # noqa: E402
 from daemon import NormalDaemon, visible_text  # noqa: E402
 
-harness = runpy.run_path(str(ROOT / "scripts/benchmark-gpui.py"))
+harness = runpy.run_path(str(ROOT / "scripts/benchmark-frontends.py"))
 peer_socket = harness["peer_socket"]
 
 
