@@ -181,7 +181,7 @@ impl TrustedUnlock {
             return None;
         }
         let authority = self.authority.clone();
-        // GPUI does not run a GLib main context on its UI executor.
+        // The UI thread does not run a GLib main context.
         let verified = gio::spawn_blocking(move || authority.revalidate_blocking())
             .await
             .unwrap_or(false);

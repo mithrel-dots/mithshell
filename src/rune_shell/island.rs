@@ -357,7 +357,7 @@ impl Island {
             "view": self.content.name(), "scale": self.layout.scale,
             "width": whole(frame.width), "height": whole(frame.height), "y": whole(frame.y.round() + self.layout.shadow_headroom()),
             "surface_width": whole(self.size.width), "surface_height": whole(self.size.height),
-            "renderer": "Rune/WGPU",
+            "renderer": "Rune/Vulkan",
             "compact_visible": compact > 0., "compact_opacity": compact, "date_opacity": self.sample.date,
             "media_visible": media > 0., "media_opacity": media, "media_playing": playing.is_some(),
             "media_title": playing.map_or("", |m| m.title.as_str()), "selected_media_service": self.selected_service,

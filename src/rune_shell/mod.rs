@@ -179,7 +179,7 @@ pub fn run(cli: Cli) -> Result<()> {
             crate::latency::init();
             let config_path = config::config_path(config)?;
             let config = AppConfig::load(&config_path)?;
-            outputs::verify_inherited_socket()?;
+            outputs::verify_compositor()?;
             let socket = ipc::socket_path(cli.socket)?;
             // shortcut: Rune's kept paint panics when a removed region returns, drop this when
             // https://github.com/anomalyco/rune fixes it.
@@ -377,7 +377,7 @@ impl Shell {
             island.update(Island::lock_changed);
         }
         if let Some(voice) = &mut self.voice {
-            voice.set_locked(blocked);
+            voice.set_locked(blocked, &self.displays);
         }
         self.sync_notices();
     }
@@ -433,7 +433,7 @@ impl Shell {
             }
         }
         if let Some(voice) = &mut self.voice {
-            voice.displays_changed();
+            voice.displays_changed(&self.displays);
         }
         self.sync_notices();
     }

@@ -1,7 +1,7 @@
 """Run with scripts/run-outside-dismiss-hyprland.py --private-client python3 <this file>
 FROZEN_BINARY CAPTURE_DIR [--integrated] [--ime [scripts/fixtures/wayland_ime.py]]
 [--anime DAEMON PLUGIN_DIR COVER_DIR]. Requires Pillow, NumPy, tesseract, ffmpeg,
-ffprobe, ffmpegthumbnailer, wl-copy, and the dependencies of smoke-gpui-shell.py.
+ffprobe, ffmpegthumbnailer, wl-copy, and the dependencies of smoke-shell.py.
 For --right-click use the private pointer helper from the native tray gate.
 The default exercises deterministic local-file fixtures. The optional anime run uses
 a fresh, signed-out TarraGon + plugin, prewarmed public covers, and live catalog search.
@@ -24,7 +24,7 @@ from PIL import Image
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
-smoke = runpy.run_path(str(ROOT / "scripts/smoke-gpui-shell.py"))
+smoke = runpy.run_path(str(ROOT / "scripts/smoke-shell.py"))
 wait, output, mapped = (smoke[k] for k in ("wait", "output", "mapped"))
 bench = runpy.run_path(str(ROOT / "scripts/benchmark-frontends.py"))
 SECOND_OUTPUT = "LAUNCHER-2"

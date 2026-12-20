@@ -18,7 +18,7 @@ from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location("smoke", ROOT / "scripts/smoke-gpui-shell.py")
+spec = importlib.util.spec_from_file_location("smoke", ROOT / "scripts/smoke-shell.py")
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 output = smoke.output

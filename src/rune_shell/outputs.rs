@@ -13,6 +13,11 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use rune::{Display, DisplayId};
+use wayland_client::{
+    Connection, Dispatch, QueueHandle,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::wl_registry::{self, WlRegistry},
+};
 
 thread_local! {
     static MAX_SCALE: Cell<f32> = const { Cell::new(1.) };
@@ -50,16 +55,8 @@ pub(super) fn max_scale() -> f32 {
     MAX_SCALE.get()
 }
 
-pub(super) fn verify_inherited_socket() -> Result<()> {
-    let Some(value) = std::env::var_os("WAYLAND_SOCKET") else {
-        return Ok(());
-    };
-    let fd = value
-        .to_str()
-        .context("invalid WAYLAND_SOCKET")?
-        .parse()
-        .context("invalid WAYLAND_SOCKET descriptor")?;
-    let inherited = compositor_pid(fd).context("identify inherited Wayland compositor")?;
+/// Fails early where Rune would wait forever: without layer-shell no island ever opens.
+pub(super) fn verify_compositor() -> Result<()> {
     let display =
         PathBuf::from(std::env::var_os("WAYLAND_DISPLAY").context("WAYLAND_DISPLAY is not set")?);
     let path = if display.is_absolute() {
@@ -71,14 +68,43 @@ pub(super) fn verify_inherited_socket() -> Result<()> {
             .context("expected absolute XDG_RUNTIME_DIR")?
             .join(display)
     };
-    // Only check the named peer. Never dispatch or obtain output data on this socket.
-    let named =
-        UnixStream::connect(&path).with_context(|| format!("cannot verify {}", path.display()))?;
+    let named = UnixStream::connect(&path)
+        .with_context(|| format!("cannot connect to {}", path.display()))?;
+    // Rune takes over an inherited socket, so only look at its peer.
+    if let Some(value) = std::env::var_os("WAYLAND_SOCKET") {
+        let fd = value
+            .to_str()
+            .context("invalid WAYLAND_SOCKET")?
+            .parse()
+            .context("invalid WAYLAND_SOCKET descriptor")?;
+        let inherited = compositor_pid(fd).context("identify inherited Wayland compositor")?;
+        ensure!(
+            compositor_pid(named.as_raw_fd())? == inherited,
+            "WAYLAND_DISPLAY and inherited WAYLAND_SOCKET refer to different compositors"
+        );
+    }
+    let (globals, _) = registry_queue_init::<Registry>(&Connection::from_socket(named)?)?;
     ensure!(
-        compositor_pid(named.as_raw_fd())? == inherited,
-        "WAYLAND_DISPLAY and inherited WAYLAND_SOCKET refer to different compositors"
+        globals
+            .contents()
+            .with_list(|list| list.iter().any(|g| g.interface == "zwlr_layer_shell_v1")),
+        "Wayland compositor does not support zwlr_layer_shell_v1; cannot create islands"
     );
     Ok(())
+}
+
+struct Registry;
+
+impl Dispatch<WlRegistry, GlobalListContents> for Registry {
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 fn compositor_pid(fd: RawFd) -> io::Result<libc::pid_t> {

@@ -1,5 +1,5 @@
 use super::{Fonts, Rgba, Sheet, color, color::finite, hover::Transition, intern};
-use rune::{El, Shadow, Shape, shape::Gradient};
+use rune::{Color, El, Shadow, Shape, shape::Gradient};
 use std::{collections::HashMap, rc::Rc};
 
 /// Every declaration that reaches a paint, `None` where no rule set it.
@@ -104,6 +104,11 @@ impl Paint {
         }
         element = self.shadows(element);
         if let Some(Some(gradient)) = &self.gradient {
+            if let Some((angle, stops)) = gradient.background() {
+                return element.linear_gradient(angle, stops);
+            }
+            // shortcut: a shape also covers the border and inset shadows, draw them again on top
+            // when a theme combines them with corner angles, pixel stops or over 16 stops.
             let gradient = gradient.clone();
             let radii = element.vis.radii();
             element = element.shape_with(move |size, _| {
@@ -190,6 +195,21 @@ pub(super) struct LinearGradient {
 }
 
 impl LinearGradient {
+    /// The angle and stops of a gradient that looks the same in a box of any size.
+    fn background(&self) -> Option<(f32, Vec<(f32, Color)>)> {
+        let Direction::Degrees(degrees) = self.direction else {
+            return None;
+        };
+        let relative = self
+            .stops
+            .iter()
+            .all(|(_, stop)| matches!(stop, None | Some(Position::Fraction(0.0..=1.0))));
+        (relative && self.stops.len() <= 16).then(|| {
+            let stops = self.layout([1., 1.]).stops().to_vec();
+            (degrees.to_radians(), stops)
+        })
+    }
+
     fn layout(&self, [width, height]: [f32; 2]) -> Gradient {
         let [x, y] = match self.direction {
             Direction::Degrees(degrees) => {
@@ -758,6 +778,17 @@ mod tests {
         let plain = parse("linear-gradient(red, lime, blue)").unwrap();
         let laid = plain.layout([10., 10.]);
         assert_eq!(laid.stops()[1].0, 0.5);
+        // Only a gradient that doesn't depend on the box goes under the border and inset shadows.
+        assert!(value.background().is_none());
+        assert!(
+            parse("linear-gradient(red 4px, blue)")
+                .unwrap()
+                .background()
+                .is_none()
+        );
+        let (angle, stops) = plain.background().unwrap();
+        assert_eq!(angle, std::f32::consts::PI);
+        assert_eq!(stops.iter().map(|s| s.0).collect::<Vec<_>>(), [0., 0.5, 1.]);
     }
 
     #[test]

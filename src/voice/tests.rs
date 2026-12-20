@@ -840,3 +840,29 @@ fn voice_motion_uses_the_selected_profile_and_cli_disable() {
         assert!(a.duration.is_zero() && b.duration.is_zero());
     }
 }
+
+#[test]
+fn the_meter_moves_alike_at_every_frame_rate_and_starts_at_the_pushed_peak() {
+    let after = |frames: u32, rate: f64| {
+        let mut s = VoiceState {
+            recording: true,
+            level: 1.,
+            // Idle since long before the peak.
+            phase: -10.,
+            ..Default::default()
+        };
+        s.tick(0.);
+        for frame in 1..=frames {
+            s.tick(f64::from(frame) / rate);
+        }
+        (s.display_level, s.level)
+    };
+    let (display, level) = after(6, 60.);
+    assert!(display > 0.5 && level > 0.5);
+    // High rates included: Rune polls more than once per frame.
+    for rate in [120., 240., 60_000.] {
+        let (other, decayed) = after((rate / 10.) as u32, rate);
+        assert!((other - display).abs() < 0.08, "{rate}: {other} {display}");
+        assert!((decayed - level).abs() < 0.001);
+    }
+}

@@ -50,7 +50,7 @@ pub(crate) enum Event {
     /// Aggregate all open menus, including nested DBusMenu popovers, before
     /// sending false. GTK pointer leaves during a menu grab must not collapse.
     Menu(bool),
-    #[allow(dead_code)] // keyboard-focus pin; the GPUI shell has no focus source yet
+    #[allow(dead_code)] // keyboard-focus pin; the shell has no focus source yet
     Focus(bool),
     OpenFull,
     /// Clears full/hover intent, but never overrides an active menu/focus pin.

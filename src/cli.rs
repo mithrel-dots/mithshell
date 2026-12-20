@@ -124,7 +124,7 @@ pub enum Command {
     /// Lock the session behind a PAM password prompt.
     Lock,
 
-    /// Refused: the GPUI lock never accepts a same-user IPC unlock.
+    /// Refused: the lock never accepts a same-user IPC unlock.
     ///
     /// Unlock with the password at the lock screen, or recover the verified
     /// session through login1 (`loginctl unlock-session`) from another TTY.

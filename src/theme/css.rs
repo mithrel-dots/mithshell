@@ -1,4 +1,4 @@
-//! Read top-level GTK color definitions and (for GPUI) ordinary CSS rules.
+//! Read top-level GTK color definitions and ordinary CSS rules.
 //! Tree-sitter keeps quoted strings, comments and unsupported nested at-rules
 //! from leaking declarations into unrelated controls.
 use std::collections::HashMap;

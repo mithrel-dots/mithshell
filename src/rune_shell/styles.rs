@@ -38,6 +38,7 @@ const ROOT_FONTS: &str = r#"
 .island-surface, .circle-surface, .notification-toast, .voice-surface {
     font-family: "Monocraft", "JetBrainsMono Nerd Font", monospace;
 }
+.voice-transcript { font-family: sans-serif; }
 .search-content { font-family: "Inter", sans-serif; color: @ms_on_surface; }
 "#;
 // The native lock uses solid surfaces and its system UI face for controls.
@@ -125,9 +126,16 @@ impl Fonts {
                 };
                 self.0.get(&name.to_lowercase())
             })
-            .map(|name| format!("\"{name}\""))
             .collect();
-        (!families.is_empty()).then(|| intern(&families.join(", ")))
+        match families.as_slice() {
+            [] => None,
+            // Rune takes a list without a comma as one literal name, quotes included.
+            [name] if !name.contains(',') => Some(intern(name)),
+            _ => {
+                let quoted: Vec<_> = families.iter().map(|name| format!("\"{name}\"")).collect();
+                Some(intern(&quoted.join(", ")))
+            }
+        }
     }
 }
 
@@ -464,6 +472,8 @@ mod tests {
             ("installed".into(), "Installed".into()),
             ("monospace".into(), "Concrete Mono".into()),
         ]));
+        assert_eq!(fonts.stack("Missing, 'Installed'"), Some("Installed"));
+        assert_eq!(fonts.stack("Missing"), None);
         let (effective, rules) = compile(&base, &user, &fonts);
         assert_eq!(effective.surface_container_low, "#aabbccdd");
         assert_ne!(effective.surface_container_low, base.surface_container_low);

@@ -17,7 +17,7 @@ import time
 
 
 SCRIPTS = Path(__file__).resolve().parents[4] / "scripts"
-spec = importlib.util.spec_from_file_location("smoke", SCRIPTS / "smoke-gpui-shell.py")
+spec = importlib.util.spec_from_file_location("smoke", SCRIPTS / "smoke-shell.py")
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 output = smoke.output

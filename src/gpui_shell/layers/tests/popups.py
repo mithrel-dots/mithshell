@@ -17,7 +17,7 @@ from PIL import Image
 from native import BUS, OVERLAY, SCRIPTS, TOP, Shell, output, run
 
 sys.path.insert(0, str(SCRIPTS))
-from gpui_tray_fixture import MENU_COLOR, WATCHER, Peer
+from tray_fixture import MENU_COLOR, WATCHER, Peer
 
 
 def configure(path, name):

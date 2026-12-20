@@ -131,7 +131,7 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     # Reuse the smoke runner's socket ownership checks, sandbox and activation-free bus.
     sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("smoke", ROOT / "scripts/smoke-gpui-shell.py")
+    spec = importlib.util.spec_from_file_location("smoke", ROOT / "scripts/smoke-shell.py")
     smoke = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(smoke)
     smoke.exercise = exercise

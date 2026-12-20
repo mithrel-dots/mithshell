@@ -34,12 +34,12 @@ const MAX_MESSAGE_BYTES: u64 = 65_536;
 // accepted again after eviction; delayed outcomes always carry their own session.
 const MAX_HISTORY: usize = 512;
 const MAX_PENDING: usize = 128;
-const ORB_SIZE: i32 = 124;
+pub(crate) const ORB_SIZE: i32 = 124;
 /// Must match `.voice-surface { margin }`, which leaves room for its shadow.
-const SHADOW_SPACE: i32 = 24;
+pub(crate) const SHADOW_SPACE: i32 = 24;
 const LINGER: Duration = Duration::from_millis(1500);
 
-fn profiles(config: &AppConfig, animations: bool) -> (Profile, Profile) {
+pub(crate) fn profiles(config: &AppConfig, animations: bool) -> (Profile, Profile) {
     let (enter, exit) = match config.voice.animation {
         VoiceAnimation::Fade => (Transition::IslandFadeIn, Transition::IslandFadeOut),
         VoiceAnimation::Slide => (Transition::PeekEnter, Transition::PeekExit),
@@ -112,18 +112,18 @@ struct Settled {
 }
 
 #[derive(Debug, Default)]
-struct VoiceState {
-    connected: bool,
+pub(crate) struct VoiceState {
+    pub(crate) connected: bool,
     awaiting_snapshot: bool,
     epoch_id: String,
     seq: Option<u64>,
     listening: bool,
-    capture_state: String,
+    pub(crate) capture_state: String,
     stream_id: Option<String>,
     capture_epoch_id: Option<String>,
     namespace: Option<String>,
     mode: Option<String>,
-    capture_error: Option<String>,
+    pub(crate) capture_error: Option<String>,
     active_session: String,
     /// Revisions are keyed by opaque utterance identity, never audio offsets.
     transcripts: HashMap<String, Revision>,
@@ -132,13 +132,13 @@ struct VoiceState {
     history_overflow: bool,
     displayed_session: String,
     details: String,
-    recording: bool,
-    level: f64,
+    pub(crate) recording: bool,
+    pub(crate) level: f64,
     /// Smoothed level used for drawing.
-    display_level: f64,
+    pub(crate) display_level: f64,
     /// Seconds, for the processing spinner.
-    phase: f64,
-    text: String,
+    pub(crate) phase: f64,
+    pub(crate) text: String,
     outcome: Outcome,
     /// Note sessions armed by the trigger word that have not yet been saved,
     /// canceled, or failed. The bubble is only shown while one is in flight.
@@ -204,19 +204,21 @@ impl VoiceState {
             || (self.outcome == Outcome::Canceled && !self.recording && self.pending.is_empty())
     }
 
-    fn shown(&self) -> bool {
+    pub(crate) fn shown(&self) -> bool {
         self.connected && !self.dismissed() && (self.active() || self.linger_until.is_some())
     }
 
-    fn body(&self) -> &str {
+    pub(crate) fn body(&self) -> &str {
         self.capture_error.as_deref().unwrap_or(&self.text)
     }
 
-    fn spinning(&self) -> bool {
+    pub(crate) fn spinning(&self) -> bool {
         !self.recording && !self.pending.is_empty()
     }
 
-    fn tick(&mut self, seconds: f64) {
+    pub(crate) fn tick(&mut self, seconds: f64) {
+        // A 60 Hz frame's worth of motion, or less when called more often.
+        let frames = ((seconds - self.phase) * 60.).clamp(0., 1.);
         self.phase = seconds;
         let target = if self.recording {
             self.level
@@ -225,8 +227,8 @@ impl VoiceState {
         } else {
             0.0
         };
-        self.display_level += (target - self.display_level) * 0.25;
-        self.level *= 0.92;
+        self.display_level += (target - self.display_level) * (1. - 0.75_f64.powf(frames));
+        self.level *= 0.92_f64.powf(frames);
     }
 
     fn active(&self) -> bool {
@@ -242,7 +244,7 @@ impl VoiceState {
                 || matches!(self.outcome, Outcome::Response | Outcome::Clarify))
     }
 
-    fn phase_class(&self) -> &'static str {
+    pub(crate) fn phase_class(&self) -> &'static str {
         match self.outcome {
             Outcome::Failed => "failed",
             _ if self.capture_state == "error" => "failed",
@@ -261,7 +263,7 @@ impl VoiceState {
         }
     }
 
-    fn status(&self) -> &'static str {
+    pub(crate) fn status(&self) -> &'static str {
         match self.outcome {
             _ if !self.connected => "Disconnected",
             _ if self.capture_state == "error" => "Capture failed",
@@ -293,7 +295,7 @@ impl VoiceState {
     }
 }
 
-fn socket_path() -> PathBuf {
+pub(crate) fn socket_path() -> PathBuf {
     if let Some(path) = env::var_os("GINKGO_VOICE_SOCKET").filter(|v| !v.is_empty()) {
         return PathBuf::from(path);
     }
@@ -304,11 +306,11 @@ fn socket_path() -> PathBuf {
     home.join(".local/share/ginkgo/ipc-voice.sock")
 }
 
-type SharedState = Arc<Mutex<VoiceState>>;
+pub(crate) type SharedState = Arc<Mutex<VoiceState>>;
 
 /// One wakeup is enough: the state, including peak level and pending identities,
 /// is reduced in wire order. Dropping the receiver cancels connect/read/backoff.
-fn subscribe(path: PathBuf) -> (SharedState, Receiver<()>) {
+pub(crate) fn subscribe(path: PathBuf) -> (SharedState, Receiver<()>) {
     let state = SharedState::default();
     let worker = state.clone();
     let (changed, receiver) = async_channel::bounded(1);

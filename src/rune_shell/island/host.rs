@@ -20,6 +20,10 @@ impl View for Island {
         self.refresh();
         self.sync_clock();
         self.sync_layers();
+        // An island opened before its first frame still fades from the pill's rim.
+        let default = self.pill_border_default();
+        self.pill_border
+            .step(geometry::face_style(self.content.stage()), default);
     }
 
     fn view(&self, me: &Me<Self>, edit: &TextEdit, cx: &mut rune::Cx<State>) -> El {

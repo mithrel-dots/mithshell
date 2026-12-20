@@ -1,9 +1,9 @@
 """Passive Ginkgo bubble on the private Weston/Hyprland fixture:
 
     python3 scripts/run-outside-dismiss-hyprland.py --private-client \
-        python3 src/gpui_shell/voice/private_smoke.py /absolute/path/to/mithshell
+        python3 scripts/check-voice.py /absolute/path/to/mithshell
 
-Uses either a wired GPUI binary or the GTK reference, with bubblewrap, wev,
+Uses the Rune binary, or a GPUI or GTK one for reference, with bubblewrap, wev,
 wtype, grim, Pillow and Tesseract (eng).
 Append --border-transition for the shipped rim check with and without shell motion.
 """
@@ -22,12 +22,12 @@ import subprocess as sp
 import sys
 import time
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 
 if (len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["--border-transition"])
         or not os.environ.get("MITHSHELL_NESTED_PID")):
     sys.exit(__doc__)
-smoke = runpy.run_path("scripts/smoke-gpui-shell.py")
+smoke = runpy.run_path("scripts/smoke-shell.py")
 runtime = Path(os.environ["XDG_RUNTIME_DIR"])
 pointer = Path(os.environ["MITHSHELL_PRIVATE_POINTER"]).resolve()
 if pointer != runtime.resolve() / "pointer":
@@ -121,8 +121,14 @@ def caption(position, *words):
         # Only read the synthetic bubble. Its text and orb occupy opposite ends.
         left = x + 27 + (124 if position.endswith("left") else 0)
         region = f"{left},{y + 34} {w-124-54}x{h-68}"
-        raw = output("grim", "-s", "1", "-g", region, "-t", "ppm", "-")
-        text = sp.run(["tesseract", "stdin", "stdout", "--psm", "6"], input=raw,
+        image = smoke["capture"]("-g", region)
+        # The surface is wider than the pill. Blank the client that shows beside it.
+        beside = image.point(lambda v: 255 * (v > 45))
+        ImageDraw.floodfill(beside, (image.width - 1 if position.endswith("left") else 0, image.height // 2), 128)
+        image.paste(0, mask=beside.point(lambda v: 255 * (v == 128)))
+        raw = io.BytesIO()
+        ImageOps.invert(image).save(raw, "PPM")
+        text = sp.run(["tesseract", "stdin", "stdout", "--psm", "6"], input=raw.getvalue(),
                       stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=4, check=True).stdout.decode().lower()
         tokens = re.findall(r"[a-z0-9]+", text)
         return dict(surface, x=x, w=w) if all(recognized(tokens, phrase) for phrase in words) else False
