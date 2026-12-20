@@ -58,6 +58,14 @@ pub(super) fn tray(item: &TrayItem, size: f32, color: Rgba) -> NativeIcon {
     }
 }
 
+/// An icon beside a tray menu's label.
+pub(super) fn menu(icon: &TrayIcon, size: f32, color: Rgba) -> NativeIcon {
+    NativeIcon {
+        sources: vec![icon.clone()],
+        ..foreign(None, Icon::Executable, size, color)
+    }
+}
+
 pub(super) fn chrome(icon: Icon, style: IconStyle, size: f32, color: Rgba) -> NativeIcon {
     NativeIcon {
         glyph: style == IconStyle::Glyph,

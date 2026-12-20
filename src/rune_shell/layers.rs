@@ -98,23 +98,38 @@ pub(super) fn role_spec(
 struct Action {
     priority: u8,
     dismiss: Box<dyn Fn(bool)>,
+    /// Ask for the keyboard, or let go of it.
+    keys: Box<dyn Fn(bool)>,
+}
+
+impl Drop for Action {
+    /// Hyprland gives a surface the keyboard when it starts to ask for it, not when another one
+    /// that had it closes. `Host::focused` made the surface below stop asking.
+    fn drop(&mut self) {
+        if let Some(action) = innermost() {
+            (action.keys)(true);
+        }
+    }
 }
 
 thread_local! {
     static OPEN: RefCell<Vec<Weak<Action>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Close the innermost open surface. Returns whether there was one.
-pub(super) fn dismiss(escape: bool) -> bool {
-    let innermost = OPEN.with(|open| {
+fn innermost() -> Option<Rc<Action>> {
+    OPEN.with(|open| {
         let mut open = open.borrow_mut();
         open.retain(|action| action.strong_count() != 0);
         // max_by_key takes the last on ties.
         open.iter()
             .filter_map(Weak::upgrade)
             .max_by_key(|action| action.priority)
-    });
-    innermost.is_some_and(|action| {
+    })
+}
+
+/// Close the innermost open surface. Returns whether there was one.
+pub(super) fn dismiss(escape: bool) -> bool {
+    innermost().is_some_and(|action| {
         (action.dismiss)(escape);
         true
     })
@@ -177,10 +192,17 @@ impl<V: Layered> Host<V> {
         }
         self.active = role;
         self.open = role.priority().map(|priority| {
-            let me = me.clone();
+            let (me, keys) = (me.clone(), me.surface().clone());
             let action = Rc::new(Action {
                 priority,
                 dismiss: Box::new(move |escape| me.send(move |view, tx| view.dismiss(escape, tx))),
+                keys: Box::new(move |on| {
+                    if on {
+                        keys.request_keys()
+                    } else {
+                        keys.release_keys()
+                    }
+                }),
             });
             OPEN.with(|open| open.borrow_mut().push(Rc::downgrade(&action)));
             action
@@ -192,6 +214,18 @@ impl<V: Layered> Host<V> {
             surface.release_keys();
             surface.set_outside(None);
         }
+    }
+
+    /// The surface got the keyboard: those below it let go, so that they can ask for it again.
+    pub(super) fn focused(&self) {
+        let priority = self.active.priority();
+        OPEN.with(|open| {
+            for action in open.borrow().iter().filter_map(Weak::upgrade) {
+                if Some(action.priority) < priority {
+                    (action.keys)(false);
+                }
+            }
+        });
     }
 
     /// Keeps this surface at least `Raised` for as long as the lease lives, whatever its page.
@@ -241,13 +275,15 @@ mod tests {
         assert!(Role::Menu.priority() > Role::Popup.priority());
         assert!(Role::Popup.priority() > Role::Modal.priority());
         let closed = Rc::new(RefCell::new(Vec::new()));
+        let asked = Rc::new(RefCell::new(Vec::new()));
         let mut open: Vec<_> = [(0, "modal"), (2, "menu"), (1, "circle"), (0, "last modal")]
             .into_iter()
             .map(|(priority, name)| {
-                let closed = closed.clone();
+                let (closed, asked) = (closed.clone(), asked.clone());
                 let action = Rc::new(Action {
                     priority,
                     dismiss: Box::new(move |_| closed.borrow_mut().push(name)),
+                    keys: Box::new(move |_| asked.borrow_mut().push(name)),
                 });
                 OPEN.with(|open| open.borrow_mut().push(Rc::downgrade(&action)));
                 (name, action)
@@ -258,5 +294,7 @@ mod tests {
             open.retain(|(name, _)| *name != last);
         }
         assert_eq!(*closed.borrow(), ["menu", "circle", "last modal", "modal"]);
+        // Each hands the keyboard to the next.
+        assert_eq!(*asked.borrow(), ["circle", "last modal", "modal"]);
     }
 }

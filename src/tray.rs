@@ -30,6 +30,7 @@ use std::{
     cell::Cell,
     cell::RefCell,
     collections::HashMap,
+    io::Cursor,
     rc::Rc,
     sync::{Condvar, Mutex},
     thread,
@@ -1259,6 +1260,50 @@ pub(crate) fn submenu_layout(
     read_layout(&connection, service, menu_path, parent, -1)
 }
 
+/// The whole menu as the application has it now, without asking it to prepare any part.
+pub(crate) fn menu_tree(service: &str, menu_path: &str) -> Result<TrayMenuItem> {
+    let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+        .context("failed to connect to the session D-Bus")?;
+    read_layout(&connection, service, menu_path, 0, -1)
+}
+
+/// Gets a message when the menu's rows change, until it is dropped. Changes that come before the
+/// last one was read are one message.
+pub(crate) fn watch_menu(service: &str, menu_path: &str) -> async_channel::Receiver<()> {
+    let (changed, changes) = async_channel::bounded(1);
+    let (service, menu_path) = (service.to_owned(), menu_path.to_owned());
+    // A subscription reports to the main context of the thread that made it.
+    thread::spawn(move || {
+        let context = glib::MainContext::new();
+        let watched = context.with_thread_default(|| -> Result<(), glib::Error> {
+            let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)?;
+            let sender = changed.clone();
+            let _updates = connection.subscribe_to_signal(
+                Some(&service),
+                Some(MENU_INTERFACE),
+                None,
+                Some(&menu_path),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    if matches!(
+                        signal.signal_name,
+                        "LayoutUpdated" | "ItemsPropertiesUpdated"
+                    ) {
+                        let _ = sender.try_send(());
+                    }
+                },
+            );
+            context.block_on(changed.closed());
+            Ok(())
+        });
+        if !matches!(watched, Ok(Ok(()))) {
+            warn!("cannot watch the menu of {service}: {watched:?}");
+        }
+    });
+    changes
+}
+
 pub(crate) fn current_menu_row(
     service: &str,
     path: &str,
@@ -1340,6 +1385,46 @@ pub(crate) fn menu_event_if(
 /// `(ia{sv}av)` layout type.
 type RawMenuNode = (i32, HashMap<String, glib::Variant>, Vec<glib::Variant>);
 
+/// `icon-data` is a PNG. Its size is the application's to choose, so decode it with limits.
+fn menu_icon(properties: &HashMap<String, glib::Variant>) -> TrayIcon {
+    let name = properties
+        .get("icon-name")
+        .and_then(glib::Variant::str)
+        .filter(|name| name.len() < libc::PATH_MAX as usize)
+        .unwrap_or_default()
+        .to_owned();
+    let decode = |png: &[u8]| {
+        let mut reader = image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(1024);
+        limits.max_image_height = Some(1024);
+        reader.limits(limits);
+        let mut image = reader.decode().ok()?.into_rgba8();
+        for pixel in image.pixels_mut() {
+            pixel.0.rotate_right(1);
+        }
+        Some(TrayPixmap {
+            width: image.width() as i32,
+            height: image.height() as i32,
+            argb: image.into_raw().into(),
+        })
+    };
+    let pixmaps: Vec<_> = properties
+        .get("icon-data")
+        .and_then(|data| data.fixed_array::<u8>().ok())
+        .and_then(decode)
+        .into_iter()
+        .collect();
+    if name.is_empty() && pixmaps.is_empty() {
+        return TrayIcon::None;
+    }
+    TrayIcon::Sources {
+        name,
+        theme_path: None,
+        pixmaps,
+    }
+}
+
 fn menu_item_from_raw(node: &RawMenuNode) -> TrayMenuItem {
     let (id, properties, children) = node;
     let separator = properties
@@ -1383,6 +1468,7 @@ fn menu_item_from_raw(node: &RawMenuNode) -> TrayMenuItem {
         enabled,
         visible,
         separator,
+        icon: menu_icon(properties),
         toggle,
         submenu: !children.is_empty()
             || properties.get("children-display").and_then(|v| v.str()) == Some("submenu"),
@@ -1866,8 +1952,14 @@ mod tests {
 
     #[test]
     fn parses_a_menu_layout_with_a_separator_and_a_submenu() {
-        let root_properties: HashMap<String, glib::Variant> =
-            HashMap::from([("label".to_owned(), "Root".to_variant())]);
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 128]))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let root_properties: HashMap<String, glib::Variant> = HashMap::from([
+            ("label".to_owned(), "Root".to_variant()),
+            ("icon-data".to_owned(), b"no image".to_vec().to_variant()),
+        ]);
         let separator_properties: HashMap<String, glib::Variant> =
             HashMap::from([("type".to_owned(), "separator".to_variant())]);
         let child_properties: HashMap<String, glib::Variant> = HashMap::from([
@@ -1876,8 +1968,10 @@ mod tests {
             ("toggle-type".to_owned(), "radio".to_variant()),
             ("toggle-state".to_owned(), (-1i32).to_variant()),
         ]);
-        let submenu_properties: HashMap<String, glib::Variant> =
-            HashMap::from([("label".to_owned(), "More".to_variant())]);
+        let submenu_properties: HashMap<String, glib::Variant> = HashMap::from([
+            ("label".to_owned(), "More".to_variant()),
+            ("icon-data".to_owned(), png.to_variant()),
+        ]);
 
         let separator: RawMenuNode = (2, separator_properties, Vec::new());
         let child: RawMenuNode = (3, child_properties, Vec::new());
@@ -1893,6 +1987,9 @@ mod tests {
         assert_eq!(parsed.children.len(), 2);
         assert!(parsed.children[0].separator);
         assert_eq!(parsed.children[1].label, "More");
+        assert_eq!(parsed.icon, TrayIcon::None);
+        let pixmap: (i32, i32, &[u8]) = (1, 1, &[128, 10, 20, 30]);
+        assert_eq!(parsed.children[1].icon.pixmap(16), Some(pixmap));
         let open = &parsed.children[1].children[0];
         assert_eq!(open.label, "Open");
         assert!(!open.enabled);

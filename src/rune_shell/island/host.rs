@@ -103,6 +103,14 @@ impl View for Island {
         }
     }
 
+    fn origin(&self) -> (f32, f32) {
+        if self.column.is_some() {
+            return column::origin(&self.layout);
+        }
+        let x = (self.layout.output.width - self.size.width) / 2.;
+        (x, self.layout.layer_top())
+    }
+
     fn model_changed(&mut self, _: &mut Tx) -> bool {
         self.refresh()
     }
@@ -135,17 +143,27 @@ impl Layered for Island {
 }
 
 impl Island {
+    /// The output, its size and the root font size, for the tray menus of this output.
+    pub(in crate::rune_shell) fn screen(&self) -> (&rune::DisplayId, Size, f32) {
+        (&self.output.id, self.layout.output, self.rem())
+    }
+
     /// A tray menu opened or closed.
     pub(in crate::rune_shell) fn tray_changed(&mut self) {
-        if !self.tray_ui.borrow().menu_open() && self.pointer.is_none() {
-            self.hovered = false;
-        }
+        let closed = !self.tray_ui.borrow().menu_open();
+        self.uncovered = closed.then(|| {
+            self.me().after(Duration::from_millis(150), |island, _| {
+                island.uncovered = None;
+                island.hovered &= island.pointer.is_some();
+                island.refresh();
+            })
+        });
         self.refresh();
     }
 
     pub(super) fn sync_layers(&mut self) {
-        let raised = self.tray_ui.borrow().menu_open()
-            || self.circles.as_ref().is_some_and(Circles::full_active);
+        // A tray menu is on Overlay already. Raising the island for it would cover the menu.
+        let raised = self.circles.as_ref().is_some_and(Circles::full_active);
         let stage = self.content.stage();
         let role = if self.column.is_some() || locked() {
             Role::Resting

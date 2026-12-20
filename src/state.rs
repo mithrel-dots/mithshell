@@ -549,6 +549,7 @@ pub struct TrayMenuItem {
     pub enabled: bool,
     pub visible: bool,
     pub separator: bool,
+    pub icon: TrayIcon,
     pub toggle: Option<TrayToggle>,
     pub submenu: bool,
     pub children: Vec<TrayMenuItem>,

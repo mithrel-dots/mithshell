@@ -247,6 +247,18 @@ pub(super) struct State {
 
 pub(super) type Handle = OverlayHandle<State>;
 
+impl State {
+    /// Where the surface is on its output. Its handlers get coordinates relative to that.
+    pub(super) fn origin(&self) -> (f32, f32) {
+        self.view.origin()
+    }
+}
+
+/// Whether two handles are of one surface.
+pub(super) fn same_surface(a: &Handle, b: &Handle) -> bool {
+    Arc::ptr_eq(&a.shared, &b.shared)
+}
+
 /// What the view needs after its state was polled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Frame {
@@ -275,6 +287,11 @@ pub(super) trait View: Sized + 'static {
     /// Return whether the key was used. Escape otherwise dismisses the innermost surface.
     fn key(&mut self, _: &KeyEvent, _: &mut Tx) -> bool {
         false
+    }
+
+    /// The surface's top left on its output, if it opens menus. Wayland doesn't tell.
+    fn origin(&self) -> (f32, f32) {
+        (0., 0.)
     }
 
     /// Return whether the view reads something that changed.
@@ -379,20 +396,33 @@ impl<V: 'static> Me<V> {
 
     /// `send` after a delay.
     pub(super) fn after(&self, delay: Duration, f: impl FnOnce(&mut V, &mut Tx) + 'static) -> Task {
+        // `sleep` needs the runtime, so it can't be called before the task runs.
+        let sleep = async move { tokio::time::sleep(delay).await };
+        self.task(sleep, |view, (), tx| f(view, tx))
+    }
+
+    /// `send` with the answer of a future that runs on the shared task thread, as in `spawn`.
+    pub(super) fn task<R: Send + 'static>(
+        &self,
+        future: impl Future<Output = R> + Send + 'static,
+        f: impl FnOnce(&mut V, R, &mut Tx) + 'static,
+    ) -> Task {
         let view = self.view.clone();
+        let (reply, answer) = async_channel::bounded(1);
         let id = NEXT_TIMER.with(|next| next.replace(next.get() + 1));
         TIMERS.with(|timers| {
             timers.borrow_mut().insert(
                 id,
                 Box::new(move |tx| {
-                    if let Some(view) = view.upgrade() {
-                        f(&mut view.borrow_mut(), tx);
+                    if let (Some(view), Ok(answer)) = (view.upgrade(), answer.try_recv()) {
+                        f(&mut view.borrow_mut(), answer, tx);
                     }
                 }),
             )
         });
         let surface = self.surface.clone();
-        let mut task = timer(delay, move |_| {
+        let mut task = spawn(async move {
+            let _ = reply.try_send(future.await);
             surface.update_if(move |_, tx| {
                 let work = TIMERS.with(|timers| timers.borrow_mut().remove(&id));
                 work.map(|work| work(tx)).is_some()
@@ -415,6 +445,7 @@ trait Root {
     fn view(&self, edit: &TextEdit, cx: &mut Cx<State>) -> El;
     fn poll(&self, tx: &mut Tx) -> Frame;
     fn key(&self, event: &KeyEvent, tx: &mut Tx) -> bool;
+    fn origin(&self) -> (f32, f32);
     fn failure(&self) -> Option<String>;
 }
 
@@ -435,6 +466,10 @@ impl<V: View> Root for Rooted<V> {
 
     fn key(&self, event: &KeyEvent, tx: &mut Tx) -> bool {
         self.view.borrow_mut().key(event, tx)
+    }
+
+    fn origin(&self) -> (f32, f32) {
+        self.view.borrow().origin()
     }
 
     fn failure(&self) -> Option<String> {

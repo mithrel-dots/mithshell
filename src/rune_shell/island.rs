@@ -93,6 +93,8 @@ pub(super) struct Island {
     /// The pointer in surface coordinates while it is over the input region.
     pointer: Option<(f32, f32)>,
     hovered: bool,
+    /// Runs while the pointer may still come back from a tray menu that closed.
+    uncovered: Option<Task>,
     /// Move keyboard focus off the page's controls on the next frame.
     blur: bool,
     volume_draft: Option<(controls::VolumeHold, Task)>,
@@ -215,6 +217,7 @@ impl Island {
             panel_height: None,
             pointer: None,
             hovered: false,
+            uncovered: None,
             blur: false,
             volume_draft: None,
             setting_brightness: false,
@@ -648,10 +651,7 @@ impl Island {
     /// The painted frame moved.
     fn apply_frame(&mut self) {
         // A region that shrinks past the pointer delivers no leave; drop hover ourselves.
-        if self.hovered
-            && !locked()
-            && !self.tray_ui.borrow().menu_open()
-            && !self.pointer_over(&self.input_region())
+        if self.hovered && !locked() && !self.covered() && !self.pointer_over(&self.input_region())
         {
             self.hovered = false;
             self.refresh();
@@ -662,6 +662,12 @@ impl Island {
     fn pointer_over(&self, region: &[Rect]) -> bool {
         self.pointer
             .is_some_and(|(x, y)| region.iter().any(|r| r.contains(x, y)))
+    }
+
+    /// A tray menu and what catches the presses beside it take the pointer from the island, which
+    /// stays as it was meanwhile.
+    fn covered(&self) -> bool {
+        self.uncovered.is_some() || self.tray_ui.borrow().menu_open()
     }
 
     fn input_region(&self) -> Vec<Rect> {
@@ -678,7 +684,7 @@ impl Island {
     fn set_pointer(&mut self, pointer: Option<(f32, f32)>) -> bool {
         let inside = pointer.is_some();
         self.pointer = pointer;
-        if self.column.is_some() || self.hovered == inside {
+        if self.column.is_some() || self.hovered == inside || !inside && self.covered() {
             return false;
         }
         // The surface shrinks under a stationary pointer without a leave, so motion

@@ -14,6 +14,11 @@ impl Column {
     }
 }
 
+/// Its top left on the output.
+pub(super) fn origin(layout: &Layout) -> (f32, f32) {
+    (layout.scaled(16.), layout.scaled(16.))
+}
+
 pub(super) fn geometry(
     layout: &mut Layout,
     settings: crate::config::OverviewConfig,
@@ -24,13 +29,13 @@ pub(super) fn geometry(
         .scale
         .min(gutter / (width + 40.))
         .min((layout.output.height / 1420.).max(0.65));
-    let pad = layout.scaled(16.);
-    let extent = size(layout.scaled(width), layout.output.height - pad * 2.);
+    let (x, y) = origin(layout);
+    let extent = size(layout.scaled(width), layout.output.height - y * 2.);
     (
         extent,
         OverlayPlacement::Rect {
-            x: pad,
-            y: pad,
+            x,
+            y,
             width: extent.width,
             height: extent.height,
         },
