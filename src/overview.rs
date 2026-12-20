@@ -308,9 +308,12 @@ fn read_events(queue: &mut Queue, s: &mut State, deadline: Instant) -> Result<bo
     match toggle::wait(read.connection_fd(), s.toggle.as_ref(), deadline)? {
         toggle::Event::Timeout => return Ok(false),
         toggle::Event::Dismiss => s.input.dismiss = true,
-        toggle::Event::Wayland => {
-            read.read()?;
-        }
+        toggle::Event::Wayland => match read.read() {
+            // Everything that arrived was for objects we destroyed already.
+            Err(wayland_client::backend::WaylandError::Io(err))
+                if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            result => drop(result?),
+        },
     }
     Ok(true)
 }
