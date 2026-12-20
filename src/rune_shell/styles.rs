@@ -324,21 +324,29 @@ pub(super) fn label_on_lines(
     weight: f32,
     color: Rgba,
 ) -> El {
-    let own = paint(path);
-    let font = TextStyle {
-        size: own.text_size.unwrap_or(size),
-        weight: own.weight.unwrap_or(weight),
-        line_height,
-        ..font(path, size)
-    };
     apply(path, rune::text(content))
-        .font(font)
-        .color(own.color.unwrap_or(color).into())
+        .font(TextStyle {
+            line_height,
+            ..label_font(path, size, weight)
+        })
+        .color(paint(path).color.unwrap_or(color).into())
+}
+
+/// The font `label` uses.
+pub(super) fn label_font(path: &str, size: f32, weight: f32) -> TextStyle {
+    let own = paint(path);
+    let size = own.text_size.unwrap_or(size);
+    TextStyle {
+        size,
+        weight: own.weight.unwrap_or(weight),
+        line_height: line_height(size),
+        ..font(path, size)
+    }
 }
 
 /// The golden ratio, as the shell's layouts were tuned with.
 fn line_height(size: f32) -> f32 {
-    (size * 1.618_034).round()
+    (size * std::f32::consts::GOLDEN_RATIO).round()
 }
 
 /// Only the shadows `path` declares.

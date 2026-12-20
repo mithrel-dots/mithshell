@@ -16,6 +16,7 @@ from PIL import Image, ImageChops, ImageColor, ImageStat
 
 
 NAMESPACE = "mithshell-desktop-widgets"
+TRACE_NEW = re.compile(r'create_surface\(new id wl_surface[#@](\d+)\)')
 TRACE_SURFACE = re.compile(r'get_layer_surface\([^,]+, wl_surface[#@](\d+), [^,]+, 1, "' + NAMESPACE + r'"\)')
 TRACE_REGION = re.compile(r'create_region\(new id wl_region[#@](\d+)\)')
 TRACE_ADD = re.compile(r'wl_region[#@](\d+)\.add\((-?\d+), (-?\d+), (\d+), (\d+)\)')
@@ -24,23 +25,23 @@ TRACE_COMMIT = re.compile(r'wl_surface[#@](\d+)\.commit\(\)')
 
 
 def widget_input(trace):
-    surface = None
+    surface = committed = None
     regions = {}
-    pending = None
-    committed = None
+    # A client may set the region before the surface gets its layer role.
+    pending = {}
     for line in trace.splitlines():
-        if match := TRACE_SURFACE.search(line):
-            surface = match[1]
-            pending = committed = None
+        if match := TRACE_NEW.search(line):
+            pending.pop(match[1], None)
+        elif match := TRACE_SURFACE.search(line):
+            surface, committed = match[1], None
         elif match := TRACE_REGION.search(line):
             regions[match[1]] = []
         elif match := TRACE_ADD.search(line):
             regions.setdefault(match[1], []).append(tuple(map(int, match.groups()[1:])))
-        elif (match := TRACE_SET.search(line)) and match[1] == surface:
-            pending = tuple(regions[match[2]])
+        elif match := TRACE_SET.search(line):
+            pending[match[1]] = tuple(regions[match[2]])
         elif (match := TRACE_COMMIT.search(line)) and match[1] == surface:
-            if pending is not None:
-                committed, pending = pending, None
+            committed = pending.pop(surface, committed)
     return committed
 
 

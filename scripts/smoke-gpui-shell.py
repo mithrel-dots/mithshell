@@ -94,6 +94,9 @@ def daemon_sandbox(runtime, binary, *, private_tmp=False):
     sandbox.extend(["--bind", str(runtime), str(runtime), "--bind", str(runtime), "/fixture",
                     "--ro-bind", binary, "/mithshell", "--setenv", "MITHSHELL_SOCKET", f"/fixture/{socket_name}",
                     "--setenv", "PATH", "/no-helpers"])
+    # The shell resolves CSS font families with these two.
+    for tool in ("fc-list", "fc-match"):
+        sandbox.extend(["--symlink", f"/usr/bin/{tool}", f"/no-helpers/{tool}"])
     for node in Path("/dev").glob("nvidia*"):
         sandbox.extend(["--dev-bind", str(node), str(node)])
     for name in ("backlight", "power_supply", "hwmon", "thermal", "net"):

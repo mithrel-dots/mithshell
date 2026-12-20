@@ -87,7 +87,7 @@ def build(stage):
     roots.mkdir(exist_ok=True)
     if not (roots / "ca.der").is_file():
         shutil.copyfile(certificate, roots / "ca.der")
-    for name in ("src", "vendor", "config"):
+    for name in ("src", "vendor", "config", "protocols"):
         link = stage / name
         if not link.is_symlink():
             link.symlink_to(ROOT / name, target_is_directory=True)
@@ -116,8 +116,10 @@ pub static TLS_SERVER_ROOTS: LazyLock<[TrustAnchor<'static>; 1]> = LazyLock::new
 """)
     manifest = (ROOT / "Cargo.toml").read_text()
     manifest = manifest.replace('[package]\n', '[package]\nautobins = false\n', 1)
-    manifest = manifest.replace('[patch.crates-io]\n',
-                                f'[patch.crates-io]\nwebpki-roots = {{ path = "{roots.name}" }}\n', 1)
+    patches = "[patch.crates-io]\n"
+    if patches not in manifest:
+        manifest += f"\n{patches}"
+    manifest = manifest.replace(patches, f'{patches}webpki-roots = {{ path = "{roots.name}" }}\n', 1)
     name = f"mithshell-widget-fixture-{fingerprint}"
     write_changed(stage / "Cargo.toml", manifest + f"""
 [[bin]]
@@ -272,7 +274,7 @@ def check_solo_lyrics(binary, config, receipts, connector, screenshots, process,
     call("Next")
     frames.expect("05-track-switch", "Steam above the water", choices)
     call("Next")
-    frames.expect("06-missing", "No lyrics for this track", {"no lyrics for this track"})
+    frames.expect("06-missing", "No matching lyrics", {"no matching lyrics"})
     call("Next")
     delayed_receipt = "200\tDelayed Signal\tLuna Vale\t177"
     wait("in-flight request for delayed Spotify track", lambda: delayed_receipt in receipts.read_text(),
@@ -497,13 +499,16 @@ def capture(stage, screenshots, wallpaper, verify_lyrics):
                         and json.loads(exported.read_text()) == data["palette"]):
                     return data["palette"]
 
-            palette = wait("configured palette applied and exported", loaded_palette, process=process)
+            # A debug build needs several seconds for the wallpaper's colours, more on a busy machine.
+            palette = wait("configured palette applied and exported", loaded_palette, seconds=30,
+                           process=process)
             (screenshots / "palette.json").write_text(json.dumps(palette, indent=2) + "\n")
             lyric_receipts = runtime / "lyrics-receipts"
             if verify_lyrics:
                 check_solo_lyrics(binary, config, lyric_receipts, connector, screenshots,
                                   process, wait, output, solo_baseline)
-                assert wait("palette after lyric config reload", loaded_palette, process=process) == palette
+                assert wait("palette after lyric config reload", loaded_palette, seconds=30,
+                            process=process) == palette
             wait("synced Spotify lyrics matched by primary artist",
                  lambda: lyric_receipts.is_file() and lyric_receipts.read_text().splitlines().count(
                      SYNCED) >= (2 if verify_lyrics else 1), process=process)
