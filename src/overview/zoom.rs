@@ -305,8 +305,20 @@ fn animate(
         else {
             drop(column.take());
             if !s.input.focus_lost && !motion.close.duration.is_zero() && shown_zoom > 0. {
+                let mut images = [None, Some(original), None];
+                for preview in s.live.presented() {
+                    images[preview.row] = Some(preview.buffer);
+                }
                 let start = Instant::now();
                 loop {
+                    // Hyprland 0.57 drops a new viewport size that comes without a buffer.
+                    // Captures have ended, so nothing writes into these any more.
+                    for (_, row, surface, ..) in &previews {
+                        if let Some(image) = &images[*row] {
+                            surface.attach(Some(image), 0, 0);
+                            surface.damage(0, 0, i32::MAX, i32::MAX);
+                        }
+                    }
                     let p = motion
                         .close
                         .progress(start.elapsed().div_f64(shown_zoom.max(0.01)));
