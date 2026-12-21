@@ -342,9 +342,9 @@ impl Shell {
         ))
     }
 
-    /// The compositor's support for locking is known once the event loop runs.
+    /// Rune must be connected to the compositor.
     fn start_lock(&mut self) {
-        if self.no_globals || !rune::session_lock_supported() {
+        if self.no_globals || !lock::supported() {
             return;
         }
         let palette = self.model.read().palette.clone();
@@ -395,6 +395,9 @@ impl Shell {
     }
 
     fn reconcile(&mut self, displays: HashMap<String, Output>) {
+        if let Some(locker) = &mut self.locker {
+            locker.outputs();
+        }
         self.launchers.retain(|name, launcher| {
             let kept = displays.get(name).is_some_and(|output| {
                 self.displays

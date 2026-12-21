@@ -45,7 +45,7 @@ const ROOT_FONTS: &str = r#"
 const LOCK_DEFAULTS: &str = r#"
 .island-surface.lock-card { background: @ms_surface_container; }
 .lock-info-chip, entry.lock-entry, button.lock-power-button {
-    font-family: sans-serif;
+    font-family: ".SystemUIFont";
     font-weight: normal;
 }
 .lock-info-chip, entry.lock-entry { background: @ms_surface_low; }
@@ -101,6 +101,8 @@ impl Fonts {
             .map(|name| name.replace('\\', ""))
             .map(|name| (name.to_lowercase(), name))
             .collect();
+        // GPUI's name for the face of text without a family. Rune brings its own.
+        names.insert(".systemuifont".into(), "Inter".into());
         for generic in ["monospace", "sans-serif", "serif"] {
             if let Ok(found) = std::process::Command::new("fc-match")
                 .args(["-f", "%{family[0]}", generic])
@@ -124,17 +126,14 @@ impl Fonts {
                     svgtypes::FontFamily::Named(name) => name,
                     generic => generic.to_string(),
                 };
-                self.0.get(&name.to_lowercase())
+                self.0.get(&name.to_lowercase()).map(String::as_str)
             })
             .collect();
-        match families.as_slice() {
+        match families[..] {
             [] => None,
             // Rune takes a list without a comma as one literal name, quotes included.
             [name] if !name.contains(',') => Some(intern(name)),
-            _ => {
-                let quoted: Vec<_> = families.iter().map(|name| format!("\"{name}\"")).collect();
-                Some(intern(&quoted.join(", ")))
-            }
+            _ => Some(intern(&format!("\"{}\"", families.join("\", \"")))),
         }
     }
 }
@@ -480,6 +479,7 @@ mod tests {
         let clock = rules.lookup("box.island-surface button.compact-pill label.compact-clock");
         assert_eq!(clock.color.unwrap().a, 0.5);
         assert_eq!(clock.family.unwrap(), "\"Installed\", \"Concrete Mono\"");
+        assert_eq!(fonts.stack("Missing, Installed"), Some("Installed"));
         assert_eq!(clock.text_size, Some(25.));
         let clock = rules.lookup("box.island-surface grid button label.compact-clock");
         assert_eq!(clock.color.unwrap(), rgb(0xff0000));

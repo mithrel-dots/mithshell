@@ -289,6 +289,12 @@ pub(super) trait View: Sized + 'static {
         false
     }
 
+    /// The compositor refused or closed the surface. Return whether the view deals with it; the
+    /// shell otherwise ends when this was its first surface.
+    fn refused(&mut self, _: &str) -> bool {
+        false
+    }
+
     /// The surface's top left on its output, if it opens menus. Wayland doesn't tell.
     fn origin(&self) -> (f32, f32) {
         (0., 0.)
@@ -447,6 +453,7 @@ trait Root {
     fn key(&self, event: &KeyEvent, tx: &mut Tx) -> bool;
     fn origin(&self) -> (f32, f32);
     fn failure(&self) -> Option<String>;
+    fn refused(&self, error: &str) -> bool;
 }
 
 struct Rooted<V> {
@@ -474,6 +481,10 @@ impl<V: View> Root for Rooted<V> {
 
     fn failure(&self) -> Option<String> {
         self.me.get()?.surface.failure()
+    }
+
+    fn refused(&self, error: &str) -> bool {
+        self.view.borrow_mut().refused(error)
     }
 }
 
@@ -517,7 +528,7 @@ pub(super) fn spec(namespace: &'static str, size: (f32, f32)) -> OverlaySpec<Sta
                     .failure()
                     .unwrap_or_else(|| "it was refused".into());
                 log::warn!("a surface closed: {error}");
-                if STARTED.set(Err(error)).is_ok() {
+                if !state.view.refused(&error) && STARTED.set(Err(error)).is_ok() {
                     app().quit();
                 }
             }

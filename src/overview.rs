@@ -32,7 +32,7 @@ use wayland_protocols::ext::{
         ext_workspace_manager_v1 as manager,
     },
 };
-mod workspace_source {
+pub(crate) mod workspace_source {
     use super::wayland_client;
     use wayland_protocols::ext::{image_capture_source::v1::client::*, workspace::v1::client::*};
 

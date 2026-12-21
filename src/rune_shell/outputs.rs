@@ -1,11 +1,11 @@
 //! Output names, IDs and logical sizes from Rune's live Wayland connection.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io,
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -21,6 +21,7 @@ use wayland_client::{
 
 thread_local! {
     static MAX_SCALE: Cell<f32> = const { Cell::new(1.) };
+    static ALL: RefCell<Vec<Display>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One connected output: its Rune identity and logical size.
@@ -47,7 +48,13 @@ pub(super) fn connected(displays: &[Display]) -> HashMap<String, Output> {
     let scale = displays.iter().map(|display| display.scale as f32);
     MAX_SCALE.set(scale.fold(1., f32::max));
     log::debug!("displays: {displays:?}");
+    ALL.set(displays.to_vec());
     displays.iter().filter_map(output).collect()
+}
+
+/// Every output at the last change, including ones without a name or size.
+pub(super) fn all() -> Vec<Display> {
+    ALL.with_borrow(Vec::clone)
 }
 
 /// The sharpest output's scale, for artwork that every output shares.
@@ -56,21 +63,13 @@ pub(super) fn max_scale() -> f32 {
 }
 
 /// Fails early where Rune would wait forever: without layer-shell no island ever opens.
+///
+/// Also checks an inherited `WAYLAND_SOCKET`, then retires it for `WAYLAND_DISPLAY`: Rune's event
+/// loop and its GPU probe connect at the same time, and would take the one descriptor from each other.
 pub(super) fn verify_compositor() -> Result<()> {
-    let display =
-        PathBuf::from(std::env::var_os("WAYLAND_DISPLAY").context("WAYLAND_DISPLAY is not set")?);
-    let path = if display.is_absolute() {
-        display
-    } else {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .context("expected absolute XDG_RUNTIME_DIR")?
-            .join(display)
-    };
+    let path = display_socket()?;
     let named = UnixStream::connect(&path)
         .with_context(|| format!("cannot connect to {}", path.display()))?;
-    // Rune takes over an inherited socket, so only look at its peer.
     if let Some(value) = std::env::var_os("WAYLAND_SOCKET") {
         let fd = value
             .to_str()
@@ -82,6 +81,11 @@ pub(super) fn verify_compositor() -> Result<()> {
             compositor_pid(named.as_raw_fd())? == inherited,
             "WAYLAND_DISPLAY and inherited WAYLAND_SOCKET refer to different compositors"
         );
+        // SAFETY: no other thread runs yet, and nothing else owns this socket.
+        unsafe {
+            std::env::remove_var("WAYLAND_SOCKET");
+            drop(OwnedFd::from_raw_fd(fd));
+        }
     }
     let (globals, _) = registry_queue_init::<Registry>(&Connection::from_socket(named)?)?;
     ensure!(
@@ -107,7 +111,32 @@ impl Dispatch<WlRegistry, GlobalListContents> for Registry {
     }
 }
 
+/// The listening socket `WAYLAND_DISPLAY` names.
+pub(super) fn display_socket() -> Result<PathBuf> {
+    let display =
+        PathBuf::from(std::env::var_os("WAYLAND_DISPLAY").context("WAYLAND_DISPLAY is not set")?);
+    if display.is_absolute() {
+        return Ok(display);
+    }
+    Ok(std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .context("expected absolute XDG_RUNTIME_DIR")?
+        .join(display))
+}
+
 fn compositor_pid(fd: RawFd) -> io::Result<libc::pid_t> {
+    let (pid, ..) = peer(fd)?;
+    if pid <= 0 {
+        return Err(io::Error::other("Wayland compositor PID is not visible"));
+    }
+    Ok(pid)
+}
+
+/// A socket peer's process, user and group. The process is 0 when a PID namespace hides it.
+pub(super) type Peer = (libc::pid_t, libc::uid_t, libc::gid_t);
+
+pub(super) fn peer(fd: RawFd) -> io::Result<Peer> {
     let mut peer = libc::ucred {
         pid: 0,
         uid: 0,
@@ -127,8 +156,8 @@ fn compositor_pid(fd: RawFd) -> io::Result<libc::pid_t> {
     {
         return Err(io::Error::last_os_error());
     }
-    if peer.pid <= 0 {
-        return Err(io::Error::other("Wayland compositor PID is not visible"));
+    if len as usize != size_of_val(&peer) {
+        return Err(io::Error::other("short peer credentials"));
     }
-    Ok(peer.pid)
+    Ok((peer.pid, peer.uid, peer.gid))
 }

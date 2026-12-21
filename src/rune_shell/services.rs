@@ -13,7 +13,7 @@ use crate::{
 
 /// Handle each event on the shell. The next one is only taken once the shell saw the last, so a
 /// bounded channel keeps its meaning.
-fn listen<T: Send + 'static>(
+pub(super) fn listen<T: Send + 'static>(
     receiver: Receiver<T>,
     handle: impl Fn(&mut Shell, T) + Send + Sync + 'static,
 ) {
