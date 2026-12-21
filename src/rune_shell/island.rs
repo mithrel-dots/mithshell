@@ -282,6 +282,11 @@ impl Island {
         self.selected_service.as_deref()
     }
 
+    /// A side module took or released the keyboard.
+    pub(super) fn circle_changed(&mut self) {
+        self.sync_layers();
+    }
+
     pub(super) fn select_media_service(&mut self, service: &str) {
         let known = ui::model()
             .read()

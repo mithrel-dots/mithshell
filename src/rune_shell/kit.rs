@@ -63,6 +63,10 @@ impl Rect {
             && other.y < self.y + self.height
     }
 
+    pub fn size(&self) -> Size {
+        size(self.width, self.height)
+    }
+
     /// `el` at this place in its parent, out of the flow.
     pub fn place(&self, el: El) -> El {
         el.absolute(self.x, self.y).size(self.width, self.height)

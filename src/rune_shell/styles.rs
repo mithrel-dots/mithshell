@@ -40,6 +40,7 @@ const ROOT_FONTS: &str = r#"
 }
 .voice-transcript { font-family: sans-serif; }
 .search-content { font-family: "Inter", sans-serif; color: @ms_on_surface; }
+.circle-surface.overview-circle { font-family: "Adwaita Sans", "Inter", sans-serif; }
 "#;
 // The native lock uses solid surfaces and its system UI face for controls.
 const LOCK_DEFAULTS: &str = r#"
@@ -349,6 +350,32 @@ pub(super) fn label_font(path: &str, size: f32, weight: f32) -> TextStyle {
         line_height: line_height(size),
         ..font(path, size)
     }
+}
+
+/// `label` with a native font family too, and lines `leading` times the font size apart.
+#[allow(clippy::too_many_arguments)] // one more knob than `label`
+pub(super) fn label_in(
+    family: &str,
+    leading: f32,
+    path: &str,
+    content: impl rune::IntoTextStr,
+    size: f32,
+    weight: f32,
+    color: Rgba,
+) -> El {
+    let own = paint(path);
+    let size = own.text_size.unwrap_or(size);
+    let font = TextStyle {
+        family: own
+            .family
+            .or_else(|| with(|styles| styles.fonts.stack(family)))
+            .map_or(Family::Sans, Family::Named),
+        weight: own.weight.unwrap_or(weight),
+        size,
+        line_height: size * leading,
+        ..font(path, size)
+    };
+    label(path, content, size, weight, color).font(font)
 }
 
 /// The golden ratio, as the shell's layouts were tuned with.

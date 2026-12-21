@@ -623,6 +623,13 @@ impl<V: View> Surface<V> {
         self.me.redraw();
         result
     }
+
+    /// `update` that rebuilds the view only if `f` returns that it looks different.
+    pub(super) fn update_if(&self, f: impl FnOnce(&mut V) -> bool) {
+        if f(&mut self.view.borrow_mut()) {
+            self.me.redraw();
+        }
+    }
 }
 
 /// Rebuild every surface after a style, palette or motion preference change.
