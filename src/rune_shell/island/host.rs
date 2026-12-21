@@ -1,4 +1,4 @@
-use rune::{El, KeyEvent, PointerEvent, TextEdit, Tx};
+use rune::{El, FieldMenuRequest, KeyEvent, PointerEvent, TextEdit, Tx};
 
 use super::*;
 use crate::rune_shell::{
@@ -100,10 +100,19 @@ impl View for Island {
         turn
     }
 
-    fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+    fn key_edit(&mut self, event: &KeyEvent, edit: &mut TextEdit, tx: &mut Tx) -> bool {
         match &self.launcher {
-            Some(view) if self.content.stage() == Stage::Search => view.borrow_mut().key(event, tx),
+            Some(view) if self.content.stage() == Stage::Search => {
+                view.borrow_mut().key_edit(event, edit, tx)
+            }
             _ => false,
+        }
+    }
+
+    fn field_menu(&mut self, request: FieldMenuRequest, tx: &mut Tx) {
+        match &self.launcher {
+            Some(view) => view.borrow_mut().field_menu(request, tx),
+            None => tx.resolve_field_menu(None),
         }
     }
 

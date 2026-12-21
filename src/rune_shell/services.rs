@@ -181,7 +181,7 @@ pub(super) fn attach(start: Start) -> Option<tarragon::Listener> {
             launcher::action_settled(&event);
             shell.launchers.retain(|_, launcher| {
                 launcher.handle_event(&event);
-                launcher.is_open()
+                launcher.is_alive()
             });
         });
         listen(start.notices, |shell, event| {

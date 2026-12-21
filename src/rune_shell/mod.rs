@@ -414,6 +414,7 @@ impl Shell {
                 .get(name)
                 .is_some_and(|display| display.id == output.id)
         });
+        launcher::retain_outputs(|id| displays.values().any(|output| output.id == *id));
         let mut available = displays.clone();
         self.displays = displays;
         available.retain(|name, _| self.config.shell.shows_on(name));

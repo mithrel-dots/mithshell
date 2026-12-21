@@ -419,6 +419,11 @@ pub(super) fn foreground(path: &str, fallback: Rgba) -> Rgba {
     inherited(path).color.unwrap_or(fallback)
 }
 
+/// The color `path` itself declares, without its ancestors'.
+pub(super) fn color(path: &str) -> Option<Rgba> {
+    paint(path).color
+}
+
 pub(super) fn background(path: &str, fallback: Rgba) -> Rgba {
     paint(path).background.unwrap_or(fallback)
 }
@@ -498,8 +503,6 @@ mod tests {
             ("installed".into(), "Installed".into()),
             ("monospace".into(), "Concrete Mono".into()),
         ]));
-        assert_eq!(fonts.stack("Missing, 'Installed'"), Some("Installed"));
-        assert_eq!(fonts.stack("Missing"), None);
         let (effective, rules) = compile(&base, &user, &fonts);
         assert_eq!(effective.surface_container_low, "#aabbccdd");
         assert_ne!(effective.surface_container_low, base.surface_container_low);

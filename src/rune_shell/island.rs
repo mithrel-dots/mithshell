@@ -239,8 +239,12 @@ impl Island {
     }
 
     /// The surface's root font size.
-    fn rem(&self) -> f32 {
+    pub(super) fn rem(&self) -> f32 {
         self.layout.scaled(16.)
+    }
+
+    pub(super) fn output(&self) -> &Output {
+        &self.output
     }
 
     pub(super) fn resize_for_output(&mut self, output: (f32, f32)) {
@@ -251,6 +255,9 @@ impl Island {
         self.output.size = output.into();
         self.layout = Layout::new(&self.config, &self.monitor, output);
         self.size = self.layout.backing_extent();
+        if let Some(launcher) = &self.launcher {
+            launcher.borrow_mut().set_rem(self.rem());
+        }
         let surface = self.me().surface();
         surface.resize(self.size.into());
         surface.set_placement(Some(placement(&self.layout)));
@@ -305,6 +312,22 @@ impl Island {
         self.launcher_wide = false;
         self.hovered = false;
         self.show(Page::Compact);
+    }
+
+    /// `view` closed or moved to another surface. A newer launcher stays.
+    pub(super) fn remove_launcher(&mut self, view: &Rc<RefCell<SearchView>>) {
+        if self
+            .launcher
+            .as_ref()
+            .is_some_and(|shown| Rc::ptr_eq(shown, view))
+        {
+            self.set_launcher(None);
+        }
+    }
+
+    /// Keeps the island above windows next to an independent launcher.
+    pub(super) fn companion(&self) -> layers::Companion {
+        self.host.companion(|island| &mut island.host)
     }
 
     /// The launcher's preview pane opened or closed; resize the face around it.
@@ -529,12 +552,18 @@ impl Island {
         self.sync_clock();
         self.sync_history_tick(self.content.shows_history());
         if from != stage {
-            // Never mount a detached launcher in both windows. A reversal
-            // before content-in starts keeps the face that's still visible.
+            // A reversal before content-in starts keeps the face that's still visible.
             if self.sample.incoming > 0. || self.outgoing.is_none() {
-                self.outgoing = (from != Stage::Search).then_some(old);
+                // Never mount a detached launcher in both windows.
+                let detached =
+                    matches!(&old, Content::Search(view, _) if !view.borrow().is_closed());
+                self.outgoing = (!detached).then_some(old);
             } else {
                 self.sample.incoming = self.sample.outgoing;
+            }
+            if stage == Stage::Search {
+                // Two launchers would show the surface's one text field.
+                self.outgoing.take_if(|old| old.stage() == Stage::Search);
             }
         }
         let moved = self.retarget(from);

@@ -18,7 +18,8 @@ use std::{
 
 use glib::thread_guard::ThreadGuard;
 use rune::{
-    AppHandle, Availability, Cx, El, HelpLook, KeyEvent, OverlayHandle, OverlaySpec, TextEdit, Tx,
+    App, AppHandle, AppSpec, Availability, Cx, El, FieldMenuRequest, HelpLook, KeyEvent,
+    OverlayHandle, OverlaySpec, TextEdit, Tx, WindowSpec,
 };
 
 use super::{Shell, ShellState, kit::Colors, layers, styles};
@@ -247,6 +248,37 @@ pub(super) struct State {
 
 pub(super) type Handle = OverlayHandle<State>;
 
+/// What shows a view.
+#[derive(Clone)]
+enum Target {
+    Layer(Handle),
+    /// Only a detached launcher has a regular window.
+    Window(AppHandle<State>),
+}
+
+impl Target {
+    fn update(&self, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
+        match self {
+            Self::Layer(layer) => layer.update(f),
+            Self::Window(window) => window.update(f),
+        }
+    }
+
+    fn update_if(&self, f: impl FnOnce(&mut State, &mut Tx) -> bool + Send + 'static) {
+        match self {
+            Self::Layer(layer) => layer.update_if(f),
+            Self::Window(window) => window.update_if(f),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Layer(layer) => layer.close(),
+            Self::Window(window) => window.close(),
+        }
+    }
+}
+
 impl State {
     /// Where the surface is on its output. Its handlers get coordinates relative to that.
     pub(super) fn origin(&self) -> (f32, f32) {
@@ -260,7 +292,7 @@ pub(super) fn same_surface(a: &Handle, b: &Handle) -> bool {
 }
 
 /// What the view needs after its state was polled.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Frame {
     #[default]
     Idle,
@@ -289,6 +321,19 @@ pub(super) trait View: Sized + 'static {
         false
     }
 
+    /// `key` for a view with a text field.
+    fn key_edit(&mut self, event: &KeyEvent, _: &mut TextEdit, tx: &mut Tx) -> bool {
+        self.key(event, tx)
+    }
+
+    /// The text field asks for its context menu: answer with `Tx::resolve_field_menu`.
+    fn field_menu(&mut self, _: FieldMenuRequest, tx: &mut Tx) {
+        tx.resolve_field_menu(None);
+    }
+
+    /// The compositor or the user closed the view's regular window.
+    fn closed(&mut self) {}
+
     /// The compositor refused or closed the surface. Return whether the view deals with it; the
     /// shell otherwise ends when this was its first surface.
     fn refused(&mut self, _: &str) -> bool {
@@ -309,14 +354,14 @@ pub(super) trait View: Sized + 'static {
 /// A view on its surface: what handlers, timers and tasks hold. It doesn't keep the view alive.
 pub(super) struct Me<V> {
     view: Weak<RefCell<V>>,
-    surface: Handle,
+    target: Target,
 }
 
 impl<V> Clone for Me<V> {
     fn clone(&self) -> Self {
         Self {
             view: self.view.clone(),
-            surface: self.surface.clone(),
+            target: self.target.clone(),
         }
     }
 }
@@ -324,14 +369,30 @@ impl<V> Clone for Me<V> {
 impl<V: 'static> Me<V> {
     /// `view`, embedded in `surface`.
     pub(super) fn new(view: &Rc<RefCell<V>>, surface: &Handle) -> Self {
+        Self::embedded(Rc::downgrade(view), surface)
+    }
+
+    /// `new` for a view that is still being made.
+    pub(super) fn embedded(view: Weak<RefCell<V>>, surface: &Handle) -> Self {
         Self {
-            view: Rc::downgrade(view),
-            surface: surface.clone(),
+            view,
+            target: Target::Layer(surface.clone()),
         }
     }
 
+    /// The layer surface. A view in a regular window has none.
     pub(super) fn surface(&self) -> &Handle {
-        &self.surface
+        match &self.target {
+            Target::Layer(layer) => layer,
+            Target::Window(_) => unreachable!("a regular window is not a layer surface"),
+        }
+    }
+
+    /// Change the view at once and rebuild it. Its own handlers can't call this: they borrow it.
+    pub(super) fn update<R>(&self, f: impl FnOnce(&mut V) -> R) -> Option<R> {
+        let result = f(&mut self.view.upgrade()?.borrow_mut());
+        self.redraw();
+        Some(result)
     }
 
     /// A press handler. The surface rebuilds after it.
@@ -385,19 +446,36 @@ impl<V: 'static> Me<V> {
         }
     }
 
+    /// `on_edit` for a key handler.
+    pub(super) fn on_key_edit(
+        &self,
+        f: impl Fn(&mut V, &KeyEvent, &mut TextEdit, &mut Tx) -> bool + 'static,
+    ) -> impl Fn(&mut State, &KeyEvent, &mut Tx) -> bool + 'static {
+        let view = self.view.clone();
+        move |state, event, tx| {
+            view.upgrade()
+                .is_some_and(|view| f(&mut view.borrow_mut(), event, &mut state.edit, tx))
+        }
+    }
+
     /// Change the view in the surface's next turn, then rebuild it.
     pub(super) fn send(&self, f: impl FnOnce(&mut V, &mut Tx) + 'static) {
+        self.send_edit(move |view, _, tx| f(view, tx));
+    }
+
+    /// `send` for work that reads or changes the surface's text field.
+    pub(super) fn send_edit(&self, f: impl FnOnce(&mut V, &mut TextEdit, &mut Tx) + 'static) {
         let work = ThreadGuard::new((self.view.clone(), f));
-        self.surface.update(move |_, tx| {
+        self.target.update(move |state, tx| {
             let (view, f) = work.into_inner();
             if let Some(view) = view.upgrade() {
-                f(&mut view.borrow_mut(), tx);
+                f(&mut view.borrow_mut(), &mut state.edit, tx);
             }
         });
     }
 
     pub(super) fn redraw(&self) {
-        self.surface.update(|_, _| {});
+        self.target.update(|_, _| {});
     }
 
     /// `send` after a delay.
@@ -426,10 +504,10 @@ impl<V: 'static> Me<V> {
                 }),
             )
         });
-        let surface = self.surface.clone();
+        let target = self.target.clone();
         let mut task = spawn(async move {
             let _ = reply.try_send(future.await);
-            surface.update_if(move |_, tx| {
+            target.update_if(move |_, tx| {
                 let work = TIMERS.with(|timers| timers.borrow_mut().remove(&id));
                 work.map(|work| work(tx)).is_some()
             });
@@ -443,6 +521,7 @@ type Timer = Box<dyn FnOnce(&mut Tx)>;
 
 thread_local! {
     static NEXT_TIMER: Cell<u64> = const { Cell::new(0) };
+    static NEXT_WINDOW: Cell<u64> = const { Cell::new(0) };
     static TIMERS: RefCell<HashMap<u64, Timer>> = RefCell::default();
 }
 
@@ -450,7 +529,9 @@ thread_local! {
 trait Root {
     fn view(&self, edit: &TextEdit, cx: &mut Cx<State>) -> El;
     fn poll(&self, tx: &mut Tx) -> Frame;
-    fn key(&self, event: &KeyEvent, tx: &mut Tx) -> bool;
+    fn key(&self, event: &KeyEvent, edit: &mut TextEdit, tx: &mut Tx) -> bool;
+    fn field_menu(&self, request: FieldMenuRequest, tx: &mut Tx);
+    fn closed(&self);
     fn origin(&self) -> (f32, f32);
     fn failure(&self) -> Option<String>;
     fn refused(&self, error: &str) -> bool;
@@ -471,8 +552,16 @@ impl<V: View> Root for Rooted<V> {
         self.view.borrow_mut().poll(tx)
     }
 
-    fn key(&self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        self.view.borrow_mut().key(event, tx)
+    fn key(&self, event: &KeyEvent, edit: &mut TextEdit, tx: &mut Tx) -> bool {
+        self.view.borrow_mut().key_edit(event, edit, tx)
+    }
+
+    fn field_menu(&self, request: FieldMenuRequest, tx: &mut Tx) {
+        self.view.borrow_mut().field_menu(request, tx);
+    }
+
+    fn closed(&self) {
+        self.view.borrow_mut().closed();
     }
 
     fn origin(&self) -> (f32, f32) {
@@ -480,7 +569,10 @@ impl<V: View> Root for Rooted<V> {
     }
 
     fn failure(&self) -> Option<String> {
-        self.me.get()?.surface.failure()
+        match &self.me.get()?.target {
+            Target::Layer(layer) => layer.failure(),
+            Target::Window(window) => window.window_error(),
+        }
     }
 
     fn refused(&self, error: &str) -> bool {
@@ -488,36 +580,43 @@ impl<V: View> Root for Rooted<V> {
     }
 }
 
+fn root_view(state: &State, cx: &mut Cx<State>) -> El {
+    cx.reduced_motion(reduce_motion());
+    let colors = Colors::from(&*styles::palette());
+    cx.help_look(
+        HelpLook::system(true)
+            .fill(colors.raised.into())
+            .ink(colors.text.into()),
+    );
+    // A focused control's keys bubble to the root; without focus they arrive at `on_key`.
+    state
+        .view
+        .view(&state.edit, cx)
+        .instant_changes()
+        .chain_on_key(root_key)
+}
+
+fn root_poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
+    let frame = state.view.poll(tx);
+    if frame == Frame::Moving {
+        tx.wake_after(Duration::ZERO);
+    }
+    // The last moving frame drew just short of the end.
+    let landed = std::mem::replace(&mut state.moving, frame == Frame::Moving);
+    frame != Frame::Idle || landed
+}
+
+fn root_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    state.view.key(event, &mut state.edit, tx) || layers::is_escape(event) && layers::dismiss(true)
+}
+
+fn root_field_menu(state: &mut State, request: FieldMenuRequest, tx: &mut Tx) {
+    state.view.field_menu(request, tx);
+}
+
 /// An overlay spec for any view. Changes snap by default, as the shell's own clocks drive its
 /// motion: use `El::animated_changes` where Rune's springs and curves should.
 pub(super) fn spec(namespace: &'static str, size: (f32, f32)) -> OverlaySpec<State> {
-    fn view(state: &State, cx: &mut Cx<State>) -> El {
-        cx.reduced_motion(reduce_motion());
-        let colors = Colors::from(&*styles::palette());
-        cx.help_look(
-            HelpLook::system(true)
-                .fill(colors.raised.into())
-                .ink(colors.text.into()),
-        );
-        // A focused control's keys bubble to the root; without focus they arrive at `on_key`.
-        state
-            .view
-            .view(&state.edit, cx)
-            .instant_changes()
-            .chain_on_key(key)
-    }
-    fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
-        let frame = state.view.poll(tx);
-        if frame == Frame::Moving {
-            tx.wake_after(Duration::ZERO);
-        }
-        // The last moving frame drew just short of the end.
-        let landed = std::mem::replace(&mut state.moving, frame == Frame::Moving);
-        frame != Frame::Idle || landed
-    }
-    fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-        state.view.key(event, tx) || layers::is_escape(event) && layers::dismiss(true)
-    }
     fn availability(state: &mut State, availability: Availability, _: &mut Tx) {
         match availability {
             Availability::Unknown => {}
@@ -534,9 +633,10 @@ pub(super) fn spec(namespace: &'static str, size: (f32, f32)) -> OverlaySpec<Sta
             }
         }
     }
-    OverlaySpec::new(namespace, size, view)
-        .poll(poll)
-        .on_key(key)
+    OverlaySpec::new(namespace, size, root_view)
+        .poll(root_poll)
+        .on_key(root_key)
+        .on_field_menu(root_field_menu)
         .on_availability(availability)
 }
 
@@ -550,7 +650,7 @@ pub(super) struct Surface<V: 'static> {
 
 impl<V> Drop for Surface<V> {
     fn drop(&mut self) {
-        self.me.surface.close();
+        self.me.target.close();
     }
 }
 
@@ -558,23 +658,56 @@ impl<V: View> Surface<V> {
     /// Create the surface on the next turn of the event loop. It stays hidden until `show`.
     pub(super) fn create(spec: OverlaySpec<State>, view: V) -> Self {
         let view = Rc::new(RefCell::new(view));
+        Self::mount(view, TextEdit::default(), |state| {
+            let parts = ThreadGuard::new((spec, state));
+            Target::Layer(app().overlay(move || parts.into_inner()))
+        })
+    }
+
+    /// Show `view` and its text field in a regular window instead of the surface it was on.
+    pub(super) fn window(
+        view: Rc<RefCell<V>>,
+        edit: TextEdit,
+        app_id: &'static str,
+        title: &'static str,
+        size: (f32, f32),
+    ) -> Self {
+        Self::mount(view, edit, |state| {
+            let mut spec = AppSpec::without_init(title, size, root_view);
+            spec.min_size = Some((size.0 / 2., size.1 / 2.));
+            spec.poll = Some(root_poll);
+            spec.on_key = Some(root_key);
+            let window = App::new_with(spec, move || state)
+                .app_id(app_id)
+                .on_field_menu(root_field_menu)
+                .on_close(|state, _| state.view.closed());
+            let handle = window.handle();
+            // Open windows need distinct keys.
+            let key = NEXT_WINDOW.with(|next| next.replace(next.get() + 1));
+            rune::open_window(WindowSpec::from_app(format!("{app_id}-{key}"), window));
+            Target::Window(handle)
+        })
+    }
+
+    fn mount(view: Rc<RefCell<V>>, edit: TextEdit, open: impl FnOnce(State) -> Target) -> Self {
         let root = Rc::new(Rooted {
             view: view.clone(),
             me: OnceCell::new(),
         });
-        let state = State {
+        let target = open(State {
             view: root.clone(),
-            edit: TextEdit::default(),
+            edit,
             moving: false,
+        });
+        let me = Me {
+            view: Rc::downgrade(&view),
+            target: target.clone(),
         };
-        let parts = ThreadGuard::new((spec, state));
-        let handle = app().overlay(move || parts.into_inner());
-        let me = Me::new(&view, &handle);
         let _ = root.me.set(me.clone());
         view.borrow_mut().attached(&me);
         let redraw: Rc<dyn Fn()> = Rc::new({
-            let handle = handle.clone();
-            move || handle.update(|_, _| {})
+            let target = target.clone();
+            move || target.update(|_, _| {})
         });
         SURFACES.with(|surfaces| {
             let mut surfaces = surfaces.borrow_mut();
@@ -585,7 +718,7 @@ impl<V: View> Surface<V> {
             let view = Rc::downgrade(&view);
             model().observe(move || {
                 let view = ThreadGuard::new(view.clone());
-                handle.update_if(move |_, tx| {
+                target.update_if(move |_, tx| {
                     let view = view.into_inner().upgrade();
                     view.is_some_and(|view| view.borrow_mut().model_changed(tx))
                 });
@@ -606,7 +739,18 @@ impl<V: View> Surface<V> {
     }
 
     pub(super) fn handle(&self) -> &Handle {
-        &self.me.surface
+        self.me.surface()
+    }
+
+    pub(super) fn view(&self) -> &Rc<RefCell<V>> {
+        &self.view
+    }
+
+    /// Bring a regular window to the front. A layer surface always is.
+    pub(super) fn activate(&self) {
+        if let Target::Window(window) = &self.me.target {
+            window.focus();
+        }
     }
 
     pub(super) fn me(&self) -> &Me<V> {
