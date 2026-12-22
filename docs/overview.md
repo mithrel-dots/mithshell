@@ -3,20 +3,27 @@
 Install the system GBM development library (provided by Mesa here). Build with `cargo build -j2`. Workspace capture runs in the CLI. The widget column needs a running daemon built from the same revision.
 
 ```sh
-# Live DMA-BUF overview
-target/debug/mithshell overview --monitor DP-1 --live --show
+# Toggle the live overview on the focused output
+target/debug/mithshell overview
+
+# Explicit toggle on a named output
+target/debug/mithshell overview toggle --monitor DP-1
 
 # Five-second offscreen benchmarks
 target/debug/mithshell overview --monitor DP-1 --live
 target/debug/mithshell overview --monitor DP-1 --live --shm
 
-# One-shot probes
-target/debug/mithshell overview --monitor DP-1
+# One-shot offscreen probe
+target/debug/mithshell overview --monitor DP-1 --probe
+
+# Visible snapshots
 target/debug/mithshell overview --monitor DP-1 --show
 target/debug/mithshell overview --monitor DP-1 --windows --show
 ```
 
-Omit the monitor to use the focused output. By default the command prints only capture statistics. **Showing the overlay exposes inactive workspace contents to anyone viewing the output.** With `--show`, the opening zoom shrinks the current workspace from full output size into its overview row, revealing neighboring rows. The center workspace defaults to 58% of the output dimensions, with partial rows above and below when neighbors exist. The diagnostic `--windows` view fits all rows and its extra strip. The overlay requests exclusive layer-shell keyboard focus. By default it closes after five seconds without arrow input, or immediately on Enter, Escape or focus loss. Mouse input passes through the preview layer. The widget column accepts pointer input. The compositor retains control of global shortcuts. Offscreen probes never request keyboard focus.
+`mithshell overview` and `mithshell overview toggle` both open the live overview or close the one already on that output. Omit `--monitor` to use the focused output. The first command runs until the overview closes, so you can bind it to a single shortcut. The original `--live --show` still opens the live view and prints capture statistics. For scripts that previously ran a bare `overview` to collect statistics offscreen, add `--probe`.
+
+**Showing the overlay exposes inactive workspace contents to anyone viewing the output.** The opening zoom shrinks the current workspace from full output size into its overview row, revealing neighboring rows. The center workspace defaults to 58% of the output dimensions, with partial rows above and below when neighbors exist. The diagnostic `--windows` view fits all rows and its extra strip. The overlay requests exclusive layer-shell keyboard focus. By default it closes after five seconds without arrow input, or immediately on Enter, Escape or focus loss. Mouse input passes through the preview layer. The widget column accepts pointer input. The compositor retains control of global shortcuts. Offscreen probes never request keyboard focus.
 
 The overview reads the output’s static wallpaper from Skwd Wall v2’s cached `outputs.json`, decodes it at up to 1920 × 1080 and uses a dimmed center crop behind the previews. This keeps full-size desktop windows and desktop widgets hidden. Missing images and unsupported wallpaper types use a dark backdrop. The wallpaper is loaded once per opening and does not follow animated wallpapers. No images are written to disk. The daemon runs no capture loop for the overview.
 
@@ -48,14 +55,14 @@ Notification history scrolls inside its card and shrinks to leave room for the o
 
 The column shares the daemon’s live data and controls. It has its own calendar month, player selection, and scroll positions, and works even on outputs excluded from `shell.monitors`. It reserves no space and leaves keyboard navigation with the preview. The keyboard inactivity timeout still applies while using the mouse.
 
-After upgrading, restart the daemon with the new binary. A config reload alone cannot add the IPC command to an older process. For a daemon using a custom socket, run `target/debug/mithshell --socket "$socket" overview --live --show`. If the connection fails, the previews continue alone. The connection stays open across workspace changes. Disconnecting, locking, reloading the configuration or removing the output closes the column. Offscreen benchmarks never request widgets.
+If you are upgrading from a version without the widget column, restart the daemon with the new binary. A config reload alone cannot add the IPC command to an older process. For a daemon using a custom socket, run `target/debug/mithshell --socket "$socket" overview`. If the connection fails, the previews continue alone. The connection stays open across workspace changes. Disconnecting, locking, reloading the configuration or removing the output closes the column. Offscreen benchmarks never request widgets.
 
 ## Animation options
 
 Set `animations = "hyprland"` under `[overview]` to follow the compositor every time. The `--animations` flag overrides that choice for a single invocation.
 
 ```sh
-target/debug/mithshell overview --live --show --animations hyprland
+target/debug/mithshell overview --animations hyprland
 ```
 
 - `builtin` (default) zooms out over 330 ms, slides vertically over 220 ms and zooms back in over 210 ms.

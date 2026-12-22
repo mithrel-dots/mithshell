@@ -7,10 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
     fs::File,
-    os::{
-        fd::{AsFd, AsRawFd},
-        unix::fs::FileExt,
-    },
+    os::{fd::AsFd, unix::fs::FileExt},
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -114,6 +111,7 @@ mod animation;
 mod keyboard;
 mod live;
 mod navigation;
+mod toggle;
 mod wallpaper;
 
 #[derive(Default)]
@@ -123,6 +121,7 @@ struct State {
     motion: animation::Motion,
     live: live::Streams,
     input: keyboard::Input,
+    toggle: Option<std::os::unix::net::UnixListener>,
     configured: Option<(i32, i32)>,
     tick: bool,
     workspaces: Vec<(ws::ExtWorkspaceHandleV1, String)>,
@@ -297,36 +296,23 @@ fn wait(queue: &mut Queue, s: &mut State, until: impl Fn(&State) -> bool) -> Res
         if until(s) {
             return Ok(());
         }
-        queue.flush()?;
-        let Some(read) = queue.prepare_read() else {
-            continue;
-        };
-        ensure!(readable(read.connection_fd(), deadline)?, "capture timeout");
-        read.read()?;
+        ensure!(read_events(queue, s, deadline)?, "capture timeout");
     }
 }
 
-// Both the frame scheduler and the initial capture wait on the Wayland socket.
-// An interrupted poll must not restart the deadline or fail the capture.
-fn readable(fd: std::os::fd::BorrowedFd<'_>, deadline: Instant) -> std::io::Result<bool> {
-    let mut pollfd = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
+fn read_events(queue: &mut Queue, s: &mut State, deadline: Instant) -> Result<bool> {
+    queue.flush()?;
+    let Some(read) = queue.prepare_read() else {
+        return Ok(true);
     };
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let ms = (remaining.as_secs_f64() * 1000.).ceil() as i32;
-        // SAFETY: fd stays borrowed for the call and pollfd is the only entry.
-        let result = unsafe { libc::poll(&raw mut pollfd, 1, ms) };
-        if result >= 0 {
-            return Ok(result > 0);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
+    match toggle::wait(read.connection_fd(), s.toggle.as_ref(), deadline)? {
+        toggle::Event::Timeout => return Ok(false),
+        toggle::Event::Dismiss => s.input.dismiss = true,
+        toggle::Event::Wayland => {
+            read.read()?;
         }
     }
+    Ok(true)
 }
 
 struct Thumbnail {
@@ -435,20 +421,24 @@ fn start_rows(
     live::prepare(globals, queue, s, shm, use_shm)
 }
 
-pub fn run(
-    socket: Option<std::path::PathBuf>,
-    monitor: Option<String>,
-    show: bool,
-    windows: bool,
-    live: bool,
-    use_shm: bool,
-    animations: Option<crate::config::OverviewAnimations>,
-) -> Result<()> {
+pub fn run(socket: Option<std::path::PathBuf>, args: crate::cli::OverviewArgs) -> Result<()> {
+    let toggle = args.toggles();
+    let show = toggle || args.show;
+    let live = toggle || args.live || args.shm;
+    let windows = args.windows;
     let monitors: Vec<Monitor> = query_json("monitors")?;
     let m = monitors
         .into_iter()
-        .find(|m| monitor.as_ref().map_or(m.focused, |n| *n == m.name))
+        .find(|m| args.monitor.as_ref().map_or(m.focused, |n| *n == m.name))
         .context("output unavailable")?;
+    let mut s = State::default();
+    s.live.quiet = toggle;
+    if show {
+        let Some(listener) = toggle::acquire(&m.name, toggle).context("overview toggle")? else {
+            return Ok(());
+        };
+        s.toggle = Some(listener);
+    }
     let mut spaces: Vec<Workspace> = query_json("workspaces")?;
     spaces.retain(|w| w.monitor == m.name);
     spaces.sort_by_key(|w| w.id);
@@ -464,7 +454,6 @@ pub fn run(
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let q = &queue.handle();
-    let mut s = State::default();
     let shm: Shm = globals.bind(q, 1..=1, ())?;
     let _: manager::ExtWorkspaceManagerV1 = globals.bind(q, 1..=1, ())?;
     if windows {
@@ -487,7 +476,7 @@ pub fn run(
         if s.settings.widgets {
             s.column_socket = path;
         }
-        s.motion = animation::Motion::load(animations, &s.settings);
+        s.motion = animation::Motion::load(args.animations, &s.settings);
         keyboard::bind(&globals, q, &mut s)?;
         for g in globals.contents().clone_list() {
             if g.interface == Output::interface().name && g.version >= 4 {
@@ -498,8 +487,11 @@ pub fn run(
     queue.roundtrip(&mut s)?;
     if live {
         start_rows(
-            &globals, &mut queue, &mut s, &shm, &spaces, current, use_shm,
+            &globals, &mut queue, &mut s, &shm, &spaces, current, args.shm,
         )?;
+        if s.input.dismiss {
+            return Ok(());
+        }
         if show {
             let rows = s.live.rows();
             display(&globals, &mut queue, &mut s, &shm, &m.name, rows, vec![])?;

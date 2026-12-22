@@ -62,10 +62,12 @@ previews work without them.
 
 ## Workspace overview
 
-Run `mithshell overview --live --show` to open the experimental workspace
-overview on the focused output. Up and Down switch workspaces. Left and Right
-focus windows in scrolling layouts. Escape or Enter closes the overview.
-Inactive workspaces are visible while it is open. See the
+Run `mithshell overview` to open the live workspace overview on the focused
+output. Run it again to close it. `mithshell overview toggle` does the same
+thing. Add `--monitor DP-1` to target a specific output. Up and Down switch
+workspaces. Left and Right focus windows in scrolling layouts. Escape or
+Enter closes the overview. Inactive workspaces are visible while it is open.
+Use `mithshell overview --probe` for the previous offscreen capture. See the
 [overview guide](docs/overview.md) for capture requirements, configuration
 and offscreen benchmarks.
 

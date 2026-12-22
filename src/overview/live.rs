@@ -12,6 +12,7 @@ const FORMAT: gbm::Format = gbm::Format::Argb8888;
 
 #[derive(Default)]
 pub(super) struct Streams {
+    pub(super) quiet: bool,
     slots: Vec<Slot>,
     busy: HashSet<Buffer>,
     retired: Vec<Buffer>,
@@ -228,7 +229,9 @@ impl Dispatch<Frame, LiveCapture> for State {
                 };
                 frame.destroy();
                 slot.current = Some(index);
-                slot.timings.push(start.elapsed());
+                if !s.live.quiet {
+                    slot.timings.push(start.elapsed());
+                }
                 slot.ready = true;
             }
             frame::Event::Ready => s.error = Some("unsupported live transform".into()),
@@ -266,7 +269,7 @@ impl Dispatch<params::ZwpLinuxBufferParamsV1, ()> for State {
     }
 }
 
-fn device(id: libc::dev_t) -> Result<gbm::Device<File>> {
+fn device(id: libc::dev_t, quiet: bool) -> Result<gbm::Device<File>> {
     // Resolve both primary and render dev_t values via their common DRM device.
     let path = format!(
         "/sys/dev/char/{}:{}/device/drm",
@@ -279,7 +282,9 @@ fn device(id: libc::dev_t) -> Result<gbm::Device<File>> {
         .find(|n| n.as_encoded_bytes().starts_with(b"renderD"))
         .context("no DRM render node")?;
     let path = std::path::Path::new("/dev/dri").join(node);
-    println!("allocator={}", path.display());
+    if !quiet {
+        println!("allocator={}", path.display());
+    }
     Ok(gbm::Device::new(
         OpenOptions::new().read(true).write(true).open(path)?,
     )?)
@@ -354,7 +359,7 @@ pub(super) fn prepare(
             "different capture devices"
         );
         if s.live.device.is_none() {
-            s.live.device = Some(device(id)?);
+            s.live.device = Some(device(id, s.live.quiet)?);
         }
         Some(globals.bind::<DmaBuf, _, _>(q, 3..=4, ())?)
     };
@@ -391,12 +396,14 @@ pub(super) fn prepare(
             .all(|slot| slot.current.is_some() || slot.stopped)
     })?;
     s.live.retain_active(|_| true);
-    println!(
-        "backend={} buffers={:.1}MiB first_batch={:.1?}",
-        if use_shm { "shm" } else { "dmabuf" },
-        bytes as f64 / 1048576.0,
-        start.elapsed()
-    );
+    if !s.live.quiet {
+        println!(
+            "backend={} buffers={:.1}MiB first_batch={:.1?}",
+            if use_shm { "shm" } else { "dmabuf" },
+            bytes as f64 / 1048576.0,
+            start.elapsed()
+        );
+    }
     Ok(())
 }
 
@@ -499,10 +506,6 @@ pub(super) fn stream(
         }
         let before_submit = Instant::now();
         submit(&mut s.live, q, false);
-        queue.flush()?;
-        let Some(read) = queue.prepare_read() else {
-            continue;
-        };
         let deadline = s
             .live
             .slots
@@ -512,9 +515,7 @@ pub(super) fn stream(
             .min()
             .unwrap_or(expires)
             .min(expires);
-        if readable(read.connection_fd(), deadline)? {
-            read.read()?;
-        }
+        read_events(queue, s, deadline)?;
     }
     if s.input.dismiss
         && let Some((_, _, name)) = output
@@ -530,6 +531,9 @@ pub(super) fn stream(
             frame.destroy()
         }
         slot.session.destroy();
+        if s.live.quiet {
+            continue;
+        }
         slot.timings.sort_unstable();
         let n = slot.timings.len();
         print!(

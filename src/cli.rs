@@ -16,30 +16,47 @@ pub struct Cli {
 
 pub use crate::config::OverviewAnimations;
 
+#[derive(Debug, Args)]
+pub struct OverviewArgs {
+    /// Toggle the live overview (the default when no capture mode is specified).
+    #[arg(value_parser = ["toggle"], conflicts_with_all = ["show", "windows", "live", "probe"])]
+    action: Option<String>,
+    /// Output name (defaults to the focused output).
+    #[arg(long)]
+    pub monitor: Option<String>,
+    /// Override the animation mode from [overview] for this invocation.
+    #[arg(long, value_enum)]
+    pub animations: Option<OverviewAnimations>,
+    /// Capture workspace statistics once without displaying the overview.
+    #[arg(long, conflicts_with_all = ["show", "live", "shm"])]
+    pub probe: bool,
+    /// Show a snapshot, or the live overview with --live.
+    #[arg(long)]
+    pub show: bool,
+    /// Also probe individual windows, including offscreen columns.
+    #[arg(long, conflicts_with_all = ["live", "shm"])]
+    pub windows: bool,
+    /// Stream workspace previews. Without --show, benchmark offscreen for five seconds.
+    #[arg(long)]
+    pub live: bool,
+    /// Use shared memory instead of DMA-BUF for live previews.
+    #[arg(long)]
+    pub shm: bool,
+}
+
+impl OverviewArgs {
+    pub(crate) fn toggles(&self) -> bool {
+        !self.show && !self.windows && !self.live && !self.probe
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Capture Hyprland workspace previews locally (experimental).
-    Overview {
-        /// Output name (defaults to the focused output).
-        #[arg(long)]
-        monitor: Option<String>,
-        /// Show the overview. Up/down switch workspaces, left/right focus scrolling windows.
-        /// Enter or Escape closes it, as does inactivity (five seconds by default).
-        #[arg(long)]
-        show: bool,
-        /// Override the animation mode from [overview] for this invocation.
-        #[arg(long, value_enum)]
-        animations: Option<OverviewAnimations>,
-        /// Also probe individual windows, including offscreen columns.
-        #[arg(long)]
-        windows: bool,
-        /// Stream workspace previews. Without --show, benchmark offscreen for five seconds.
-        #[arg(long, conflicts_with = "windows")]
-        live: bool,
-        /// Use shared memory instead of DMA-BUF for a live comparison.
-        #[arg(long, requires = "live")]
-        shm: bool,
-    },
+    /// Toggle the live Hyprland workspace overview (experimental).
+    ///
+    /// Run again, press Enter or Escape, or wait for the idle timeout to close it.
+    /// Up/down switch workspaces and left/right focus scrolling windows.
+    Overview(OverviewArgs),
 
     /// Run the long-lived shell.
     Daemon {
@@ -298,6 +315,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overview_defaults_to_toggle_and_keeps_capture_modes_explicit() {
+        for (flags, toggles) in [
+            (&[][..], true),
+            (&["toggle"], true),
+            (&["--monitor", "DP-1", "--animations", "off"], true),
+            (&["toggle", "--monitor", "DP-2", "--shm"], true),
+            (&["--show"], false),
+            (&["--probe"], false),
+            (&["--windows"], false),
+            (&["--windows", "--show"], false),
+            (&["--live", "--show"], false),
+            (&["--live", "--shm"], false),
+        ] {
+            let args = ["mithshell", "overview"]
+                .into_iter()
+                .chain(flags.iter().copied());
+            let Command::Overview(args) = Cli::try_parse_from(args).unwrap().command else {
+                unreachable!()
+            };
+            assert_eq!(args.toggles(), toggles, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn overview_rejects_mixed_actions_and_capture_modes() {
+        for flags in [
+            ["toggle", "--probe"],
+            ["toggle", "--live"],
+            ["toggle", "--show"],
+            ["toggle", "--windows"],
+            ["--probe", "--show"],
+            ["--live", "--windows"],
+            ["--windows", "--shm"],
+        ] {
+            let args = ["mithshell", "overview"].into_iter().chain(flags);
+            assert!(Cli::try_parse_from(args).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
     fn overview_animation_override_is_optional() {
         for (flag, expected) in [
             (None, None),
@@ -308,7 +365,8 @@ mod tests {
             if let Some(flag) = flag {
                 args.extend(["--animations", flag]);
             }
-            let Command::Overview { animations, .. } = Cli::try_parse_from(args).unwrap().command
+            let Command::Overview(OverviewArgs { animations, .. }) =
+                Cli::try_parse_from(args).unwrap().command
             else {
                 unreachable!()
             };
