@@ -304,16 +304,18 @@ impl Island {
             let block = bounds
                 .place(rune::el())
                 .key("block")
-                .border(1., self.colors.outline.into())
-                .border_layout()
-                .fill(self.colors.surface.into())
                 .radius(frame.radius)
                 .clip_rounded(frame.radius)
                 .opacity(opacity);
-            let block = styles::apply("box.island-surface", block).radius(frame.radius);
+            // The launcher's card has this look itself. Twice, it would hide what is behind it.
             let block = if stage == Stage::Search {
                 block
             } else {
+                let block = block
+                    .border(1., self.colors.outline.into())
+                    .border_layout()
+                    .fill(self.colors.surface.into());
+                let block = styles::apply("box.island-surface", block).radius(frame.radius);
                 let shade = bounds.place(rune::el()).key("shade").opacity(opacity);
                 root = root.child(styles::cast_shadow(PILL_STYLE, shade, frame.radius));
                 styles::shadows(PILL_STYLE, block)
