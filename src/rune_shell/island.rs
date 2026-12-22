@@ -13,12 +13,12 @@ mod transition;
 mod visuals;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use rune::{Align, El, ExclusiveZone, OverlayPlacement, ScreenEdge, WaylandLayer};
+use rune::{Align, El, ExclusiveZone, Live, OverlayPlacement, ScreenEdge, WaylandLayer};
 use serde_json::json;
 
 use super::{
@@ -90,6 +90,8 @@ pub(super) struct Island {
     outgoing: Option<Content>,
     pill_border: styles::BorderFade,
     panel_height: Option<(Stage, f32)>,
+    /// What the panel in view adds to its rows' laid-out height: once before and once after rounding.
+    rows: Cell<Option<(Stage, f32, f32)>>,
     /// The pointer in surface coordinates while it is over the input region.
     pointer: Option<(f32, f32)>,
     hovered: bool,
@@ -98,10 +100,9 @@ pub(super) struct Island {
     /// Move keyboard focus off the page's controls on the next frame.
     blur: bool,
     volume_draft: Option<(controls::VolumeHold, Task)>,
-    setting_brightness: bool,
     calendar_day: Option<glib::DateTime>,
     /// The notification history as drawn, in surface coordinates.
-    history: Rect,
+    history: Live<[f32; 4]>,
     spectrum: visuals::Reveal,
     spectrum_hide: Option<Task>,
     wave_epoch: Instant,
@@ -215,14 +216,14 @@ impl Island {
             outgoing: None,
             pill_border: Default::default(),
             panel_height: None,
+            rows: Cell::default(),
             pointer: None,
             hovered: false,
             uncovered: None,
             blur: false,
             volume_draft: None,
-            setting_brightness: false,
             calendar_day: None,
-            history: Rect::default(),
+            history: Live::new([0.; 4]),
             spectrum,
             spectrum_hide: None,
             wave_epoch: Instant::now(),
@@ -283,10 +284,6 @@ impl Island {
 
     pub(super) fn hardware_visible(&self) -> bool {
         matches!(self.content, Content::Peek(..) | Content::Dashboard(..))
-    }
-
-    pub(super) fn selected_media_service(&self) -> Option<&str> {
-        self.selected_service.as_deref()
     }
 
     /// A side module took or released the keyboard.
@@ -373,6 +370,8 @@ impl Island {
             .header()
             .is_some_and(|header| !header.tray.is_empty());
         let (_, viewport) = self.layout.parts(frame, self.size);
+        let [x, y, width, height] = self.history.get();
+        let history = rect(x, y, width, height);
         let playing = state.media.as_ref().filter(|m| {
             m.status == crate::state::PlaybackStatus::Playing
                 && !self
@@ -395,7 +394,7 @@ impl Island {
             "osd_visible": osd > 0., "osd_opacity": osd,
             "osd_overlay_visible": self.fullscreen_osd.visible(),
             "notification_visible": opacity(|s| s == Stage::Notification) > 0.,
-            "notification_history_visible": opacity(|s| s == Stage::Dashboard) > 0. && viewport.intersects(&self.history),
+            "notification_history_visible": opacity(|s| s == Stage::Dashboard) > 0. && viewport.intersects(&history),
             "tray_item_count": state.tray.len(), "tray_menu_open": self.tray_ui.borrow().menu_open(),
             "tray_hovered": self.hovered && matches!(stage, Stage::Idle | Stage::Peek | Stage::Media),
             "tray_visible": tray && stage.persistent() && !media_header, "tray_visible_media": tray && media_header,
@@ -624,6 +623,17 @@ impl Island {
         self.layout.styled_target(&self.content, height)
     }
 
+    /// Take the laid-out height of the panel's rows. Whether it changed the target.
+    fn measured(&mut self, (stage, inner, outer): (Stage, f32, f32), height: f32) -> bool {
+        let height = Some((stage, (height + inner).ceil() + outer));
+        if self.content.stage() != stage || self.panel_height == height {
+            return false;
+        }
+        self.panel_height = height;
+        self.retarget(stage);
+        true
+    }
+
     fn persistent_header(&self) -> bool {
         self.content.stage().persistent() && self.animation.as_ref().is_none_or(|(_, a)| a.roll)
     }
@@ -795,7 +805,9 @@ impl Island {
         })
         .expanded(expanded)
         .cursor(rune::Cursor::Pointer)
-        .focus_ring(1., 0., colors.primary.into())
+        // Inside, as the pill clips its content.
+        .focus_ring(1., -1., colors.primary.into())
+        .focus_ring_radius(self.sample.frame.radius)
         .on_press(move |_: &mut ui::State| {
             super::request_from_island(IpcCommand::Toggle {
                 monitor: MonitorTarget::Named(monitor.clone()),
@@ -958,8 +970,10 @@ impl Island {
                 .px(rem * 0.5)
                 .h(rem * 1.8)
                 .max_w(rem * 7.);
-            styles::hover(&path, button)
-                .child(styles::text(&path, chip.name.as_str(), rem * 0.8).truncate())
+            styles::hover(&path, button).child(
+                // Its own node, as the button's path would paint the button's box again.
+                styles::text(&format!("{path} text"), chip.name.as_str(), rem * 0.8).truncate(),
+            )
         }
     }
 }

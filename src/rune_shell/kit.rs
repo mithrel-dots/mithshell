@@ -154,13 +154,6 @@ pub(super) fn control(label: impl Into<String>, colors: Colors, rem: f32) -> El 
         .cursor(rune::Cursor::Pointer)
 }
 
-/// `control` with its label as text, highlighted under the pointer. `path` styles the text.
-pub(super) fn button(path: &str, label: &str, colors: Colors, rem: f32) -> El {
-    control(label, colors, rem)
-        .hover_fill(colors.primary.alpha(0.35).into())
-        .child(styles::text(path, label, rem))
-}
-
 /// A level bar as GTK draws one: `path` is the bar's node and `fill` its inner node's name.
 pub(super) fn meter(fraction: f32, colors: Colors, path: &str, fill: &str, rem: f32) -> El {
     let trough = format!("{path} trough");

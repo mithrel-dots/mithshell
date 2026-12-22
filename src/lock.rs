@@ -29,7 +29,7 @@ pub use pam::Outcome;
 /// while the persistent PAM worker is still handling its previous request.
 pub(crate) fn next_auth_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         value.checked_add(1)
     })
     .expect("authentication attempt IDs exhausted")

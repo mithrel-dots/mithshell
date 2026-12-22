@@ -1,4 +1,4 @@
-use rune::{El, FieldMenuRequest, KeyEvent, PointerEvent, TextEdit, Tx};
+use rune::{El, FieldMenuRequest, KeyEvent, PointerEvent, Spring, TextEdit, Tx};
 
 use super::*;
 use crate::rune_shell::{
@@ -37,6 +37,8 @@ impl View for Island {
         let mut root = rune::el()
             .w_full()
             .h_full()
+            // A fill lands with the text color on it, which has no spring.
+            .motion(Spring::NONE)
             .children(kit::input(&self.input_region()))
             .on_pointer_move_local(me.on_with(|island, event: PointerEvent, tx| {
                 if !island.set_pointer(Some((event.x, event.y))) {
@@ -71,6 +73,14 @@ impl View for Island {
                 self.sample = animation.sample(elapsed);
                 self.apply_frame();
                 turn = Turn::Moving;
+                if let Some(rows) = self.rows.get() {
+                    let read = self.me().on_with(move |island, rect: Option<[f32; 4]>, _| {
+                        if let Some([_, _, _, height]) = rect {
+                            island.measured(rows, height);
+                        }
+                    });
+                    tx.read_layout("natural", read);
+                }
             }
         }
         let stage = self.content.stage();

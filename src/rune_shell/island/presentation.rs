@@ -104,7 +104,8 @@ impl Island {
             .h_full()
             .role("button")
             .label(format!("{}: {}. Dismiss", face.label, face.value))
-            .focus_ring(1., 0., self.colors.primary.into())
+            .focus_ring(1., -1., self.colors.primary.into())
+            .focus_ring_radius(self.sample.frame.radius)
             .cursor(rune::Cursor::Pointer)
             .on_press(me.on(|island, _| island.dismiss_osd()))
             .child(face.row(self.rem()))
@@ -212,17 +213,15 @@ impl Island {
             .w(width)
             .pt((self.layout.scaled(28.) - top_clip).max(0.))
             .child(body);
-        if !outgoing {
+        let rows = (stage, correction, top_clip + gutter);
+        self.rows.set((!outgoing).then_some(rows));
+        // In motion, `poll` reads the height: Rune answers every report with a rebuild no one sees.
+        if !outgoing && self.animation.is_none() {
             natural =
                 natural.on_layout_tx(me.on_with(move |island, [_, _, _, height]: [f32; 4], tx| {
-                    let height = (height + correction).ceil() + top_clip + gutter;
-                    if island.content.stage() != stage
-                        || island.panel_height == Some((stage, height))
-                    {
-                        return tx.live_only();
+                    if !island.measured(rows, height) {
+                        tx.live_only();
                     }
-                    island.panel_height = Some((stage, height));
-                    island.retarget(stage);
                 }));
         }
         let viewport = panel
@@ -231,7 +230,11 @@ impl Island {
             .border(border, self.colors.primary.alpha(0.35).into())
             .border_layout()
             .fill(self.colors.surface.into());
-        let viewport = styles::apply(PANEL_STYLE, viewport)
+        let viewport = styles::apply(PANEL_STYLE, viewport);
+        // The header covers the top edge.
+        let (side, color) = (viewport.vis.border_width(), viewport.vis.border());
+        let viewport = viewport
+            .border_sides([0., side, side, side], color)
             .corners([
                 frame.panel_top_radius,
                 frame.panel_top_radius,

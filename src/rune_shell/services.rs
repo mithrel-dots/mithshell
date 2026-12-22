@@ -6,6 +6,7 @@ use crate::{
     ipc::{IncomingRequest, RequestLifetime},
     kdeconnect, media,
     notifications::NotificationEvent,
+    state::BrightnessState,
     steam_controller,
     tarragon::TarragonEvent,
     telemetry,
@@ -242,6 +243,11 @@ impl Shell {
             self.model.notify();
             self.update_lock_presentation();
         }
+    }
+
+    pub(super) fn show_brightness(&mut self, brightness: Option<BrightnessState>) {
+        self.system_cache.update_brightness(brightness);
+        self.publish_system(true);
     }
 
     fn refresh_gtk_palette(&mut self) {

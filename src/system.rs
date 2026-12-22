@@ -79,6 +79,10 @@ impl SystemState {
         self.snapshot.audio = Some(audio);
     }
 
+    pub(crate) fn update_brightness(&mut self, brightness: Option<BrightnessState>) {
+        self.snapshot.brightness = brightness;
+    }
+
     pub(crate) fn update_hardware(&mut self, hardware: HardwareSnapshot) {
         self.snapshot.hardware = hardware;
     }

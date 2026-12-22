@@ -108,10 +108,19 @@ pub(in crate::rune_shell) fn hover(path: &str, element: El) -> El {
     let over = paint(&format!("{path}:hover"));
     let down = paint(&format!("{path}:hover:active"));
     let mut element = normal.apply(element);
+    // Rune mixes replaced fills in linear light. An opaque wash fades to the same color in sRGB, as CSS does.
+    let wash = [over.background, down.background]
+        .iter()
+        .flatten()
+        .all(|color| color.a == 1.);
     if over.background != normal.background
         && let Some(color) = over.background
     {
-        element = element.hover_fill(color.into());
+        element = if wash {
+            element.hover(color.into())
+        } else {
+            element.hover_fill(color.into())
+        };
     }
     if over.border_color != normal.border_color
         && let Some(color) = over.border_color
@@ -121,7 +130,11 @@ pub(in crate::rune_shell) fn hover(path: &str, element: El) -> El {
     if down.background != over.background
         && let Some(color) = down.background
     {
-        element = element.press_fill(color.into());
+        element = if wash {
+            element.press(color.into())
+        } else {
+            element.press_fill(color.into())
+        };
     }
     let timing = |transition| curve(Transition::timing(transition, Property::Background));
     element.hover_motion(timing(over.transition), timing(normal.transition))

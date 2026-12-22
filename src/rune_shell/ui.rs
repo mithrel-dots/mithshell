@@ -18,7 +18,7 @@ use std::{
 
 use glib::thread_guard::ThreadGuard;
 use rune::{
-    App, AppHandle, AppSpec, Availability, Cx, El, FieldMenuRequest, HelpLook, KeyEvent,
+    App, AppHandle, AppSpec, Availability, Cx, Drag, El, FieldMenuRequest, HelpLook, KeyEvent,
     OverlayHandle, OverlaySpec, TextEdit, Tx, WindowSpec,
 };
 
@@ -433,6 +433,19 @@ impl<V: 'static> Me<V> {
         }
     }
 
+    /// `on` for a drag.
+    pub(super) fn on_drag(
+        &self,
+        f: impl Fn(&mut V, &mut Drag, &mut Tx) + 'static,
+    ) -> impl Fn(&mut State, &mut Drag, &mut Tx) + 'static {
+        let view = self.view.clone();
+        move |_, drag, tx| {
+            if let Some(view) = view.upgrade() {
+                f(&mut view.borrow_mut(), drag, tx);
+            }
+        }
+    }
+
     /// `on` for a handler that reads or changes the surface's text field.
     pub(super) fn on_edit(
         &self,
@@ -582,6 +595,8 @@ impl<V: View> Root for Rooted<V> {
 
 fn root_view(state: &State, cx: &mut Cx<State>) -> El {
     cx.reduced_motion(reduce_motion());
+    // Every button is a tab stop, takes focus from a click, and answers Return.
+    cx.web_focus();
     let colors = Colors::from(&*styles::palette());
     cx.help_look(
         HelpLook::system(true)

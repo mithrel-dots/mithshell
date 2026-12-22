@@ -299,6 +299,7 @@ def exercise_tray(binary, monitor, runtime, output, mapped_layers, wait, reload_
         def open_menu(action):
             mx, my = menu
             region = f"{mx+3},{my+42} 120x32"
+            wait("previous menu unmapped", lambda: not mapped_layers("mithshell-tray-menu"))
             before = capture(region)
 
             def difference():

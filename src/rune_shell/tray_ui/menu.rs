@@ -330,8 +330,8 @@ impl View for Menu {
 
     fn attached(&mut self, me: &Me<Self>) {
         self.me = Some(me.clone());
-        self.host.attach(me);
         self.host.request(Role::Menu);
+        self.host.attach(me);
         self.follow(tray::watch_menu(&self.target.owner, &self.path));
         self.load(0, None);
         self.fit();

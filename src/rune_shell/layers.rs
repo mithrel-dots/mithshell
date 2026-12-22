@@ -7,6 +7,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use glib::thread_guard::ThreadGuard;
 use rune::{
     DisplayId, DisplayTarget, ExclusiveZone, Key, KeyEvent, KeyPolicy, Mods, OutsideArea,
     OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Tx, WaylandLayer,
@@ -145,6 +146,10 @@ pub(super) struct Host<V: 'static> {
     me: Option<Me<V>>,
     local: Role,
     active: Role,
+    /// The layer to take with the first frame, until that frame is on screen.
+    first: Rc<Cell<Option<WaylandLayer>>>,
+    /// It should have the keyboard.
+    keys: Rc<Cell<bool>>,
     companions: Rc<Cell<usize>>,
     open: Option<Rc<Action>>,
 }
@@ -155,6 +160,8 @@ impl<V> Default for Host<V> {
             me: None,
             local: Role::Resting,
             active: Role::Resting,
+            first: Rc::default(),
+            keys: Rc::default(),
             companions: Rc::default(),
             open: None,
         }
@@ -162,9 +169,18 @@ impl<V> Default for Host<V> {
 }
 
 impl<V: Layered> Host<V> {
+    /// A role requested before this shows from the start.
     pub(super) fn attach(&mut self, me: &Me<V>) {
         self.me = Some(me.clone());
         self.reconcile();
+        let start = self.active.layer();
+        self.first.set(Some(start));
+        let (first, surface) = (ThreadGuard::new(self.first.clone()), me.surface().clone());
+        me.surface().after_presented(move |_, _, _| {
+            if let Some(layer) = first.into_inner().take().filter(|layer| *layer != start) {
+                surface.set_wayland_layer(layer);
+            }
+        });
     }
 
     pub(super) fn role(&self) -> Role {
@@ -187,7 +203,10 @@ impl<V: Layered> Host<V> {
             return;
         };
         let surface = me.surface();
-        if role.layer() != self.active.layer() {
+        // Hyprland ignores a change of layer between a surface's creation and its first frame.
+        if self.first.get().is_some() {
+            self.first.set(Some(role.layer()));
+        } else if role.layer() != self.active.layer() {
             surface.set_wayland_layer(role.layer());
         }
         self.active = role;
@@ -207,12 +226,22 @@ impl<V: Layered> Host<V> {
             OPEN.with(|open| open.borrow_mut().push(Rc::downgrade(&action)));
             action
         });
+        let had_keys = self.keys.replace(role.dismissible());
         if role.dismissible() {
             surface.request_keys();
             surface.set_outside(Some(OutsideArea::default()));
-        } else {
-            surface.release_keys();
-            surface.set_outside(None);
+            return;
+        }
+        surface.set_outside(None);
+        if had_keys {
+            // If the pointer is over a surface that lets go of the keyboard, Hyprland returns to
+            // the window that had it before, on whatever workspace. So show the closed shape first.
+            let (keys, handle) = (ThreadGuard::new(self.keys.clone()), surface.clone());
+            surface.after_presented(move |_, _, _| {
+                if !keys.into_inner().get() {
+                    handle.release_keys();
+                }
+            });
         }
     }
 

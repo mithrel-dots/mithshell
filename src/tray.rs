@@ -32,7 +32,10 @@ use std::{
     collections::HashMap,
     io::Cursor,
     rc::Rc,
-    sync::{Condvar, Mutex},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -695,6 +698,9 @@ impl HostRegistry {
             return;
         }
 
+        // Icon caches outlive an item: one that registers again must not find its old pictures.
+        static REGISTERED: AtomicU64 = AtomicU64::new(0);
+        item.icon_revision = REGISTERED.fetch_add(1, Ordering::Relaxed) << 32;
         self.items.borrow_mut().insert(
             service,
             ItemEntry {
