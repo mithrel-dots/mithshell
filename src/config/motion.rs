@@ -117,3 +117,48 @@ fn deserialize_peek_width_scale<'de, D: serde::Deserializer<'de>>(d: D) -> Resul
         ))
     }
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverviewAnimations {
+    #[default]
+    Builtin,
+    Hyprland,
+    Custom,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverviewMotion {
+    pub open: OverviewTiming,
+    pub close: OverviewTiming,
+    pub slide: OverviewTiming,
+    pub special_in: OverviewTiming,
+    pub special_out: OverviewTiming,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverviewTiming {
+    pub duration_ms: Option<u32>,
+    #[serde(deserialize_with = "deserialize_bezier")]
+    pub bezier: Option<[f64; 4]>,
+}
+
+fn deserialize_bezier<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<[f64; 4]>, D::Error> {
+    let curve = Option::<[f64; 4]>::deserialize(d)?;
+    if let Some([x1, y1, x2, y2]) = curve
+        && (!(0.0..=1.0).contains(&x1)
+            || !(0.0..=1.0).contains(&x2)
+            || !y1.is_finite()
+            || !y2.is_finite())
+    {
+        return Err(serde::de::Error::custom(
+            "overview bezier requires finite coordinates and x values in 0..=1",
+        ));
+    }
+    Ok(curve)
+}

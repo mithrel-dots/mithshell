@@ -95,7 +95,7 @@ pub(super) fn display(
 ) -> Result<()> {
     let current = rows[1].as_ref().context("missing current workspace")?;
     let original = current.original.as_ref().context("missing zoom buffer")?;
-    let canvas = compose(&rows, &columns, true);
+    let canvas = compose(&rows, &columns, s.settings.highlight_special);
     let height = (canvas.len() / WIDTH / 4) as i32;
     let (file, overview) = buffer(shm, &queue.handle(), WIDTH as u32, height as u32)?;
     file.write_all_at(&canvas, 0)?;
@@ -115,7 +115,7 @@ pub(super) fn display(
         s,
         name,
         scene,
-        Duration::from_secs(5),
+        Duration::from_secs(s.settings.idle_seconds.clamp(1, 600).into()),
         navigation::navigate,
     )?;
     Ok(())
@@ -201,7 +201,8 @@ fn animate(
         let live_rows = !rows.is_empty();
         let mut decorations = [None; 3];
         for row in &rows {
-            decorations[row.row] = Some(row.workspace.starts_with("special:"));
+            decorations[row.row] =
+                Some(s.settings.highlight_special && row.workspace.starts_with("special:"));
         }
         if rows.is_empty() {
             rows.push(live::Preview {
@@ -238,7 +239,7 @@ fn animate(
         }
         s.live.release_retired();
         empty.destroy();
-        let fit = overview_scale((w, h), target, height, 0.58);
+        let fit = overview_scale((w, h), target, height, s.settings.fraction());
         let strip = height > 3 * ROW as i32;
         let stride =
             (row_top(2, target.1 as usize, strip) - row_top(1, target.1 as usize, strip)) as f64;
@@ -351,15 +352,19 @@ fn animate(
         was_special = center.special;
         original = center.original.clone().context("missing center buffer")?;
         // The special marker follows its workspace even when all rows stay occupied.
-        let next =
-            if live_rows && decorations == rows.each_ref().map(|r| r.as_ref().map(|t| t.special)) {
-                None
-            } else {
-                let canvas = compose(&rows, &[], true);
-                let (file, next) = buffer(&shm, q, WIDTH as u32, 3 * ROW as u32)?;
-                file.write_all_at(&canvas, 0)?;
-                Some(next)
-            };
+        let next = if live_rows
+            && decorations
+                == rows.each_ref().map(|r| {
+                    r.as_ref()
+                        .map(|t| s.settings.highlight_special && t.special)
+                }) {
+            None
+        } else {
+            let canvas = compose(&rows, &[], s.settings.highlight_special);
+            let (file, next) = buffer(&shm, q, WIDTH as u32, 3 * ROW as u32)?;
+            file.write_all_at(&canvas, 0)?;
+            Some(next)
+        };
         incoming = None;
         if !s.input.dismiss && !strip && direction != 0. && !timing.duration.is_zero() {
             let since = Instant::now();

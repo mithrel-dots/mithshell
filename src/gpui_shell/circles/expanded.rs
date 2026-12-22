@@ -10,6 +10,7 @@ use gpui::{App, Entity, Pixels, Window, div, prelude::*, px, size};
 pub(in crate::gpui_shell) struct Expanded {
     items: Vec<Content>,
     settings: Settings,
+    history_height: f32,
     inhibition: history::Inhibition,
 }
 
@@ -26,6 +27,7 @@ impl Expanded {
                 .map(|m| Content::new(m, model, None, cx))
                 .collect(),
             settings: Settings::new(config),
+            history_height: config.overview.history_height(),
             inhibition: history::Inhibition::read(cx),
         }
     }
@@ -89,7 +91,7 @@ impl Expanded {
                         .into_any_element(),
                     ),
                     Content::Notifications(rows) => (
-                        208.,
+                        self.history_height.min(180.) + 48.,
                         history::render(
                             rows,
                             self.settings.preview_count,

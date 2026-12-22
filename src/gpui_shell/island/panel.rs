@@ -337,7 +337,7 @@ impl Island {
                         .track_scroll(&self.history_scroll)
                         .overflow_y_scroll()
                         .max_h(if self.column.is_some() {
-                            self.layout.scaled(160.)
+                            self.layout.scaled(self.config.overview.history_height())
                         } else {
                             (self.layout.output.height / 3. - self.layout.scaled(42.)).max(px(1.))
                         })

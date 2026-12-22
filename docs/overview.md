@@ -20,13 +20,31 @@ Omit the monitor to use the focused output. By default the command prints only c
 
 The overview reads the output’s static wallpaper from Skwd Wall v2’s cached `outputs.json`, decodes it at up to 1920 × 1080 and uses a dimmed center crop behind the previews. This keeps full-size desktop windows and desktop widgets hidden. Missing images and unsupported wallpaper types use a dark backdrop. The wallpaper is loaded once per opening and does not follow animated wallpapers. No images are written to disk. The daemon runs no capture loop for the overview.
 
-Special workspaces have a thin amber outline with diamond markers along the right edge. The outline brightens when centered.
+## Overview configuration
+
+Add this section to `~/.config/mithshell/config.toml`, then run `mithshell reload` and reopen the overview. The CLI uses the running daemon’s settings, including a custom config path. Standalone previews fall back to the default config path. Values outside the listed ranges are clamped within their integer types.
+
+```toml
+[overview]
+animations = "builtin"    # builtin, hyprland, custom, off
+# Center workspace size as a percentage of the output (50–70).
+workspace_percent = 58
+# Close after this many seconds without arrow input (1–600).
+idle_seconds = 5
+highlight_special = true
+widgets = true
+# Logical pixels before the column scales to the available space.
+widget_width = 460        # 420–640
+notification_height = 160 # 48–400, maximum history list height
+```
+
+Special workspaces have a thin amber outline with diamond markers along the right edge. The outline brightens when centered. Set `highlight_special = false` for standard row styling, or `widgets = false` to hide the whole overview column. The offscreen benchmark still runs for five seconds.
 
 ## Overview widgets
 
 After the opening zoom, the daemon places a scrollable column in the left margin of the selected output. It shows the dashboard, weather and calendar, then the expanded left and right modules from `[circles]` in configuration order. All cards have the same width. An unassigned side is omitted. Empty tray and media cards display their idle state.
 
-Notification history scrolls inside its card and shrinks to leave room for the other widgets. When notifications occupy a circle, its list is capped at 160 logical pixels plus its header. The desktop dashboard keeps its own sizing.
+Notification history scrolls inside its card and shrinks to leave room for the other widgets. When notifications occupy a circle, its list is capped at 180 logical pixels plus its header. The desktop dashboard keeps its own sizing.
 
 The column shares the daemon’s live data and controls. It has its own calendar month, player selection, and scroll positions, and works even on outputs excluded from `shell.monitors`. It reserves no space and leaves keyboard navigation with the preview. The keyboard inactivity timeout still applies while using the mouse.
 
@@ -34,13 +52,32 @@ After upgrading, restart the daemon with the new binary. A config reload alone c
 
 ## Animation options
 
+Set `animations = "hyprland"` under `[overview]` to follow the compositor every time. The `--animations` flag overrides that choice for a single invocation.
+
 ```sh
 target/debug/mithshell overview --live --show --animations hyprland
 ```
 
 - `builtin` (default) zooms out over 330 ms, slides vertically over 220 ms and zooms back in over 210 ms.
 - `hyprland` reads the compositor's animation settings once per opening. The opening and regular slides follow `workspacesIn`, closing follows `workspacesOut`, and entering or leaving a special workspace uses the respective special workspace setting. Inherited settings resolve through the parent and global rules. Mithshell follows the enabled flags, speed and named Bézier control points. Durations are capped at two seconds and easing is bounded to the visible range. Unavailable settings or curves fall back to built-in motion.
+- `custom` uses the overrides in `[overview.motion]`.
 - `off` skips the overview's transitions. Hyprland still controls its own desktop and scrolling window animations.
+
+For a custom profile, edit the existing `[overview]` section and add the motion table below it.
+
+```toml
+[overview]
+animations = "custom"
+
+[overview.motion]
+open = { duration_ms = 280, bezier = [0.2, 0.0, 0.0, 1.0] }
+slide = { duration_ms = 180, bezier = [0.3, 0.0, 0.2, 1.0] }
+close = { duration_ms = 170 }
+special_in = { duration_ms = 250 }
+special_out = { duration_ms = 200 }
+```
+
+Each field is optional. Opening, closing and sliding use built-in values for omitted fields. The two special transitions inherit the custom slide settings. A duration of zero skips that transition. Durations above 2,000 ms are capped. Cubic Bézier coordinates follow `[x1, y1, x2, y2]` with finite values and both x coordinates between 0 and 1. Progress stays between 0 and 1.
 
 The overview keeps its zoom and vertical direction regardless of the desktop's configured animation style. Workspace slides translate the latest captured frames on one animation clock. Each workspace uses the full buffer at a constant destination size throughout a slide. Its subsurface moves beyond the output edge so Hyprland clips it there. Changing the source crop and destination height during a slide caused visibly compressed previews on rapid reversals. The diagnostic window strip closes directly on navigation. Focus loss dismisses the overlay without a closing transition.
 

@@ -171,7 +171,7 @@ fn open_surface(
     let colors = Colors::from(styles::palette(cx));
     let sample = Sample::settled(layout.styled_target(&content, None, cx), content.stage());
     let (size, layer) = if overview {
-        column::geometry(&mut layout)
+        column::geometry(&mut layout, config.overview)
     } else {
         (
             layout.backing_extent(),

@@ -118,6 +118,7 @@ mod wallpaper;
 
 #[derive(Default)]
 struct State {
+    settings: crate::config::OverviewConfig,
     column_socket: Option<std::path::PathBuf>,
     motion: animation::Motion,
     live: live::Streams,
@@ -441,7 +442,7 @@ pub fn run(
     windows: bool,
     live: bool,
     use_shm: bool,
-    animations: crate::cli::OverviewAnimations,
+    animations: Option<crate::config::OverviewAnimations>,
 ) -> Result<()> {
     let monitors: Vec<Monitor> = query_json("monitors")?;
     let m = monitors
@@ -470,8 +471,23 @@ pub fn run(
         let _: list::ExtForeignToplevelListV1 = globals.bind(q, 1..=1, ())?;
     }
     if show {
-        s.column_socket = crate::ipc::socket_path(socket).ok();
-        s.motion = animation::Motion::load(animations);
+        // The daemon may be using a custom config path. Standalone previews
+        // still honor the default config without requiring a running daemon.
+        let path = crate::ipc::socket_path(socket).ok();
+        s.settings = path
+            .as_deref()
+            .and_then(|p| crate::ipc::overview_settings(p).ok())
+            .or_else(|| {
+                crate::config::config_path(None)
+                    .and_then(|p| crate::config::AppConfig::load(&p))
+                    .ok()
+                    .map(|c| c.overview)
+            })
+            .unwrap_or_default();
+        if s.settings.widgets {
+            s.column_socket = path;
+        }
+        s.motion = animation::Motion::load(animations, &s.settings);
         keyboard::bind(&globals, q, &mut s)?;
         for g in globals.contents().clone_list() {
             if g.interface == Output::interface().name && g.version >= 4 {

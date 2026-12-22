@@ -3,7 +3,10 @@ mod motion;
 mod paths;
 
 pub use desktop::DesktopWidgetsConfig;
-pub use motion::{MotionConfig, MotionEasing, MotionOverride, PeekGeometryConfig};
+pub use motion::{
+    MotionConfig, MotionEasing, MotionOverride, OverviewAnimations, OverviewMotion, OverviewTiming,
+    PeekGeometryConfig,
+};
 pub(crate) use paths::xdg_dir;
 pub use paths::{
     cache_dir, colors_css_path, config_path, default_socket_path, expand_home, gtk_user_css_path,
@@ -27,6 +30,7 @@ pub const DEFAULT_SOURCE_COLOR: &str = "#9aa7ff";
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub shell: ShellConfig,
+    pub overview: OverviewConfig,
     pub circles: CirclesConfig,
     pub desktop_widgets: DesktopWidgetsConfig,
     pub launcher: LauncherConfig,
@@ -40,6 +44,42 @@ pub struct AppConfig {
     pub tray: TrayConfig,
     pub icons: IconConfig,
     pub voice: VoiceConfig,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverviewConfig {
+    pub animations: OverviewAnimations,
+    pub motion: OverviewMotion,
+    pub workspace_percent: u8,
+    pub idle_seconds: u16,
+    pub highlight_special: bool,
+    pub widgets: bool,
+    pub widget_width: u16,
+    pub notification_height: u16,
+}
+
+impl Default for OverviewConfig {
+    fn default() -> Self {
+        Self {
+            animations: OverviewAnimations::Builtin,
+            motion: OverviewMotion::default(),
+            workspace_percent: 58,
+            idle_seconds: 5,
+            highlight_special: true,
+            widgets: true,
+            widget_width: 460,
+            notification_height: 160,
+        }
+    }
+}
+impl OverviewConfig {
+    pub fn fraction(&self) -> f64 {
+        f64::from(self.workspace_percent.clamp(50, 70)) / 100.
+    }
+    pub fn history_height(&self) -> f32 {
+        f32::from(self.notification_height.clamp(48, 400))
+    }
 }
 
 impl AppConfig {
@@ -604,6 +644,21 @@ impl Default for ThemeSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overview_settings_default_and_bound_layout_values() {
+        let settings = toml::from_str::<AppConfig>(
+            "[overview]\nidle_seconds=12\nnotification_height=800\nworkspace_percent=95",
+        )
+        .unwrap()
+        .overview;
+        assert_eq!(settings.idle_seconds, 12);
+        assert!(settings.highlight_special && settings.widgets);
+        assert_eq!(settings.fraction(), 0.70);
+        assert_eq!(settings.history_height(), 400.);
+        assert_eq!(OverviewConfig::default().fraction(), 0.58);
+        assert!(toml::from_str::<AppConfig>("[overview]\nunknown=true").is_err());
+    }
 
     #[test]
     fn defaults_show_on_every_monitor() {

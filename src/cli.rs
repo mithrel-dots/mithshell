@@ -14,12 +14,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum OverviewAnimations {
-    Builtin,
-    Hyprland,
-    Off,
-}
+pub use crate::config::OverviewAnimations;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -32,9 +27,9 @@ pub enum Command {
         /// Enter or Escape closes it, as does inactivity (five seconds by default).
         #[arg(long)]
         show: bool,
-        /// Choose overview timing and easing, or disable overview animations.
-        #[arg(long, value_enum, default_value_t = OverviewAnimations::Builtin)]
-        animations: OverviewAnimations,
+        /// Override the animation mode from [overview] for this invocation.
+        #[arg(long, value_enum)]
+        animations: Option<OverviewAnimations>,
         /// Also probe individual windows, including offscreen columns.
         #[arg(long)]
         windows: bool,
@@ -301,6 +296,25 @@ pub struct SetupTarragonArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overview_animation_override_is_optional() {
+        for (flag, expected) in [
+            (None, None),
+            (Some("custom"), Some(OverviewAnimations::Custom)),
+            (Some("hyprland"), Some(OverviewAnimations::Hyprland)),
+        ] {
+            let mut args = vec!["mithshell", "overview", "--show"];
+            if let Some(flag) = flag {
+                args.extend(["--animations", flag]);
+            }
+            let Command::Overview { animations, .. } = Cli::try_parse_from(args).unwrap().command
+            else {
+                unreachable!()
+            };
+            assert_eq!(animations, expected);
+        }
+    }
 
     #[test]
     fn parses_test_battery_range_with_existing_daemon_options() {

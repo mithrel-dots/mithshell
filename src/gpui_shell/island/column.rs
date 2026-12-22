@@ -18,9 +18,12 @@ impl Column {
     }
 }
 
-pub(super) fn geometry(layout: &mut Layout) -> (Size<Pixels>, LayerShellOptions) {
-    let gutter = f32::from(layout.output.width) * (1. - 0.58) / 2.;
-    let width = 460.;
+pub(super) fn geometry(
+    layout: &mut Layout,
+    settings: crate::config::OverviewConfig,
+) -> (Size<Pixels>, LayerShellOptions) {
+    let gutter = f32::from(layout.output.width) * (1. - settings.fraction() as f32) / 2.;
+    let width = f32::from(settings.widget_width.clamp(420, 640));
     layout.scale = layout
         .scale
         .min(gutter / (width + 40.))
@@ -217,9 +220,10 @@ mod tests {
         ] {
             let mut layout =
                 Layout::new(&AppConfig::default(), "test", size(px(width), px(height)));
-            let (extent, options) = geometry(&mut layout);
+            let (extent, options) = geometry(&mut layout, Default::default());
             let (top, _, _, left) = options.margin.unwrap();
-            let gutter = width * (1. - 0.58) / 2.;
+            let gutter =
+                width * (1. - crate::config::OverviewConfig::default().fraction() as f32) / 2.;
             assert!(left + extent.width + left <= px(gutter));
             assert_eq!(extent.height + top * 2., px(height));
             assert!(matches!(

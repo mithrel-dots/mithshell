@@ -51,6 +51,27 @@ width_scale = 1.0
 left = "none"
 right = "none"
 
+[overview]
+animations = "builtin"    # builtin, hyprland, custom, off
+# Center workspace size as a percentage of the output (50–70).
+workspace_percent = 58
+# Close after this many seconds without arrow input (1–600).
+idle_seconds = 5
+highlight_special = true
+widgets = true
+# Logical pixels before the column scales to the available space.
+widget_width = 460        # 420–640
+notification_height = 160 # 48–400, maximum history list height
+
+# Set animations = "custom" above to customize individual transitions.
+# Bézier coordinates are [x1, y1, x2, y2]. Special transitions inherit slide.
+# [overview.motion]
+# open = { duration_ms = 280, bezier = [0.2, 0.0, 0.0, 1.0] }
+# slide = { duration_ms = 180, bezier = [0.3, 0.0, 0.2, 1.0] }
+# close = { duration_ms = 170 }
+# special_in = { duration_ms = 250 }
+# special_out = { duration_ms = 200 }
+
 [desktop_widgets]
 # Each widget is opt-in. The desktop follows [shell].monitors.
 clock = false

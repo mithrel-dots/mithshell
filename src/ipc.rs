@@ -59,6 +59,7 @@ impl Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum IpcCommand {
+    OverviewSettings,
     OverviewColumn {
         monitor: String,
     },
@@ -241,6 +242,16 @@ impl Response {
 
 pub fn send(socket_path: &Path, request: &Request) -> Result<Response> {
     exchange(socket_path, request, IPC_TIMEOUT).map(|(response, _)| response)
+}
+
+pub(crate) fn overview_settings(path: &Path) -> Result<crate::config::OverviewConfig> {
+    let (response, _) = exchange(
+        path,
+        &Request::new(IpcCommand::OverviewSettings),
+        Duration::from_millis(150),
+    )?;
+    serde_json::from_value(response.data.context("overview settings unavailable")?)
+        .context("invalid overview settings")
 }
 
 pub(crate) fn overview_column(

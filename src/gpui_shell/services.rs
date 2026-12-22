@@ -342,6 +342,14 @@ async fn dispatch(
 ) -> Result<Response> {
     use IpcCommand::*;
     let (job, message) = match command {
+        OverviewSettings => {
+            return cx.update(|cx| {
+                Ok(Response::with_data(
+                    "overview settings",
+                    json!(cx.global::<Shell>().config.overview),
+                ))
+            });
+        }
         OverviewColumn { monitor } => {
             let peer = lifetime.overview_peer()?;
             return cx.update(|cx| {
@@ -351,6 +359,7 @@ async fn dispatch(
                     .displays
                     .get(&monitor)
                     .context("overview output disconnected")?;
+                anyhow::ensure!(shell.config.overview.widgets, "overview widgets disabled");
                 let config = shell.config.clone();
                 let model = shell.model.clone();
                 let handle = island::open_column(cx, display, monitor.clone(), &config, model)?;

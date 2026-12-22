@@ -1,5 +1,8 @@
 use super::*;
-use crate::{cli::OverviewAnimations, motion::sample_bezier};
+use crate::{
+    config::{OverviewAnimations, OverviewConfig, OverviewTiming},
+    motion::sample_bezier,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Timing {
@@ -11,6 +14,16 @@ impl Timing {
         duration: Duration::ZERO,
         curve: [0., 0., 1., 1.],
     };
+    fn with_overrides(self, timing: OverviewTiming) -> Self {
+        Self {
+            duration: timing
+                .duration_ms
+                .map(|ms| Duration::from_millis(ms.min(2000).into()))
+                .unwrap_or(self.duration),
+            curve: timing.bezier.unwrap_or(self.curve),
+        }
+    }
+
     pub fn progress(self, elapsed: Duration) -> f64 {
         if elapsed >= self.duration {
             return 1.;
@@ -79,8 +92,20 @@ impl Motion {
         special_in: Timing::OFF,
         special_out: Timing::OFF,
     };
-    pub fn load(mode: OverviewAnimations) -> Self {
-        match mode {
+    pub fn load(mode: Option<OverviewAnimations>, settings: &OverviewConfig) -> Self {
+        match mode.unwrap_or(settings.animations) {
+            OverviewAnimations::Custom => {
+                let base = Self::default();
+                let custom = &settings.motion;
+                let slide = base.slide.with_overrides(custom.slide);
+                Self {
+                    open: base.open.with_overrides(custom.open),
+                    close: base.close.with_overrides(custom.close),
+                    slide,
+                    special_in: slide.with_overrides(custom.special_in),
+                    special_out: slide.with_overrides(custom.special_out),
+                }
+            }
             OverviewAnimations::Builtin => Self::default(),
             OverviewAnimations::Off => Self::OFF,
             OverviewAnimations::Hyprland => Self::query().unwrap_or_else(|e| {
@@ -150,7 +175,7 @@ mod tests {
     use super::*;
     #[test]
     fn off_is_immediate() {
-        let off = Motion::load(OverviewAnimations::Off);
+        let off = Motion::load(Some(OverviewAnimations::Off), &OverviewConfig::default());
         for timing in [
             off.open,
             off.slide,
@@ -161,6 +186,44 @@ mod tests {
             assert_eq!(timing.progress(Duration::ZERO), 1.);
         }
     }
+    #[test]
+    fn custom_timing_survives_ipc_and_cli_takes_precedence() {
+        let config: OverviewConfig = toml::from_str(
+            r#"
+            animations = "custom"
+            [motion]
+            open = {duration_ms = 0}
+            slide = {duration_ms = 320, bezier = [0.0,0.0,1.0,1.0]}
+            special_out = {duration_ms = 9000}
+        "#,
+        )
+        .unwrap();
+        let settings = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        let motion = Motion::load(None, &settings);
+        assert!(motion.open.duration.is_zero());
+        assert_eq!(motion.close.duration, Motion::default().close.duration);
+        assert_eq!(motion.special_in.duration, Duration::from_millis(320));
+        assert_eq!(motion.special_out.duration, Duration::from_secs(2));
+        assert_eq!(motion.special_out.curve, motion.slide.curve);
+        assert!((motion.slide.progress(Duration::from_millis(80)) - 0.25).abs() < 1e-8);
+        assert_eq!(
+            Motion::load(Some(OverviewAnimations::Builtin), &settings)
+                .open
+                .duration,
+            Motion::default().open.duration
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_custom_curves() {
+        for curve in ["[0.0,0.0,1.1,1.0]", "[0.1,nan,0.2,0.3]", "[0.5,0.2]"] {
+            assert!(
+                toml::from_str::<OverviewConfig>(&format!("motion.slide.bezier = {curve}"))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn resolves_parent_curve_and_disabled_leaf() {
         let leaves = vec![
