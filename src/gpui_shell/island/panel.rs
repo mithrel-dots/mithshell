@@ -6,7 +6,7 @@ use crate::{
     gpui_shell::notification_command,
     kdeconnect,
     notifications::{CloseReason, NotificationCommand},
-    state::{NotificationAction, PhoneState},
+    state::{BatteryState, NotificationAction, PhoneState},
     system::AudioMutation,
 };
 
@@ -190,6 +190,14 @@ impl Island {
                     )),
             )
             .children(data.phones.iter().map(|phone| self.phone(phone)))
+            .children(
+                data.steam_controllers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, battery)| {
+                        self.steam_controller(index, data.steam_controllers.len(), battery)
+                    }),
+            )
     }
 
     pub(super) fn dashboard(&self, data: &Dashboard, cx: &Context<Self>) -> Div {
@@ -470,6 +478,51 @@ impl Island {
                     )
                 }),
             )
+    }
+
+    fn steam_controller(
+        &self,
+        index: usize,
+        count: usize,
+        battery: &BatteryState,
+    ) -> Stateful<Div> {
+        let colors = self.colors;
+        let name = if count > 1 {
+            format!("Steam Controller {}", index + 1)
+        } else {
+            "Steam Controller".to_owned()
+        };
+        let percent = battery.percent;
+        let charging = battery.status == "Charging";
+        let status = match battery.status.as_str() {
+            "Charging" | "Full" => format!("{percent}% · {}", battery.status),
+            _ => format!("{percent}%"),
+        };
+        card(colors)
+            .id(("steam-controller", index))
+            .role(Role::Group)
+            .aria_label(format!("{name} battery, {status}"))
+            .flex_row()
+            .gap_2()
+            .items_center()
+            .child(icons::chrome(
+                Icon::Gamepad,
+                self.config.icons.style,
+                self.layout.scaled(18.),
+                colors.primary,
+            ))
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(icons::chrome(
+                Icon::Battery { percent, charging },
+                self.config.icons.style,
+                self.layout.scaled(16.),
+                if percent <= 10 && !charging {
+                    colors.error
+                } else {
+                    colors.primary
+                },
+            ))
+            .child(div().flex_none().child(status))
     }
 
     fn phone(&self, phone: &PhoneState) -> Stateful<Div> {

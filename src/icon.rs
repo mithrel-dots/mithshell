@@ -37,12 +37,11 @@ pub(crate) enum Icon {
     Executable,
     WeatherClear,
     Phone,
+    Gamepad,
     /// Battery at a percentage, rendered as one of five charge steps.
     ///
-    /// `charging` only affects the themed fallback, which has real charging
-    /// variants. The glyph path signals charging with a CSS class instead;
-    /// see [`Icon::glyph`].
-    #[allow(dead_code)] // rendering and tests are complete; no caller builds it yet
+    /// Only themed icons have charging variants. Keep the charging label
+    /// visible alongside the glyph, too.
     Battery {
         percent: u8,
         charging: bool,
@@ -82,6 +81,7 @@ pub(crate) const SIMPLE_ICONS: &[Icon] = &[
     Icon::Executable,
     Icon::WeatherClear,
     Icon::Phone,
+    Icon::Gamepad,
 ];
 
 /// The five battery charge steps, ordered from empty to full, as
@@ -109,8 +109,7 @@ impl Icon {
     /// Font Awesome 4 only distinguishes three speaker levels, so
     /// [`Icon::VolumeLow`] and [`Icon::VolumeMedium`] share a glyph. It also
     /// has no charging-battery icon, so a charging battery keeps its charge
-    /// step and is tinted via the `charging` CSS class instead of switching
-    /// glyphs. Both fall back to more specific themed icons when glyphs are
+    /// step. Both fall back to more specific themed icons when glyphs are
     /// unavailable.
     pub(crate) fn glyph(self) -> char {
         match self {
@@ -141,6 +140,7 @@ impl Icon {
             Self::Loading => '\u{f110}',
             Self::Executable => '\u{f15b}',
             Self::Phone => '\u{f10b}',
+            Self::Gamepad => '\u{f11b}',
             Self::Battery { percent, .. } => battery_glyph(percent),
         }
     }
@@ -198,6 +198,7 @@ impl Icon {
             Self::Executable => "application-x-executable-symbolic",
             Self::WeatherClear => "weather-clear-symbolic",
             Self::Phone => "phone-symbolic",
+            Self::Gamepad => "input-gaming-symbolic",
             Self::Battery { .. } => "battery-symbolic",
         }
     }
@@ -238,6 +239,7 @@ impl Icon {
             Self::Executable => "Application",
             Self::WeatherClear => "Weather",
             Self::Phone => "Phone",
+            Self::Gamepad => "Gamepad",
             Self::Battery { .. } => "Battery",
         }
     }

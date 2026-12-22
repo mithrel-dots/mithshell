@@ -7,6 +7,7 @@ use crate::{
     ipc::{IncomingRequest, RequestLifetime},
     kdeconnect, media,
     notifications::NotificationEvent,
+    steam_controller,
     tarragon::TarragonEvent,
     telemetry,
 };
@@ -77,6 +78,14 @@ pub(super) fn attach(
     listen(cx, rx, |shell, snapshot, cx| {
         shell.system_cache.update(snapshot);
         shell.publish_system(true, cx);
+    });
+    let (tx, rx) = async_channel::unbounded();
+    steam_controller::start_listener(tx);
+    listen(cx, rx, |shell, controllers, cx| {
+        shell.model.update(cx, |s, cx| {
+            s.steam_controllers = controllers;
+            cx.notify()
+        });
     });
     let (tx, rx) = async_channel::unbounded();
     system::start_audio_listener(tx);

@@ -301,13 +301,17 @@ pub fn query_brightness() -> Result<Option<BrightnessState>> {
 }
 
 pub fn query_battery() -> Result<Option<BatteryState>> {
-    let root = Path::new("/sys/class/power_supply");
+    Ok(system_battery(Path::new("/sys/class/power_supply")))
+}
+
+fn system_battery(root: &Path) -> Option<BatteryState> {
     let Ok(entries) = fs::read_dir(root) else {
-        return Ok(None);
+        return None;
     };
     let mut batteries: Vec<_> = entries
         .flatten()
         .map(|entry| entry.path())
+        .filter(|path| !crate::steam_controller::is_supply(path))
         .filter(|path| {
             fs::read_to_string(path.join("type"))
                 .unwrap_or_default()
@@ -334,12 +338,12 @@ pub fn query_battery() -> Result<Option<BatteryState>> {
             .unwrap_or_else(|_| "Unknown".into())
             .trim()
             .to_owned();
-        return Ok(Some(BatteryState {
+        return Some(BatteryState {
             percent: percent.min(100) as u8,
             status,
-        }));
+        });
     }
-    Ok(None)
+    None
 }
 
 pub fn query_system_info() -> Result<SystemInfoState> {
@@ -825,10 +829,22 @@ mod tests {
     }
 
     #[test]
-    fn conventional_batteries_sort_before_hid_batteries() {
-        let mut names = ["hid-foo-battery", "BAT0", "BAT1"];
-        names.sort_by_key(|name| (!name.starts_with("BAT"), (*name).to_owned()));
-        assert_eq!(names, ["BAT0", "BAT1", "hid-foo-battery"]);
+    fn system_battery_prefers_bat_and_never_uses_a_steam_controller() {
+        let root = glib::mkdtemp(std::env::temp_dir().join("mithshell-battery-XXXXXX")).unwrap();
+        let add = |name: &str, percent: &str| {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("type"), "Battery\n").unwrap();
+            fs::write(path.join("capacity"), percent).unwrap();
+        };
+        add("steam-controller-ABC123-battery", "45");
+        add("steam-XYZ456", "81");
+        assert_eq!(system_battery(&root), None);
+        add("hid-foo-battery", "13");
+        add("BAT1", "36");
+        add("BAT0", "79");
+        assert_eq!(system_battery(&root).unwrap().percent, 79);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

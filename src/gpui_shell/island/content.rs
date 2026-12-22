@@ -6,7 +6,7 @@ use super::{ShellState, Tab, presentation::OsdFace, transition::Stage};
 use crate::{
     media::VisualizerLevels,
     state::{
-        AudioState, HardwareSnapshot, HyprlandSnapshot, MediaState, Notification,
+        AudioState, BatteryState, HardwareSnapshot, HyprlandSnapshot, MediaState, Notification,
         NotificationAction, NotificationIdentity, Palette, PhoneState, PlaybackStatus, TrayItem,
         Urgency, WeatherCondition, WeatherDay, WeatherState,
     },
@@ -219,6 +219,7 @@ pub(super) struct Dashboard {
 pub(super) struct Hardware {
     pub stats: HardwareSnapshot,
     pub phones: Vec<PhoneState>,
+    pub steam_controllers: Vec<BatteryState>,
 }
 
 impl From<&ShellState> for Hardware {
@@ -226,6 +227,7 @@ impl From<&ShellState> for Hardware {
         Self {
             stats: state.system.hardware.clone(),
             phones: state.phones.clone(),
+            steam_controllers: state.steam_controllers.clone(),
         }
     }
 }

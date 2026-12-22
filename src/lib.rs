@@ -22,6 +22,7 @@ mod overview;
 pub mod preview;
 pub mod setup;
 pub mod state;
+mod steam_controller;
 pub mod system;
 pub mod tarragon;
 pub mod telemetry;

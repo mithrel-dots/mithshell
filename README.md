@@ -43,6 +43,15 @@ Device state is also available under `phones` in `mithshell status --json`.
 Hover the four signal bars for the strength and network type (such as LTE or 5G).
 No-service reports leave all bars dim; unavailable reports hide the indicator.
 
+Steam Controller batteries appear alongside KDE Connect devices in the hover
+preview and dashboard. Each connected controller shows its percentage and,
+when reported, Charging or Full. Mithshell reads Linux's `hid-steam` power
+supplies under `/sys/class/power_supply`. When Steam takes over a
+controller and the supply disappears, Mithshell can read battery reports from
+the same `hidraw` device if Steam already has it open and your user has read
+access. It sends no controller commands. Readings are available under
+`steam_controllers` in `mithshell status --json`, separate from `system.battery`.
+
 [TarraGon](https://github.com/iMithrellas/tarragon) is optional. When its user
 service is running, Mithshell exposes its configured search plugins through an
 independent launcher window.

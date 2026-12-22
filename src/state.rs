@@ -229,7 +229,7 @@ pub struct BrightnessState {
     pub device: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BatteryState {
     pub percent: u8,
     pub status: String,
