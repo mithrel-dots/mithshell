@@ -1,8 +1,8 @@
 # Mithshell: GPUI experiment
 
 > History. The frontend is now written with Rune (see the [repository map](architecture.md)). The last GPUI
-> build is `ec55f8d`; build and run what this page describes from there. Its check scripts have since lost
-> `gpui` from their names.
+> build is `ec55f8d`; build and run what this page describes from there. Links to `src/gpui_shell` and `vendor`
+> only resolve there too. Its check scripts have since lost `gpui` from their names.
 
 **Parity is still being verified.** The captures and measurements below are
 historical results for the incomplete `74ba29f` frontend, not a comparison

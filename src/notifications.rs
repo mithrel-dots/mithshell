@@ -462,7 +462,9 @@ fn handle_notify(
 /// entry (a malformed call) is dropped rather than panicking.
 fn parse_actions(raw: &[String]) -> Vec<NotificationAction> {
     let mut seen = std::collections::HashSet::new();
-    raw.chunks_exact(2)
+    raw.as_chunks::<2>()
+        .0
+        .iter()
         .filter(|pair| !pair[0].is_empty() && seen.insert(pair[0].clone()))
         .map(|pair| NotificationAction {
             key: pair[0].clone(),

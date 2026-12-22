@@ -67,7 +67,7 @@ pub(super) struct Layout {
 
 impl Layout {
     pub fn new(config: &AppConfig, monitor: &str, output: Size) -> Self {
-        let scale = config.shell.scale_for(monitor, output.width.into());
+        let scale = config.shell.scale_for(monitor, output.width);
         let peek = config.shell.motion.map(|m| m.peek);
         let factor = config.media.max_width_factor as f32;
         Self {

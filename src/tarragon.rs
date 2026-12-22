@@ -180,14 +180,10 @@ impl SearchInput {
     }
 
     fn can_replay(&self) -> bool {
-        if self
+        !self
             .permit
             .as_ref()
             .is_some_and(|permit| !permit.is_current())
-        {
-            return false;
-        }
-        true
     }
 }
 

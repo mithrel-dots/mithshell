@@ -190,8 +190,8 @@ mod tests {
 
     fn frame(width: f32, height: f32) -> Frame {
         Frame {
-            width: width,
-            height: height,
+            width,
+            height,
             y: 0.,
             header: 32.,
             radius: 16.,

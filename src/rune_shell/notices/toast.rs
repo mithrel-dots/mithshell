@@ -90,7 +90,7 @@ impl Geometry {
         }
     }
 
-    fn from_bottom(&self) -> bool {
+    fn at_bottom(&self) -> bool {
         matches!(
             self.placement,
             OverlayPlacement::Edge {
@@ -492,11 +492,7 @@ impl Stack {
             kit::rounded_region(rect(0., 0., g.size.0, height), radius, radius, &mut region);
         }
         // It comes out of the edge of the screen, or of the toast below.
-        let top = if g.from_bottom() {
-            0.
-        } else {
-            visible - height
-        };
+        let top = if g.at_bottom() { 0. } else { visible - height };
         let layer = rune::col()
             .pin(Some(0.), Some(top), Some(0.), None)
             .layer_opacity(row.shown.value(self.now))
@@ -571,7 +567,7 @@ impl View for Stack {
         // Only a stack taller than its output scrolls.
         if self.scrolls() {
             root.scroll(ScrollSpec::default())
-        } else if self.geometry.from_bottom() {
+        } else if self.geometry.at_bottom() {
             root.justify_end()
         } else {
             root
@@ -863,7 +859,7 @@ mod tests {
         use NotificationPosition::*;
         let mut config = AppConfig::default();
         config.notifications.margin = 10;
-        for (position, edge, align, from_bottom) in [
+        for (position, edge, align, at_bottom) in [
             (TopLeft, ScreenEdge::Top, Align::Start, false),
             (TopRight, ScreenEdge::Top, Align::End, false),
             (BottomLeft, ScreenEdge::Bottom, Align::Start, true),
@@ -881,7 +877,7 @@ mod tests {
                 }
             );
             assert_eq!(stack.zone, ExclusiveZone::None);
-            assert_eq!(stack.from_bottom(), from_bottom);
+            assert_eq!(stack.at_bottom(), at_bottom);
             assert_eq!(stack.max_height, 1070.);
             // A margin larger than the output still leaves a valid surface.
             let tiny = Geometry::new(&config, "DP-1", (8., 8.));

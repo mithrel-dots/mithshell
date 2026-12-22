@@ -189,11 +189,9 @@ impl Dispatch<Session, LiveCapture> for State {
                 slot.device = device.try_into().ok().map(libc::dev_t::from_ne_bytes)
             }
             session::Event::DmabufFormat { format, modifiers } if format == FORMAT as u32 => {
-                slot.modifiers.extend(
-                    modifiers
-                        .chunks_exact(8)
-                        .map(|v| u64::from_ne_bytes(v.try_into().unwrap())),
-                );
+                let (modifiers, _) = modifiers.as_chunks();
+                slot.modifiers
+                    .extend(modifiers.iter().copied().map(u64::from_ne_bytes));
             }
             session::Event::ShmFormat { format } => {
                 slot.shm |= format == WEnum::Value(wl_shm::Format::Argb8888)

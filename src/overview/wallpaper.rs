@@ -48,7 +48,7 @@ pub(super) fn background(
     let bytes = pixbuf.read_pixel_bytes();
     let mut line = vec![255; w as usize * 4];
     for (y, row) in bytes.chunks(pixbuf.rowstride() as usize).enumerate() {
-        for (src, dst) in row.chunks_exact(channels).zip(line.chunks_exact_mut(4)) {
+        for (src, dst) in row.chunks_exact(channels).zip(line.as_chunks_mut::<4>().0) {
             // Dim the wallpaper slightly and keep the backdrop opaque.
             let dim = |c: u8| (u16::from(c) * 3 / 4) as u8;
             dst[..3].copy_from_slice(&[dim(src[2]), dim(src[1]), dim(src[0])]);

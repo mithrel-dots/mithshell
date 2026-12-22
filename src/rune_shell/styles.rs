@@ -186,18 +186,6 @@ fn install_sheet(engine: &Palette, user: Sheet, icons: IconStyle, fonts: Fonts) 
     });
 }
 
-/// Built-in styles with the default palette, for tests of views.
-#[cfg(test)]
-pub(super) fn install_for_test() {
-    let engine = crate::theme::generate(&crate::config::ThemeConfig::default()).unwrap();
-    install_sheet(
-        &engine,
-        Sheet::default(),
-        IconStyle::Symbolic,
-        Fonts::default(),
-    );
-}
-
 /// Called once in the accepted palette commit; IPC and palette.json retain
 /// the engine's values, as in GTK. Only paints see the user CSS overlay.
 pub(super) fn set_palette(engine: &Palette) {

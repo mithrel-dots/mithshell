@@ -82,11 +82,11 @@ fn decode_frame(frame: CaptureFrame, settings: &LockConfig) -> Option<Backdrop> 
     frame.file.read_exact_at(&mut bytes, 0).ok()?;
     drop(frame.file);
     // The workspace renderer clears to transparent when it cannot render the desktop.
-    if bytes.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+    if bytes.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
         return None;
     }
     // ARGB8888 on a little-endian host is BGRA in memory; Rune takes RGBA.
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }

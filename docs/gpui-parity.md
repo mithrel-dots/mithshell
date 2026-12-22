@@ -1,7 +1,8 @@
 # GPUI parity acceptance ledger
 
 > History: this ledger compares the GPUI frontend with GTK. Its **Proof** checks still apply, and run against the
-> Rune frontend with `rune` as the backend argument (or `--rune PATH`).
+> Rune frontend with `rune` as the backend argument (or `--rune PATH`). Links to `src/gpui_shell` and `vendor`
+> resolve at `ec55f8d`, the last commit with that frontend.
 
 Reference: the frozen GTK frontend at `e816bbb`, also on `main` (e.g. `git show e816bbb:src/app/mod.rs`); the `e816bbb:` paths below no longer exist in this checkout. The initial GPUI audit used `915c213`; subsequent checks are identified by commit below. Links use this checkout.
 

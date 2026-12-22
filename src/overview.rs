@@ -378,13 +378,14 @@ fn capture(
             pixels.extend_from_slice(&row[i..i + 4]);
         }
     }
-    let visible = pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
-    let varied = pixels.chunks_exact(4).any(|p| p != &pixels[..4]);
+    let (points, _) = pixels.as_chunks::<4>();
+    let visible = points.iter().filter(|p| p[3] != 0).count();
+    let varied = points.iter().any(|p| *p != points[0]);
     println!(
         "{w}x{h} shm={}KiB ready={ready:.1?} total={:.1?} coverage={}% varied={varied}",
         w * h / 256,
         start.elapsed(),
-        visible * 100 / (pixels.len() / 4)
+        visible * 100 / points.len()
     );
     Ok(Thumbnail {
         special: false,

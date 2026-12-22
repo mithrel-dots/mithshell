@@ -1,0 +1,2 @@
+# Rune hashes and compares a display by its fixed identity, not by the details it caches later.
+ignore-interior-mutability = ["rune::DisplayId"]
