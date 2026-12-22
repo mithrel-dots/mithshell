@@ -164,13 +164,9 @@ pub(super) fn open(output: &Output, monitor: &str, config: &AppConfig) -> Surfac
 pub(super) fn open_column(output: &Output, monitor: &str, config: &AppConfig) -> Surface<Island> {
     let mut layout = Layout::new(config, monitor, output.size.into());
     let (size, placement) = column::geometry(&mut layout, config.overview);
-    let spec = layers::spec(
-        "mithshell-overview-column",
-        &output.id,
-        placement,
-        size.into(),
-    )
-    .wayland_layer(WaylandLayer::Overlay);
+    let backing = (column::margin(&layout) + size.width, size.height);
+    let spec = layers::spec("mithshell-overview-column", &output.id, placement, backing)
+        .wayland_layer(WaylandLayer::Overlay);
     let column = column::Column::new(config);
     Surface::open(
         spec,
@@ -280,6 +276,13 @@ impl Island {
             self.sample.frame.width,
             self.layout.scaled(32.),
         )
+    }
+
+    /// Slide the overview's column out. Returns how long that takes.
+    pub(super) fn close_column(&mut self) -> Duration {
+        self.column
+            .as_mut()
+            .map_or(Duration::ZERO, column::Column::close)
     }
 
     pub(super) fn hardware_visible(&self) -> bool {

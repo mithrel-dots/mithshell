@@ -357,25 +357,26 @@ const STOPPED: &str = "the shell stopped";
 
 /// Close the column when the overview that asked for it disconnects.
 async fn follow_overview(monitor: String, generation: u64, peer: ipc::OverviewPeer) {
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(32)).await;
-        let connected = peer.connected();
-        let monitor = monitor.clone();
-        let open = ui::ask(move |shell, _| {
-            // A replacement may already own the same output.
-            let current = shell
-                .overview_columns
-                .get(&monitor)
-                .is_some_and(|(_, _, current)| *current == generation);
-            if current && !connected {
-                shell.overview_columns.remove(&monitor);
-            }
-            current && connected
-        });
-        if open.await != Some(true) {
-            break;
-        }
+    while peer.connected() {
+        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
     }
+    // A replacement may already own the same output.
+    let name = monitor.clone();
+    let closing = ui::ask(move |shell, _| {
+        let (_, column, current) = shell.overview_columns.get(&name)?;
+        (*current == generation).then(|| column.update(island::Island::close_column))
+    });
+    let Some(Some(time)) = closing.await else {
+        return;
+    };
+    tokio::time::sleep(time).await;
+    let closed = ui::ask(move |shell, _| {
+        let current = shell.overview_columns.get(&monitor);
+        if current.is_some_and(|(_, _, current)| *current == generation) {
+            shell.overview_columns.remove(&monitor);
+        }
+    });
+    closed.await;
 }
 
 async fn dispatch(command: IpcCommand, lifetime: &RequestLifetime) -> Result<Response> {

@@ -6,27 +6,87 @@ use super::{
     panel::{caption, row, text},
     *,
 };
-use crate::{config::CircleModule, rune_shell::circles::Expanded};
+use crate::{
+    config::CircleModule,
+    overview::animation::{Motion, Timing},
+    rune_shell::{circles::Expanded, ui::Frame as Turn},
+};
 
 pub(super) struct Column {
     forecast: Option<content::Forecast>,
     unavailable: bool,
     circles: Expanded,
+    slide: Slide,
+    close: Timing,
 }
 
 impl Column {
     pub(super) fn new(config: &AppConfig) -> Self {
+        let motion = if !ui::reduce_motion() {
+            Motion::load(None, &config.overview)
+        } else {
+            Motion::OFF
+        };
         Self {
             forecast: None,
             unavailable: false,
             circles: Expanded::new(config),
+            slide: Slide::new(0., 1., motion.open),
+            close: motion.close,
+        }
+    }
+
+    /// Slide out. Returns how long that takes.
+    pub(super) fn close(&mut self) -> Duration {
+        self.slide = Slide::new(self.slide.shown, 0., self.close);
+        self.close.duration
+    }
+
+    pub(super) fn poll(&mut self, now: Instant) -> Turn {
+        self.slide.poll(now)
+    }
+}
+
+/// Moves the column between its place, at 1, and beyond the left edge of the output, at 0.
+struct Slide {
+    shown: f32,
+    from: f32,
+    to: f32,
+    timing: Timing,
+    /// The first frame starts the clock.
+    start: Option<Instant>,
+}
+
+impl Slide {
+    fn new(from: f32, to: f32, timing: Timing) -> Self {
+        Self {
+            shown: from,
+            from,
+            to,
+            timing,
+            start: None,
+        }
+    }
+
+    fn poll(&mut self, now: Instant) -> Turn {
+        if self.shown == self.to {
+            return Turn::Idle;
+        }
+        let elapsed = now.saturating_duration_since(*self.start.get_or_insert(now));
+        let progress = self.timing.progress(elapsed) as f32;
+        self.shown = self.from + (self.to - self.from) * progress;
+        if progress < 1. {
+            Turn::Moving
+        } else {
+            self.shown = self.to;
+            Turn::Changed
         }
     }
 }
 
-/// Its top left on the output.
-pub(super) fn origin(layout: &Layout) -> (f32, f32) {
-    (layout.scaled(16.), layout.scaled(16.))
+/// Its margin on the output. The surface itself reaches the left edge, to slide in from there.
+pub(super) fn margin(layout: &Layout) -> f32 {
+    layout.scaled(16.)
 }
 
 pub(super) fn geometry(
@@ -39,14 +99,14 @@ pub(super) fn geometry(
         .scale
         .min(gutter / (width + 40.))
         .min((layout.output.height / 1420.).max(0.65));
-    let (x, y) = origin(layout);
-    let extent = size(layout.scaled(width), layout.output.height - y * 2.);
+    let margin = margin(layout);
+    let extent = size(layout.scaled(width), layout.output.height - margin * 2.);
     (
         extent,
         OverlayPlacement::Rect {
-            x,
-            y,
-            width: extent.width,
+            x: 0.,
+            y: margin,
+            width: margin + extent.width,
             height: extent.height,
         },
     )
@@ -155,11 +215,13 @@ impl Island {
             self.layout.scale,
             colors,
         );
-        rune::col()
+        let margin = margin(&self.layout);
+        let beyond = (margin + self.size.width) * (1. - column.slide.shown);
+        let content = rune::col()
             .key("overview-column")
             .motion(Spring::NONE)
-            .w_full()
-            .h_full()
+            .absolute(margin - beyond, 0.)
+            .size(self.size.width, self.size.height)
             .scroll(ScrollSpec::default())
             .hit()
             .child(
@@ -169,7 +231,8 @@ impl Island {
                     .child(dashboard)
                     .child(weather)
                     .children(circles.into_iter().map(|body| frame().child(body))),
-            )
+            );
+        rune::el().w_full().h_full().child(content)
     }
 }
 
@@ -188,14 +251,34 @@ mod tests {
             let mut layout = Layout::new(&AppConfig::default(), "test", size(width, height));
             let (extent, placement) = geometry(&mut layout, Default::default());
             let OverlayPlacement::Rect {
-                x: left, y: top, ..
+                y: margin,
+                width: right,
+                ..
             } = placement
             else {
                 panic!("the column has fixed bounds");
             };
             let fraction = crate::config::OverviewConfig::default().fraction() as f32;
-            assert!(left + extent.width + left <= width * (1. - fraction) / 2.);
-            assert_eq!(extent.height + top * 2., height);
+            assert!(right + margin <= width * (1. - fraction) / 2.);
+            assert_eq!(right, margin + extent.width);
+            assert_eq!(extent.height + margin * 2., height);
         }
+    }
+
+    #[test]
+    fn slides_out_from_where_it_is() {
+        let motion = Motion::default();
+        let mut slide = Slide::new(0., 1., motion.open);
+        let start = Instant::now();
+        assert_eq!(slide.poll(start), Turn::Moving);
+        assert_eq!(slide.shown, 0.);
+        assert_eq!(slide.poll(start + motion.open.duration / 2), Turn::Moving);
+        let halfway = slide.shown;
+        assert!(halfway > 0. && halfway < 1.);
+        let mut slide = Slide::new(halfway, 0., motion.close);
+        slide.poll(start);
+        assert_eq!(slide.shown, halfway);
+        assert_eq!(slide.poll(start + motion.close.duration), Turn::Changed);
+        assert_eq!((slide.shown, slide.poll(start)), (0., Turn::Idle));
     }
 }

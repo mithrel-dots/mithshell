@@ -60,6 +60,9 @@ impl View for Island {
         if std::mem::take(&mut self.blur) {
             tx.blur();
         }
+        if let Some(column) = &mut self.column {
+            return column.poll(Instant::now());
+        }
         let mut turn = match &self.launcher {
             Some(view) if self.content.stage() == Stage::Search => view.borrow_mut().poll(tx),
             _ => Turn::Idle,
@@ -99,7 +102,6 @@ impl View for Island {
         }
         if self.decorative_motion()
             && !locked()
-            && self.column.is_none()
             && let Some(header) = self.content.header()
         {
             let wave =
@@ -135,7 +137,7 @@ impl View for Island {
 
     fn origin(&self) -> (f32, f32) {
         if self.column.is_some() {
-            return column::origin(&self.layout);
+            return (0., column::margin(&self.layout));
         }
         let x = (self.layout.output.width - self.size.width) / 2.;
         (x, self.layout.layer_top())
