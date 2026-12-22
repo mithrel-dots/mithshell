@@ -327,15 +327,21 @@ impl Island {
         }
         body.child(
             dashboard_row(card(colors))
-                .child(heading.child(notifications.len().to_string()))
+                .when(self.column.is_some(), |card| {
+                    card.flex_initial().min_h(rems(5.))
+                })
+                .child(heading.flex_none().child(notifications.len().to_string()))
                 .child(
                     div()
                         .id("history-list")
                         .track_scroll(&self.history_scroll)
                         .overflow_y_scroll()
-                        .max_h(
-                            (self.layout.output.height / 3. - self.layout.scaled(42.)).max(px(1.)),
-                        )
+                        .max_h(if self.column.is_some() {
+                            self.layout.scaled(160.)
+                        } else {
+                            (self.layout.output.height / 3. - self.layout.scaled(42.)).max(px(1.))
+                        })
+                        .when(self.column.is_some(), |list| list.min_h_0().flex_initial())
                         .child(
                             stack()
                                 .when(notifications.is_empty(), |s| s.child("All caught up"))
@@ -716,7 +722,7 @@ pub(super) fn volume_at(x: Pixels, bounds: Bounds<Pixels>) -> Option<u8> {
     })
 }
 
-fn age(minutes: Option<u64>) -> String {
+pub(super) fn age(minutes: Option<u64>) -> String {
     match minutes {
         Some(m) if m >= 1440 => format!("{}d {}h", m / 1440, m % 1440 / 60),
         Some(m) if m >= 60 => format!("{}h {}m", m / 60, m % 60),
@@ -725,7 +731,7 @@ fn age(minutes: Option<u64>) -> String {
     }
 }
 
-fn update_age(minutes: Option<u64>) -> String {
+pub(super) fn update_age(minutes: Option<u64>) -> String {
     match minutes {
         None => "n/a".into(),
         Some(0) => "just now".into(),
@@ -785,7 +791,7 @@ pub(super) fn card(colors: Colors) -> Div {
         .flex_shrink_0()
         .bg(colors.card)
 }
-fn caption(text: &str, colors: Colors) -> Div {
+pub(super) fn caption(text: &str, colors: Colors) -> Div {
     div()
         .text_color(colors.muted)
         .text_size(rems(0.71))

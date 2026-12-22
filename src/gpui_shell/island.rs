@@ -2,6 +2,7 @@
 //! while their paint and input region animate in surface-local coordinates.
 
 mod calendar;
+mod column;
 mod content;
 mod controls;
 mod geometry;
@@ -70,6 +71,7 @@ enum Tab {
 }
 
 pub(super) struct Island {
+    column: Option<column::Column>,
     layer: LayerHost<Self>,
     fullscreen_osd: FullscreenOsd<OsdFace>,
     circles: Option<Entity<Circles>>,
@@ -132,8 +134,27 @@ pub(super) fn open(
     config: &AppConfig,
     model: Entity<ShellState>,
 ) -> Result<LayerHandle<Island>> {
+    open_surface(cx, display, monitor, config, model, false)
+}
+pub(super) fn open_column(
+    cx: &mut App,
+    display: DisplayId,
+    monitor: String,
+    config: &AppConfig,
+    model: Entity<ShellState>,
+) -> Result<LayerHandle<Island>> {
+    open_surface(cx, display, monitor, config, model, true)
+}
+fn open_surface(
+    cx: &mut App,
+    display: DisplayId,
+    monitor: String,
+    config: &AppConfig,
+    model: Entity<ShellState>,
+    overview: bool,
+) -> Result<LayerHandle<Island>> {
     let output = super::Outputs::logical_size(display, cx).context("island output disconnected")?;
-    let layout = Layout::new(config, &monitor, output);
+    let mut layout = Layout::new(config, &monitor, output);
     let config = config.clone();
     let state = model.read(cx);
     let locked = state.locked.clone();
@@ -149,30 +170,42 @@ pub(super) fn open(
     );
     let colors = Colors::from(styles::palette(cx));
     let sample = Sample::settled(layout.styled_target(&content, None, cx), content.stage());
-    let size = layout.backing_extent();
-    let layer = LayerShellOptions {
-        namespace: "mithshell-island".into(),
-        layer: Layer::Top,
-        anchor: Anchor::TOP,
-        margin: Some((layout.layer_top(), px(0.), px(0.), px(0.))),
-        exclusive_zone: Some(layout.layer_zone()),
-        keyboard_interactivity: KeyboardInteractivity::None,
-        ..Default::default()
+    let (size, layer) = if overview {
+        column::geometry(&mut layout)
+    } else {
+        (
+            layout.backing_extent(),
+            LayerShellOptions {
+                namespace: "mithshell-island".into(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP,
+                margin: Some((layout.layer_top(), px(0.), px(0.), px(0.))),
+                exclusive_zone: Some(layout.layer_zone()),
+                keyboard_interactivity: KeyboardInteractivity::None,
+                ..Default::default()
+            },
+        )
     };
-    let tray_ui = cx.new(|cx| TrayUi::new(model.clone(), cx));
-    let circles = Circles::new(
-        display,
-        monitor.clone(),
-        model.clone(),
-        tray_ui.clone(),
-        &config,
-        cx,
-    );
+    let tray_ui = cx.new(|cx| TrayUi::new(model.clone(), overview, cx));
+    let column = overview.then(|| column::Column::new(&config, &model, cx));
+    let circles = if overview {
+        None
+    } else {
+        Circles::new(
+            display,
+            monitor.clone(),
+            model.clone(),
+            tray_ui.clone(),
+            &config,
+            cx,
+        )
+    };
     let window = cx.open_window(
         LayerHost::<Island>::options(display, size, layer.clone(), cx)?,
         move |window, cx| {
             cx.new(|cx: &mut Context<Island>| {
                 let mut island = Island {
+                    column,
                     layer: LayerHost::new(display, layer, window),
                     fullscreen_osd: FullscreenOsd::new(display, &config),
                     circles,
@@ -482,6 +515,9 @@ impl Island {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Reading ShellState in render would subscribe this window to *every*
         // notification, including invisible cava frames and hardware samples.
+        if self.column.is_some() {
+            return self.refresh_column(window, cx);
+        }
         self.sync_spectrum(cx);
         let colors = Colors::from(styles::palette(cx));
         let face = self.osd.as_ref().map(|(osd, _)| OsdFace::new(osd, colors));
@@ -558,20 +594,7 @@ impl Island {
             view.update(cx, |view, cx| view.attach_island(window, true, cx));
         }
         self.sync_clock(window, cx);
-        if !self.content.shows_history() {
-            self.history_tick = None;
-        } else if self.history_tick.is_none() {
-            self.history_tick = Some(cx.spawn(async |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(30))
-                        .await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
+        self.sync_history_tick(self.content.shows_history(), cx);
         if from != stage {
             // Never mount a detached launcher in both windows. A reversal
             // before content-in starts keeps the face that's still visible.
@@ -587,6 +610,23 @@ impl Island {
         }
         if moved || changed || selection_changed {
             cx.notify();
+        }
+    }
+
+    fn sync_history_tick(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.history_tick = None;
+        } else if self.history_tick.is_none() {
+            self.history_tick = Some(cx.spawn(async |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
         }
     }
 

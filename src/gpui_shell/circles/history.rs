@@ -1,10 +1,9 @@
 //! Retained delivery history. Every row action captures the revision displayed
 //! to the user, including when the sender reuses its notification ID.
-use gpui::{App, Context, Div, FontWeight, Role, Stateful, div, prelude::*, px, rems};
+use gpui::{App, Div, FontWeight, Role, Stateful, div, prelude::*, px, rems};
 
-use super::surface::Circle;
 use crate::{
-    circle::{Event, Mode},
+    circle::Mode,
     gpui_shell::{
         Shell,
         icons::Icon,
@@ -174,9 +173,9 @@ pub(super) fn render(
     colors: Colors,
     dnd: &Inhibition,
     surface: &str,
-    cx: &mut Context<Circle>,
+    open: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+    cx: &mut App,
 ) -> Div {
-    let open = cx.listener(|view, _, window, cx| view.event(Event::OpenFull, window, cx));
     if mode == Mode::Compact {
         let compact = format!("{surface} stack box.notification-circle-compact");
         return div().size_full().child(

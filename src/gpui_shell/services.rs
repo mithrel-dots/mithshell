@@ -104,7 +104,10 @@ pub(super) fn attach(
             .islands
             .values()
             .any(|(_, handle)| handle.get().read(cx).is_ok_and(Island::hardware_visible));
-        shell.publish_system(visible || shell.config.desktop_widgets.system, cx);
+        shell.publish_system(
+            !shell.overview_columns.is_empty() || visible || shell.config.desktop_widgets.system,
+            cx,
+        );
     });
     let (tx, rx) = async_channel::unbounded();
     media::start_listener(tx);
@@ -339,6 +342,55 @@ async fn dispatch(
 ) -> Result<Response> {
     use IpcCommand::*;
     let (job, message) = match command {
+        OverviewColumn { monitor } => {
+            let peer = lifetime.overview_peer()?;
+            return cx.update(|cx| {
+                let shell = cx.global::<Shell>();
+                anyhow::ensure!(!shell.blocks_actions(cx), "session locked");
+                let display = *shell
+                    .displays
+                    .get(&monitor)
+                    .context("overview output disconnected")?;
+                let config = shell.config.clone();
+                let model = shell.model.clone();
+                let handle = island::open_column(cx, display, monitor.clone(), &config, model)?;
+                cx.update_global::<Shell, _>(|shell, cx| {
+                    if let Some((_, old)) = shell
+                        .overview_columns
+                        .insert(monitor.clone(), (display, handle.clone()))
+                    {
+                        let _ = old.get().update(cx, |_, w, _| w.remove_window());
+                    }
+                });
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(32))
+                            .await;
+                        if !cx.update_global::<Shell, _>(|shell, cx| {
+                            // A replacement may already own the same output.
+                            if !shell
+                                .overview_columns
+                                .get(&monitor)
+                                .is_some_and(|(_, h)| std::rc::Rc::ptr_eq(h, &handle))
+                            {
+                                return false;
+                            }
+                            if peer.connected() && handle.get().read(cx).is_ok() {
+                                return true;
+                            }
+                            shell.overview_columns.remove(&monitor);
+                            let _ = handle.get().update(cx, |_, w, _| w.remove_window());
+                            false
+                        }) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                Ok(Response::ok("overview column opened"))
+            });
+        }
         Lock => {
             let reply = cx.update(|cx| {
                 let locker = cx.global::<Shell>().locker.clone().context(

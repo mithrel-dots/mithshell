@@ -11,6 +11,9 @@ impl LayerView for Island {
     }
 
     fn attach_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column.is_some() {
+            return self.attach_column(window, cx);
+        }
         if self.tray_ui.read(cx).island_menu_retired(window, &[]) {
             self.tray_ui.update(cx, TrayUi::dismiss);
         }

@@ -1,4 +1,4 @@
-//! CLI-owned workspace capture and presentation.
+//! CLI-owned workspace capture and presentation. The daemon hosts the optional widget column.
 use crate::{
     hyprland::query_json,
     state::{Workspace, WorkspaceRef},
@@ -118,6 +118,7 @@ mod wallpaper;
 
 #[derive(Default)]
 struct State {
+    column_socket: Option<std::path::PathBuf>,
     motion: animation::Motion,
     live: live::Streams,
     input: keyboard::Input,
@@ -434,6 +435,7 @@ fn start_rows(
 }
 
 pub fn run(
+    socket: Option<std::path::PathBuf>,
     monitor: Option<String>,
     show: bool,
     windows: bool,
@@ -468,6 +470,7 @@ pub fn run(
         let _: list::ExtForeignToplevelListV1 = globals.bind(q, 1..=1, ())?;
     }
     if show {
+        s.column_socket = crate::ipc::socket_path(socket).ok();
         s.motion = animation::Motion::load(animations);
         keyboard::bind(&globals, q, &mut s)?;
         for g in globals.contents().clone_list() {

@@ -84,6 +84,7 @@ struct Shell {
     weather_poller: weather::Poller,
     system_cache: system::SystemState,
     displays: HashMap<String, DisplayId>,
+    overview_columns: HashMap<String, (DisplayId, layers::LayerHandle<Island>)>,
     islands: HashMap<String, (DisplayId, layers::LayerHandle<Island>)>,
     launchers: HashMap<String, Launcher>,
     desktop: desktop::Hosts,
@@ -173,7 +174,7 @@ pub fn run(cli: Cli) -> Result<()> {
             live,
             shm,
             animations,
-        } => crate::overview::run(monitor, show, windows, live, shm, animations),
+        } => crate::overview::run(cli.socket, monitor, show, windows, live, shm, animations),
         Command::Completions { shell } => {
             command_client::generate_completions(shell);
             Ok(())
@@ -327,6 +328,7 @@ impl Shell {
             system_cache,
             displays: HashMap::new(),
             islands: HashMap::new(),
+            overview_columns: HashMap::new(),
             launchers: HashMap::new(),
             desktop: Default::default(),
             tarragon: tarragon.as_ref().map(|worker| worker.sender.clone()),
@@ -372,6 +374,7 @@ impl Shell {
             cx.notify();
         });
         if blocked {
+            self.close_columns(cx);
             if self.theme_commit_pending {
                 self.queue_palette(cx);
             }
@@ -403,6 +406,12 @@ impl Shell {
         }
     }
 
+    fn close_columns(&mut self, cx: &mut App) {
+        for (_, (_, handle)) in self.overview_columns.drain() {
+            let _ = handle.get().update(cx, |_, w, _| w.remove_window());
+        }
+    }
+
     fn reconcile(&mut self, cx: &mut App) {
         let mut available = outputs::connected(cx);
         let displays: HashMap<_, _> = available
@@ -417,6 +426,13 @@ impl Shell {
                 return true;
             }
             launcher.close(cx);
+            false
+        });
+        self.overview_columns.retain(|name, (id, handle)| {
+            if displays.get(name) == Some(id) {
+                return true;
+            }
+            let _ = handle.get().update(cx, |_, w, _| w.remove_window());
             false
         });
         self.displays = displays;
@@ -739,6 +755,7 @@ impl Shell {
         for (_, launcher) in self.launchers.drain() {
             launcher.close(cx);
         }
+        self.close_columns(cx);
         for (_, (_, handle)) in self.islands.drain() {
             let _ = handle.get().update(cx, |_, w, _| w.remove_window());
         }

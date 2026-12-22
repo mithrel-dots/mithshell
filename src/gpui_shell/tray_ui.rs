@@ -59,6 +59,7 @@ impl Target {
 }
 
 pub(super) struct TrayUi {
+    overview: bool,
     model: Entity<ShellState>,
     open: Option<OpenMenu>,
     _updates: Subscription,
@@ -92,7 +93,7 @@ fn scroll_delta(delta: ScrollDelta) -> Option<Gesture> {
 }
 
 impl TrayUi {
-    pub(super) fn new(model: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(model: Entity<ShellState>, overview: bool, cx: &mut Context<Self>) -> Self {
         let updates = cx.observe(&model, |this: &mut Self, model, cx| {
             if this
                 .open
@@ -105,6 +106,7 @@ impl TrayUi {
         cx.on_release(|this, cx| this.close_window(cx)).detach();
         Self {
             model,
+            overview,
             open: None,
             _updates: updates,
         }
@@ -160,6 +162,9 @@ impl TrayUi {
             && let Some(path) = target.menu.as_ref()
         {
             self.dismiss(cx);
+            // A popup grab would take keyboard focus from the overview CLI.
+            // Its previews have empty input regions, so dismissal catchers still work.
+            let grab = grab && !self.overview;
             match Menu::open(target, path, anchor, grab, &self.model, permit, window, cx) {
                 Ok(popup) => {
                     self.open = Some(OpenMenu {

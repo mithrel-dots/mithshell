@@ -19,7 +19,7 @@ pub(super) fn border_width(scale: f32) -> Pixels {
     })
 }
 
-use super::{Circles, Placement, Settings, history, media, tray};
+use super::{Circles, Content, Placement, Settings, history, media, tray};
 use crate::{
     circle::{self, CircleSpec, Event, Frame, Mode, State, Visual},
     config::CircleModule,
@@ -33,7 +33,6 @@ use crate::{
         styles,
         tray_ui::TrayUi,
     },
-    state::{Notification, TrayItem},
 };
 
 pub(super) fn anchor_margin(place: Placement, side: usize) -> Pixels {
@@ -75,12 +74,6 @@ fn input(frame: Frame) -> Vec<Bounds<Pixels>> {
             )
         })
         .collect()
-}
-
-enum Content {
-    Tray(Vec<TrayItem>),
-    Notifications(Vec<Notification>),
-    Media(media::Media),
 }
 
 struct Animation {
@@ -174,14 +167,7 @@ impl Circle {
         let window = cx.open_window(
             LayerHost::<Circle>::options(display, native_size, layer.clone(), cx)?,
             |window, cx| {
-                let content = match module {
-                    CircleModule::Tray => Content::Tray(model.read(cx).tray.clone()),
-                    CircleModule::Notifications => {
-                        Content::Notifications(model.read(cx).notifications.clone())
-                    }
-                    CircleModule::Media => Content::Media(media::Media::new(model, selected, cx)),
-                    CircleModule::None => unreachable!("only present slots open windows"),
-                };
+                let content = Content::new(module, model, selected, cx);
                 cx.new(|cx: &mut Context<Self>| {
                     let mut state = State::new(module == CircleModule::Notifications);
                     state.apply(Event::Content(true));
@@ -335,18 +321,7 @@ impl Circle {
     ) {
         let state = model.read(cx);
         let colors = Colors::from(styles::palette(cx));
-        let changed = match &mut self.content {
-            Content::Tray(items) if items != &state.tray => {
-                items.clone_from(&state.tray);
-                true
-            }
-            Content::Notifications(items) if items != &state.notifications => {
-                items.clone_from(&state.notifications);
-                true
-            }
-            Content::Media(media) => media.refresh(state, selected),
-            _ => false,
-        };
+        let changed = self.content.refresh(state, selected);
         let inhibition = if self.module == CircleModule::Notifications {
             history::Inhibition::read(cx)
         } else {
@@ -590,6 +565,7 @@ impl Render for Circle {
                 self.colors,
                 &self.inhibition,
                 surface,
+                cx.listener(|view, _, window, cx| view.event(Event::OpenFull, window, cx)),
                 cx,
             )
             .into_any_element(),

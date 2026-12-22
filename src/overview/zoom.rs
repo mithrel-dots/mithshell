@@ -171,6 +171,7 @@ fn animate(
     let mut retained =
         std::collections::HashMap::<String, (WlSurface, WlSubsurface, WpViewport)>::new();
     let mut opening = true;
+    let mut column = None;
     let shm: Shm = globals.bind(q, 1..=1, ())?;
     loop {
         let empty = compositor.create_region(q, ());
@@ -280,6 +281,19 @@ fn animate(
                 break (zoom, offset);
             }
         };
+        // The daemon maps its non-keyboard overlay above our committed layer.
+        // One connection spans all workspace transitions, including error exits.
+        if opening
+            && !s.input.dismiss
+            && let Some(path) = &s.column_socket
+        {
+            match crate::ipc::overview_column(path, name) {
+                Ok(stream) => column = Some(stream),
+                Err(err) => eprintln!(
+                    "Overview widgets unavailable ({err:#}). Start a matching Mithshell daemon to enable them."
+                ),
+            }
+        }
         let Some((key, (spaces, current))) = live::stream(
             queue,
             s,
@@ -288,6 +302,7 @@ fn animate(
             &mut navigate,
         )?
         else {
+            drop(column.take());
             if !s.input.focus_lost && !motion.close.duration.is_zero() && shown_zoom > 0. {
                 let start = Instant::now();
                 loop {

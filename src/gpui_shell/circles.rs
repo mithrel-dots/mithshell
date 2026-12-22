@@ -1,5 +1,6 @@
 //! One independent layer per occupied side. Anchor to the output, never to an
 //! animated child. Only the painted rounded rectangle accepts Wayland input.
+mod expanded;
 mod history;
 mod media;
 mod surface;
@@ -8,10 +9,12 @@ mod tray;
 use gpui::{App, AppContext, Bounds, Context, DisplayId, Entity, Pixels, Size, Subscription};
 
 use super::{ShellState, layers::LayerHandle, outputs::Outputs, tray_ui::TrayUi};
+use crate::state::{Notification, TrayItem};
 use crate::{
     circle::{self, CircleRequest, CircleSpec, Frame, Mode, Rect, Visual},
     config::{AppConfig, CircleModule, CirclesConfig, MotionConfig, TrayConfig},
 };
+pub(super) use expanded::Expanded;
 use surface::Circle;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -128,6 +131,56 @@ pub(super) struct Circles {
     _model_changes: Subscription,
 }
 
+enum Content {
+    Tray(Vec<TrayItem>),
+    Notifications(Vec<Notification>),
+    Media(media::Media),
+}
+
+impl Content {
+    fn new(
+        module: CircleModule,
+        model: &Entity<ShellState>,
+        selected: Option<&str>,
+        cx: &App,
+    ) -> Self {
+        match module {
+            CircleModule::Tray => Content::Tray(model.read(cx).tray.clone()),
+            CircleModule::Notifications => {
+                Content::Notifications(model.read(cx).notifications.clone())
+            }
+            CircleModule::Media => Content::Media(media::Media::new(model, selected, cx)),
+            CircleModule::None => unreachable!("only present slots open windows"),
+        }
+    }
+    fn refresh(&mut self, state: &ShellState, selected: Option<&str>) -> bool {
+        match self {
+            Content::Tray(items) if items != &state.tray => {
+                items.clone_from(&state.tray);
+                true
+            }
+            Content::Notifications(items) if items != &state.notifications => {
+                items.clone_from(&state.notifications);
+                true
+            }
+            Content::Media(media) => media.refresh(state, selected),
+            _ => false,
+        }
+    }
+}
+
+impl Settings {
+    fn new(config: &AppConfig) -> Self {
+        Settings {
+            tray: config.tray.clone(),
+            preview_count: config.notifications.hover_preview_count,
+            motion: config.shell.motion,
+            animation_ms: config.shell.animation_ms,
+            exclusive_zone: config.shell.exclusive_zone,
+            top_margin: config.shell.top_margin,
+        }
+    }
+}
 impl Circles {
     /// The island owns this handle; reload and output removal drop it.
     pub(super) fn new(
@@ -155,14 +208,7 @@ impl Circles {
                 model,
                 tray_ui,
                 modules: [config.circles.left, config.circles.right],
-                settings: Settings {
-                    tray: config.tray.clone(),
-                    preview_count: config.notifications.hover_preview_count,
-                    motion: config.shell.motion,
-                    animation_ms: config.shell.animation_ms,
-                    exclusive_zone: config.shell.exclusive_zone,
-                    top_margin: config.shell.top_margin,
-                },
+                settings: Settings::new(config),
                 placement: None,
                 windows: Default::default(),
                 selected_service: None,

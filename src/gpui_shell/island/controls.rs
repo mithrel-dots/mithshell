@@ -269,6 +269,9 @@ impl Island {
     }
 
     fn set_hovered(&mut self, inside: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column.is_some() {
+            return;
+        }
         // The surface shrinks under a stationary pointer without a leave, so motion
         // reported while it changes size can only start hover from the pill row.
         let (header, _) = self.layout.parts(

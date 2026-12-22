@@ -54,6 +54,10 @@ impl Media {
         }
     }
 
+    pub(super) fn empty(&self) -> bool {
+        self.track.is_none()
+    }
+
     fn snapshot<'a>(
         state: &'a ShellState,
         selected: Option<&str>,
@@ -453,7 +457,8 @@ impl MediaView {
         &mut self,
         delta: ScrollDelta,
         model: &Entity<ShellState>,
-        island: WindowHandle<Island>,
+        island: MediaHost,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(media) = model
@@ -466,10 +471,7 @@ impl MediaView {
             return false;
         };
         if let Some(direction) = self.wheel.step(Instant::now(), delta) {
-            let selected = island
-                .read(cx)
-                .ok()
-                .and_then(Island::selected_media_service);
+            let selected = island.selected(cx);
             let Some(current) = media.player_for_service(selected) else {
                 return false;
             };
@@ -482,9 +484,15 @@ impl MediaView {
             let next = (from as isize + step).rem_euclid(media.players.len() as isize) as usize;
             let service = media.players[next].service.clone();
             self.scroll_target = Some((service.clone(), direction));
-            let _ = island.update(cx, |island, window, cx| {
-                island.select_media_service(&service, window, cx);
-            });
+            match island {
+                MediaHost::Embedded(root) => root.update(cx, |view, cx| {
+                    view.select_media_service(&service, window, cx)
+                }),
+                MediaHost::Desktop(handle) => {
+                    let _ =
+                        handle.update(cx, |view, w, cx| view.select_media_service(&service, w, cx));
+                }
+            }
         }
         true
     }
@@ -820,7 +828,9 @@ pub(super) fn render(
     )
     .on_scroll(move |event, window, cx| {
         if let Some(island) = output_island(window, cx)
-            && view.update(cx, |this, cx| this.scroll(event.delta, &model, island, cx))
+            && view.update(cx, |this, cx| {
+                this.scroll(event.delta, &model, island, window, cx)
+            })
         {
             cx.stop_propagation();
         }
@@ -828,13 +838,31 @@ pub(super) fn render(
     .into_any_element()
 }
 
-fn output_island(window: &Window, cx: &App) -> Option<WindowHandle<Island>> {
+// A standalone circle controls the desktop island. Within the overview the
+// controller is the current window's root, which GPUI already has borrowed.
+enum MediaHost {
+    Embedded(Entity<Island>),
+    Desktop(WindowHandle<Island>),
+}
+impl MediaHost {
+    fn selected<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        match self {
+            Self::Embedded(root) => root.read(cx),
+            Self::Desktop(handle) => handle.read(cx).ok()?,
+        }
+        .selected_media_service()
+    }
+}
+fn output_island(window: &Window, cx: &App) -> Option<MediaHost> {
+    if let Some(root) = window.root::<Island>().flatten() {
+        return Some(MediaHost::Embedded(root));
+    }
     let display = window.display(cx)?.id();
     cx.try_global::<Shell>()?
         .islands
         .values()
         .find(|(id, _)| *id == display)
-        .map(|(_, handle)| handle.get())
+        .map(|(_, handle)| MediaHost::Desktop(handle.get()))
 }
 
 fn selected_player<'a>(
@@ -842,9 +870,7 @@ fn selected_player<'a>(
     window: &Window,
     cx: &'a App,
 ) -> Option<&'a MediaPlayer> {
-    let selected = output_island(window, cx)
-        .and_then(|handle| handle.read(cx).ok())
-        .and_then(Island::selected_media_service);
+    let selected = output_island(window, cx).and_then(|host| host.selected(cx));
     model.read(cx).media.as_ref()?.player_for_service(selected)
 }
 

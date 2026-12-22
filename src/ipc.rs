@@ -59,6 +59,9 @@ impl Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum IpcCommand {
+    OverviewColumn {
+        monitor: String,
+    },
     ToggleWidgets,
     Toggle {
         monitor: MonitorTarget,
@@ -165,7 +168,22 @@ impl IncomingRequest {
     }
 }
 
+// Retain the verified peer across the response, independently of the RPC deadline.
+pub(crate) struct OverviewPeer(Arc<OwnedFd>);
+impl OverviewPeer {
+    pub(crate) fn connected(&self) -> bool {
+        peer_is_connected(&self.0)
+    }
+}
+
 impl RequestLifetime {
+    pub(crate) fn overview_peer(&self) -> Result<OverviewPeer> {
+        ensure!(self.is_valid(), "overview request expired");
+        Ok(OverviewPeer(
+            self.peer.upgrade().context("overview disconnected")?,
+        ))
+    }
+
     #[cfg(feature = "gpui-shell")]
     pub(crate) fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
@@ -222,11 +240,31 @@ impl Response {
 }
 
 pub fn send(socket_path: &Path, request: &Request) -> Result<Response> {
+    exchange(socket_path, request, IPC_TIMEOUT).map(|(response, _)| response)
+}
+
+pub(crate) fn overview_column(
+    path: &Path,
+    monitor: &str,
+) -> Result<std::os::unix::net::UnixStream> {
+    let request = Request::new(IpcCommand::OverviewColumn {
+        monitor: monitor.into(),
+    });
+    let (response, stream) = exchange(path, &request, Duration::from_millis(350))?;
+    ensure!(response.ok, "{}", response.message);
+    Ok(stream)
+}
+
+fn exchange(
+    socket_path: &Path,
+    request: &Request,
+    timeout: Duration,
+) -> Result<(Response, std::os::unix::net::UnixStream)> {
     let request = WireRequest {
         request,
-        deadline_monotonic_us: Some(glib::monotonic_time() + IPC_TIMEOUT.as_micros() as i64),
+        deadline_monotonic_us: Some(glib::monotonic_time() + timeout.as_micros() as i64),
     };
-    let deadline = Instant::now() + IPC_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -246,7 +284,10 @@ pub fn send(socket_path: &Path, request: &Request) -> Result<Response> {
                 let line = read_frame(&mut stream, MAX_RESPONSE_BYTES)
                     .await
                     .context("failed to read IPC response")?;
-                serde_json::from_slice(&line).context("failed to decode IPC response")
+                Ok((
+                    serde_json::from_slice(&line).context("failed to decode IPC response")?,
+                    stream.into_std()?,
+                ))
             })
             .await
             .context("IPC exchange timed out")?
@@ -773,6 +814,40 @@ mod tests {
                 assert_eq!(frame.unwrap(), bytes);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn overview_peer_outlives_reply_until_client_closes() {
+        let fixture = SocketFixture::new();
+        let path = fixture.0.join("overview.sock");
+        let listener = bind_runtime_socket(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (sender, commands) = async_channel::bounded(MAX_CLIENTS);
+        let server = tokio::spawn(serve(UnixListener::from_std(listener).unwrap(), sender));
+        let client = tokio::task::spawn_blocking(move || overview_column(&path, "DP-2"));
+        let incoming = timeout(Duration::from_secs(2), commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut retained = None;
+        incoming
+            .dispatch(async |command, lifetime| {
+                assert_eq!(
+                    command,
+                    IpcCommand::OverviewColumn {
+                        monitor: "DP-2".into()
+                    }
+                );
+                retained = Some(lifetime.overview_peer().unwrap());
+                Response::ok("opened")
+            })
+            .await;
+        let stream = client.await.unwrap().unwrap();
+        let peer = retained.unwrap();
+        assert!(peer.connected());
+        drop(stream);
+        assert!(!peer.connected());
+        server.abort();
     }
 
     #[tokio::test]

@@ -415,6 +415,9 @@ impl Render for Island {
             *self.pill_border.get_mut() = Default::default();
             return div().id("locked-island").size_full();
         }
+        if let Some(column) = &self.column {
+            return self.render_column(column, window, cx);
+        }
         if !self.content.stage().persistent() {
             *self.pill_border.get_mut() = Default::default();
         }

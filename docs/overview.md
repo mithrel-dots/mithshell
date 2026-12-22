@@ -1,6 +1,6 @@
 # Native overview capture experiment
 
-Install the system GBM development library (provided by Mesa here). Build with `cargo build -j2`. Workspace capture runs in the CLI.
+Install the system GBM development library (provided by Mesa here). Build with `cargo build -j2`. Workspace capture runs in the CLI. The widget column needs a running daemon built from the same revision.
 
 ```sh
 # Live DMA-BUF overview
@@ -16,11 +16,21 @@ target/debug/mithshell overview --monitor DP-1 --show
 target/debug/mithshell overview --monitor DP-1 --windows --show
 ```
 
-Omit the monitor to use the focused output. By default the command prints only capture statistics. **Showing the overlay exposes inactive workspace contents to anyone viewing the output.** With `--show`, the opening zoom shrinks the current workspace from full output size into its overview row, revealing neighboring rows. The center workspace defaults to 58% of the output dimensions, with partial rows above and below when neighbors exist. The diagnostic `--windows` view fits all rows and its extra strip. The overlay requests exclusive layer-shell keyboard focus. By default it closes after five seconds without arrow input, or immediately on Enter, Escape or focus loss. Mouse input passes through the preview layer. The compositor retains control of global shortcuts. Offscreen probes never request keyboard focus.
+Omit the monitor to use the focused output. By default the command prints only capture statistics. **Showing the overlay exposes inactive workspace contents to anyone viewing the output.** With `--show`, the opening zoom shrinks the current workspace from full output size into its overview row, revealing neighboring rows. The center workspace defaults to 58% of the output dimensions, with partial rows above and below when neighbors exist. The diagnostic `--windows` view fits all rows and its extra strip. The overlay requests exclusive layer-shell keyboard focus. By default it closes after five seconds without arrow input, or immediately on Enter, Escape or focus loss. Mouse input passes through the preview layer. The widget column accepts pointer input. The compositor retains control of global shortcuts. Offscreen probes never request keyboard focus.
 
 The overview reads the output’s static wallpaper from Skwd Wall v2’s cached `outputs.json`, decodes it at up to 1920 × 1080 and uses a dimmed center crop behind the previews. This keeps full-size desktop windows and desktop widgets hidden. Missing images and unsupported wallpaper types use a dark backdrop. The wallpaper is loaded once per opening and does not follow animated wallpapers. No images are written to disk. The daemon runs no capture loop for the overview.
 
 Special workspaces have a thin amber outline with diamond markers along the right edge. The outline brightens when centered.
+
+## Overview widgets
+
+After the opening zoom, the daemon places a scrollable column in the left margin of the selected output. It shows the dashboard, weather and calendar, then the expanded left and right modules from `[circles]` in configuration order. All cards have the same width. An unassigned side is omitted. Empty tray and media cards display their idle state.
+
+Notification history scrolls inside its card and shrinks to leave room for the other widgets. When notifications occupy a circle, its list is capped at 160 logical pixels plus its header. The desktop dashboard keeps its own sizing.
+
+The column shares the daemon’s live data and controls. It has its own calendar month, player selection, and scroll positions, and works even on outputs excluded from `shell.monitors`. It reserves no space and leaves keyboard navigation with the preview. The keyboard inactivity timeout still applies while using the mouse.
+
+After upgrading, restart the daemon with the new binary. A config reload alone cannot add the IPC command to an older process. For a daemon using a custom socket, run `target/debug/mithshell --socket "$socket" overview --live --show`. If the connection fails, the previews continue alone. The connection stays open across workspace changes. Disconnecting, locking, reloading the configuration or removing the output closes the column. Offscreen benchmarks never request widgets.
 
 ## Animation options
 
@@ -46,7 +56,7 @@ The first successful move in a snapshot view starts shared-memory live previews 
 
 With `--live`, the command starts one windows-only image-copy session for the current workspace and each available immediate neighbor. It negotiates ARGB8888 DMA-BUF modifiers with Hyprland and uses GBM on the advertised GPU's render node. Each session alternates between two full-resolution buffers. The preview attaches the completed Wayland buffer directly to its own subsurface, waits for compositor release before reuse and scales via `wp_viewporter`. Mithshell never maps DMA-BUF pixels into CPU memory. The backdrop and panel decorations use small shared-memory buffers.
 
-The opening zoom uses the first batch of frames. While the overview is open the center requests up to 60 FPS and each neighbor up to 15 FPS. A slow or unchanged row may remain pending while others refresh. Vertical navigation retains capture sessions, DMA-BUF pairs and Wayland surfaces for shared workspaces. Only an entering neighbor needs a first capture before the slide begins. The wallpaper and keyboard layer stay in place. Reopen after a monitor or capture format change. `--shm` selects the same live scheduling with shared memory if GBM is unavailable at runtime. Both modes require normal transforms. The separate `--windows` probe is snapshot-only.
+The opening zoom uses the first batch of frames. While the overview is open the center requests up to 60 FPS and each neighbor up to 15 FPS. A slow or unchanged row may remain pending while others refresh. Vertical navigation retains capture sessions, DMA-BUF pairs and Wayland surfaces for shared workspaces. Only an entering neighbor needs a first capture before the slide begins. The wallpaper, widget column and keyboard layer stay in place. Reopen after a monitor or capture format change. `--shm` selects the same live scheduling with shared memory if GBM is unavailable at runtime. Both modes require normal transforms. The separate `--windows` probe is snapshot-only.
 
 Without `--show`, live mode reports capture throughput offscreen. Row 1 is current, row 0 is above, row 2 is below. First-batch time includes negotiation, buffer allocation and initial capture. FPS and request-to-ready p50/p95 exclude that first batch. Pixel buffer sizes assume four bytes per pixel, excluding padding, driver allocations and compositor intermediates. Captured frames may contain identical pixels. Results measure capture completion, not display refresh or application redraw rate.
 
