@@ -19,6 +19,7 @@ clap_complete = "4.5"
 env_logger = "0.11"
 flate2 = { version = "1", optional = true }
 futures-util = "0.3"
+gbm = { version = "0.18", default-features = false }
 gdk-pixbuf = "0.22"
 gio = "0.22"
 glib = "0.22"
@@ -56,6 +57,11 @@ tree-sitter-yaml = "0.7.2"
 unicode-segmentation = { version = "1", optional = true }
 ureq = "3.3.0"
 wait-timeout = "0.2.1"
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
 zed-font-kit = { version = "0.14.1-zed", optional = true }
 zeroize = { version = "1.9", optional = true }
 

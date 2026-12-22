@@ -219,22 +219,29 @@ impl Easing {
             Self::EmphasizedAccelerate => (0.3, 0.0, 0.8, 0.15),
         };
 
-        // Time is the x coordinate, not the Bezier parameter. Invert x using
-        // bisection: unlike Newton iteration this also handles flat derivatives
-        // at the endpoints without division by zero or special fallback paths.
-        // 48 steps narrow the parameter interval to 2^-48 before floating-point
-        // rounding, providing ample resolution for pixel/opacity sampling.
-        let (mut low, mut high) = (0.0, 1.0);
-        for _ in 0..48 {
-            let parameter = (low + high) * 0.5;
-            if coordinate(parameter, x1, x2) < progress {
-                low = parameter;
-            } else {
-                high = parameter;
-            }
-        }
-        coordinate((low + high) * 0.5, y1, y2).clamp(0.0, 1.0)
+        sample_bezier(progress, [x1, y1, x2, y2])
     }
+}
+
+pub(crate) fn sample_bezier(progress: f64, [x1, y1, x2, y2]: [f64; 4]) -> f64 {
+    if progress <= 0.0 || progress >= 1.0 {
+        return progress.clamp(0.0, 1.0);
+    }
+    // Time is the x coordinate, not the Bezier parameter. Invert x using
+    // bisection: unlike Newton iteration this also handles flat derivatives
+    // at the endpoints without division by zero or special fallback paths.
+    // 48 steps narrow the parameter interval to 2^-48 before floating-point
+    // rounding, providing ample resolution for pixel/opacity sampling.
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..48 {
+        let parameter = (low + high) * 0.5;
+        if coordinate(parameter, x1, x2) < progress {
+            low = parameter;
+        } else {
+            high = parameter;
+        }
+    }
+    coordinate((low + high) * 0.5, y1, y2).clamp(0.0, 1.0)
 }
 
 fn coordinate(parameter: f64, first: f64, second: f64) -> f64 {

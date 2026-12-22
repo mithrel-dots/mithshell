@@ -191,18 +191,18 @@ pub(crate) fn switch_workspace_if(
     Ok(())
 }
 
-fn dispatch(lua: &str, legacy: &str, allowed: &dyn Fn() -> bool) -> Result<()> {
+pub(crate) fn dispatch(lua: &str, legacy: &str, allowed: &dyn Fn() -> bool) -> Result<()> {
     if request_if(&format!("dispatch {lua}"), allowed).is_ok() {
         return Ok(());
     }
     request_if(&format!("dispatch {legacy}"), allowed).map(|_| ())
 }
 
-fn lua_string(value: &str) -> String {
+pub(crate) fn lua_string(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-fn query_json<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
+pub(crate) fn query_json<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
     let response = request(&format!("j/{command}"))?;
     serde_json::from_str(&response)
         .with_context(|| format!("failed to decode Hyprland `{command}` response"))

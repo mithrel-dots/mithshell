@@ -166,6 +166,14 @@ fn workspace_feedback(
 
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Overview {
+            monitor,
+            show,
+            windows,
+            live,
+            shm,
+            animations,
+        } => crate::overview::run(monitor, show, windows, live, shm, animations),
         Command::Completions { shell } => {
             command_client::generate_completions(shell);
             Ok(())

@@ -18,6 +18,7 @@ pub mod lock;
 pub mod media;
 pub mod motion;
 pub mod notifications;
+mod overview;
 pub mod preview;
 pub mod setup;
 pub mod state;

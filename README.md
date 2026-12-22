@@ -51,7 +51,18 @@ independent launcher window.
 provide video metadata and cached thumbnails; image and highlighted text
 previews work without them.
 
+## Workspace overview
+
+Run `mithshell overview --live --show` to open the experimental workspace
+overview on the focused output. Up and Down switch workspaces. Left and Right
+focus windows in scrolling layouts. Escape or Enter closes the overview.
+Inactive workspaces are visible while it is open. See the
+[overview guide](docs/overview.md) for capture requirements, configuration
+and offscreen benchmarks.
+
 ## Build
+
+The native overview needs GBM development files (provided by Mesa on Arch).
 
 ```sh
 cargo build --release

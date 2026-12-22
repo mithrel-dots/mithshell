@@ -233,6 +233,7 @@ fn command_request(command: Command) -> Result<(Request, bool)> {
             ThemeCommand::Palette => IpcCommand::ThemeCurrent,
             ThemeCommand::Reset => IpcCommand::ThemeReset,
         },
+        Command::Overview { .. } => bail!("overview runs locally"),
         Command::Daemon { .. } => bail!("daemon command cannot be sent over IPC"),
         Command::Completions { .. } => bail!("completions are generated locally, not over IPC"),
         Command::Setup { .. } => bail!("setup commands are handled locally, not over IPC"),

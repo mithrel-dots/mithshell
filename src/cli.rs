@@ -14,8 +14,38 @@ pub struct Cli {
     pub command: Command,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum OverviewAnimations {
+    Builtin,
+    Hyprland,
+    Off,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Capture Hyprland workspace previews locally (experimental).
+    Overview {
+        /// Output name (defaults to the focused output).
+        #[arg(long)]
+        monitor: Option<String>,
+        /// Show the overview. Up/down switch workspaces, left/right focus scrolling windows.
+        /// Enter or Escape closes it, as does inactivity (five seconds by default).
+        #[arg(long)]
+        show: bool,
+        /// Choose overview timing and easing, or disable overview animations.
+        #[arg(long, value_enum, default_value_t = OverviewAnimations::Builtin)]
+        animations: OverviewAnimations,
+        /// Also probe individual windows, including offscreen columns.
+        #[arg(long)]
+        windows: bool,
+        /// Stream workspace previews. Without --show, benchmark offscreen for five seconds.
+        #[arg(long, conflicts_with = "windows")]
+        live: bool,
+        /// Use shared memory instead of DMA-BUF for a live comparison.
+        #[arg(long, requires = "live")]
+        shm: bool,
+    },
+
     /// Run the long-lived shell.
     Daemon {
         /// Read configuration from this path instead of the XDG default.
