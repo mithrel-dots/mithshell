@@ -458,8 +458,11 @@ fn handle_notify(
     let _ = events.try_send(NotificationEvent::Show(notification));
 }
 
+const MAX_ACTIONS: usize = 32;
+
 /// The `actions` array alternates `key`, `label` pairs. A trailing unpaired
 /// entry (a malformed call) is dropped rather than panicking.
+/// Every view builds a button per action, so an absurd number of them would stall the shell.
 fn parse_actions(raw: &[String]) -> Vec<NotificationAction> {
     let mut seen = std::collections::HashSet::new();
     raw.as_chunks::<2>()
@@ -470,6 +473,7 @@ fn parse_actions(raw: &[String]) -> Vec<NotificationAction> {
             key: pair[0].clone(),
             label: pair[1].clone(),
         })
+        .take(MAX_ACTIONS)
         .collect()
 }
 
@@ -618,6 +622,14 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn caps_the_number_of_actions() {
+        let raw: Vec<String> = (0..2 * 1000).map(|index| (index / 2).to_string()).collect();
+        let actions = parse_actions(&raw);
+        assert_eq!(actions.len(), MAX_ACTIONS);
+        assert_eq!(actions[0].key, "0");
     }
 
     #[test]
