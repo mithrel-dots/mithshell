@@ -559,8 +559,13 @@ what the inherited stack permits.
 
 #### Behavior
 
-Every output gets its own card and they share one input buffer, so it does
-not matter which screen has keyboard focus. `Escape` clears the field instead
+Every output stays locked. The login card follows `[shell].monitors` and uses
+each output's `[shell.monitor_scales]` override or the global `[shell].scale`.
+Other outputs show only the lock backdrop. If no selected output is available,
+the card appears on all remaining outputs until a selected one returns.
+Typing on any output updates the shared password field.
+
+`Escape` clears the field instead
 of dismissing the lock, and a Caps Lock warning appears while the modifier is
 active. `mithshell reload` is refused while locked, since reloading rebuilds
 every window, and so are `toggle`, `open` and `search` -- the launcher can

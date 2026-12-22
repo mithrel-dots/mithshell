@@ -193,6 +193,8 @@ animation = "fade"
 margin = 12
 
 [lock]
+# Every output is locked. The login card follows shell.monitors and the shell
+# scale settings. If no selected monitor is available, all outputs show the card.
 # PAM service the lock screen authenticates against. When unset, mithshell
 # uses /etc/pam.d/mithshell if it exists and otherwise inherits
 # /etc/pam.d/login, which already has the right stack for the console user.

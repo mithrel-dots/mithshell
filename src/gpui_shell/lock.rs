@@ -316,6 +316,7 @@ impl Locker {
             exit_ticket: 0,
             exit_frames: None,
             windows: HashSet::new(),
+            cards: HashSet::new(),
             motion: Fade::settled(f32::from(visible)),
             backdrops: backdrop::Backdrops::default(),
             authority: None,
@@ -394,7 +395,7 @@ impl Locker {
             false
         });
         // Never filter by configured shell monitors, names, focus or Hyprland IPC.
-        for display in displays {
+        for display in &displays {
             let id = display.id();
             if self.windows.contains_key(&id) {
                 continue;
@@ -439,6 +440,18 @@ impl Locker {
                 }
             }
         }
+        // Select cards only after opening the protective surface on every output.
+        let cards = card_windows(
+            &self.presentation.shell,
+            displays.iter().filter_map(|display| {
+                let handle = self.windows.get(&display.id())?;
+                Some((handle.window_id(), display.connector_name()))
+            }),
+        );
+        active.update(cx, |screen, cx| {
+            screen.cards = cards;
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -647,6 +660,7 @@ struct Screen {
     exit_ticket: u64,
     exit_frames: Option<HashSet<WindowId>>,
     windows: HashSet<WindowId>,
+    cards: HashSet<WindowId>,
     motion: Fade,
     backdrops: backdrop::Backdrops,
     authority: Option<TrustedUnlock>,
@@ -1063,6 +1077,21 @@ impl Screen {
     }
 }
 
+/// Keep the prompt reachable if all configured monitors disappear or fail to open.
+fn card_windows<'a>(
+    shell: &ShellConfig,
+    windows: impl Iterator<Item = (WindowId, Option<&'a str>)>,
+) -> HashSet<WindowId> {
+    let (selected, others): (Vec<_>, Vec<_>) =
+        windows.partition(|(_, name)| shell.shows_on(name.unwrap_or_default()));
+    let visible = if selected.is_empty() {
+        others
+    } else {
+        selected
+    };
+    visible.into_iter().map(|(id, _)| id).collect()
+}
+
 impl Render for Screen {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_id = w.window_handle().window_id();
@@ -1094,6 +1123,39 @@ impl Render for Screen {
                     cx.notify();
                 }
             });
+        }
+        let root = div()
+            .id("lock")
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0))
+            .on_key_down(cx.listener(Self::key))
+            .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| {
+                s.caps = Some(e.capslock.on);
+                cx.notify();
+            }))
+            .when_some(backdrop, |root, backdrop| {
+                root.child(backdrop_texture(backdrop.sharp.clone(), 1.))
+                    .when_some(
+                        backdrop.blurred.clone().filter(|_| amount > 0.),
+                        |root, blurred| root.child(backdrop_texture(blurred, amount)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(rgb(0).opacity(backdrop.dim * amount)),
+                    )
+            });
+        if !self.cards.contains(&window_id) {
+            // Keyboard focus can land on a backdrop. Route it to the shared entry.
+            if !self.focus.is_focused(w) {
+                w.focus(&self.focus, cx);
+            }
+            return root.track_focus(&self.focus);
         }
         let presentation = &self.presentation;
         let palette = &presentation.palette;
@@ -1419,33 +1481,7 @@ impl Render for Screen {
             ))
             .child(styled("box.lock-power-row", buttons));
         let opacity = card.style().opacity.unwrap_or(1.);
-        div()
-            .id("lock")
-            .size_full()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0))
-            .on_key_down(cx.listener(Self::key))
-            .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| {
-                s.caps = Some(e.capslock.on);
-                cx.notify();
-            }))
-            .when_some(backdrop, |root, backdrop| {
-                root.child(backdrop_texture(backdrop.sharp.clone(), 1.))
-                    .when_some(
-                        backdrop.blurred.clone().filter(|_| amount > 0.),
-                        |root, blurred| root.child(backdrop_texture(blurred, amount)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .bg(rgb(0).opacity(backdrop.dim * amount)),
-                    )
-            })
-            .child(card.opacity(opacity * amount))
+        root.child(card.opacity(opacity * amount))
     }
 }
 
@@ -1465,6 +1501,35 @@ fn backdrop_texture(image: std::sync::Arc<RenderImage>, opacity: f32) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_follow_shell_monitors_and_fall_back_after_unplug() {
+        let mut shell = ShellConfig::default();
+        let first = WindowId::from(1u64);
+        let second = WindowId::from(2u64);
+        let unnamed = WindowId::from(3u64);
+        let windows = [
+            (first, Some("DP-1")),
+            (second, Some("DP-2")),
+            (unnamed, None),
+        ];
+        let all = HashSet::from([first, second, unnamed]);
+        assert_eq!(card_windows(&shell, windows.into_iter()), all);
+        shell.monitors = vec!["DP-1".into()];
+        assert_eq!(
+            card_windows(&shell, windows.into_iter()),
+            HashSet::from([first])
+        );
+        assert_eq!(
+            card_windows(&shell, windows.into_iter().skip(1)),
+            HashSet::from([second, unnamed])
+        );
+        shell.monitors = vec!["DP-1".into(), "DP-2".into()];
+        assert_eq!(
+            card_windows(&shell, windows.into_iter()),
+            HashSet::from([first, second])
+        );
+    }
 
     #[test]
     fn relock_reverses_the_fade_and_invalidates_the_exit() {
