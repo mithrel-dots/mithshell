@@ -855,7 +855,14 @@ mod tests {
         let peer = retained.unwrap();
         assert!(peer.connected());
         drop(stream);
-        assert!(!peer.connected());
+        // Another test that is starting a program holds a copy of the socket until it runs.
+        timeout(Duration::from_secs(2), async {
+            while peer.connected() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
         server.abort();
     }
 
