@@ -615,6 +615,9 @@ fn root_view(state: &State, cx: &mut Cx<State>) -> El {
 fn root_poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     let frame = state.view.poll(tx);
     if frame == Frame::Moving {
+        // Rune paces wakes with a timer that runs late. With a frame to wait for, it draws the
+        // next one when the compositor asks. The wake is for when no frame is shown.
+        tx.after_presented(|_: &mut State, _, tx| tx.live_only());
         tx.wake_after(Duration::ZERO);
     }
     // The last moving frame drew just short of the end.
