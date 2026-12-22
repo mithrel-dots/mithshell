@@ -169,7 +169,7 @@ impl Theme {
     }
 }
 
-fn key_file(file: File) -> Option<KeyFile> {
+pub(super) fn key_file(file: File) -> Option<KeyFile> {
     let index = KeyFile::new();
     let data = super::read_bytes(file, 1024 * 1024)?;
     index

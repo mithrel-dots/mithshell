@@ -1253,6 +1253,32 @@ def overview(s):
         s.hold(1.2)
 
 
+@scene("Overview of a scrolling workspace")
+def overview_scrolling(s):
+    s.hypr('hl.workspace_rule({workspace="2",layout="scrolling"}) hl.config({scrolling={column_width=0.95}})')
+    for workspace, kind, title in ((1, "photos", "Pictures"), (2, "terminal", "~/harbour"), (2, "chart", "Harbour Monitor"),
+                                   (2, "editor", "tides.rs"), (2, "photos", "Moorings"), (2, "terminal", "~/logbook")):
+        s.client(kind, title, workspace)
+    s.play()
+    time.sleep(1.5)
+    with s.record():
+        s.hold(.6)
+        s.caption("a workspace wider than the screen")
+        s.stack.enter_context(s.running([s.binary, "overview"]))
+        s.hold(2.6)
+        s.caption("Left moves the focus")
+        for pause in (.7, .7, 1.1):
+            s.key("Left")
+            s.hold(pause)
+        # Hyprland must not scroll back to the focused window meanwhile.
+        s.wait("window gliding into place", lambda: 0 <= next(c["at"][0] for c in json.loads(
+            s.run("hyprctl", "-j", "clients")) if c["title"] == "Harbour Monitor") < 100)
+        s.caption("Enter goes there")
+        s.key("Return")
+        s.wait("selected window", lambda: json.loads(s.run("hyprctl", "-j", "activewindow")).get("title") == "Harbour Monitor")
+        s.hold(1.4)
+
+
 @scene("Voice bubble", shell=PANEL, voice={"enabled": True})
 def voice(s):
     send = s.listener()

@@ -9,6 +9,8 @@ pub(super) struct Input {
     pub enabled: bool,
     pub dismiss: bool,
     pub focus_lost: bool,
+    /// The overview gave the keyboard back by itself.
+    pub released: bool,
     keyboard: Option<keyboard::WlKeyboard>,
 }
 
@@ -45,22 +47,10 @@ impl Dispatch<keyboard::WlKeyboard, ()> for State {
 }
 
 impl Input {
-    // Preserve key order even if Enter arrives during a slide. A focus
-    // transfer, unlike a close key, must never trigger further navigation.
-    pub fn finish(
-        &mut self,
-        name: &str,
-        mut navigate: impl FnMut(&str, Arrow) -> Result<Option<navigation::Destination>>,
-    ) -> Result<()> {
-        if !self.focus_lost {
-            for key in self.arrows.drain(..) {
-                navigate(name, key)?;
-            }
-        }
-        Ok(())
-    }
-
     fn handle(&mut self, event: keyboard::Event) {
+        if self.released {
+            return;
+        }
         self.focus_lost |= matches!(event, keyboard::Event::Leave { .. });
         if self.focus_lost {
             self.arrows.clear();
@@ -138,15 +128,7 @@ mod tests {
                 input.handle(key(code, keyboard::KeyState::Pressed));
             }
             assert!(input.dismiss);
-            let mut moves = Vec::new();
-            input
-                .finish("test", |_, key| {
-                    moves.push(key);
-                    Ok(None)
-                })
-                .unwrap();
-            assert_eq!(moves, [Arrow::Down, Arrow::Down]);
-            assert!(input.arrows.is_empty());
+            assert_eq!(input.arrows, [Arrow::Down, Arrow::Down]);
         }
         assert!(dismisses(key(1, keyboard::KeyState::Pressed)));
         assert!(!dismisses(key(1, keyboard::KeyState::Released)));

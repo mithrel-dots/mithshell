@@ -5,7 +5,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Timing {
+pub(crate) struct Timing {
     pub duration: Duration,
     curve: [f64; 4],
 }
@@ -35,7 +35,7 @@ impl Timing {
     }
 }
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Motion {
+pub(crate) struct Motion {
     pub open: Timing,
     pub close: Timing,
     pub slide: Timing,
@@ -85,7 +85,7 @@ struct Curve {
     y1: f64,
 }
 impl Motion {
-    const OFF: Self = Self {
+    pub const OFF: Self = Self {
         open: Timing::OFF,
         close: Timing::OFF,
         slide: Timing::OFF,

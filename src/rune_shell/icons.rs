@@ -227,6 +227,30 @@ fn load_icon(
         .or_else(|| named(&fallback.symbolic(), None))
 }
 
+/// The icon of the application whose windows have this class.
+pub(crate) fn application(class: &str, pixels: i32) -> Option<RgbaImage> {
+    let lower = class.to_lowercase();
+    // Any client chooses its class. Keep it from naming a path.
+    let entry = [class, &lower]
+        .into_iter()
+        .filter(|name| !name.contains('/'))
+        .find_map(|name| {
+            let file = Path::new("applications").join(format!("{name}.desktop"));
+            std::iter::once(glib::user_data_dir())
+                .chain(glib::system_data_dirs())
+                .find_map(|dir| theme::key_file(open_regular(&dir.join(&file))?))
+        });
+    let icon = entry.and_then(|entry| entry.string("Desktop Entry", "Icon").ok());
+    let names = icon.map(String::from).into_iter().chain(
+        [class, &lower]
+            .into_iter()
+            .filter(|name| !name.contains('/'))
+            .map(str::to_owned),
+    );
+    let sources: Vec<_> = names.map(TrayIcon::Name).collect();
+    load_icon(&sources, Icon::Executable, pixels, [200, 200, 200, 255])
+}
+
 fn open_regular(path: &Path) -> Option<File> {
     let file = OpenOptions::new()
         .read(true)

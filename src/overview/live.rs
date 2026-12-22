@@ -1,4 +1,4 @@
-//! One persistent image-copy session per row. Only the compositor touches pixels.
+//! One persistent image-copy session per picture. Only the compositor touches pixels.
 use super::*;
 use std::{collections::HashSet, fs::OpenOptions};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -14,21 +14,24 @@ const FORMAT: gbm::Format = gbm::Format::Argb8888;
 pub(super) struct Streams {
     pub(super) quiet: bool,
     slots: Vec<Slot>,
+    /// Windows that give no picture.
+    refused: HashSet<String>,
     busy: HashSet<Buffer>,
     retired: Vec<Buffer>,
     imported: Option<Buffer>,
     device: Option<gbm::Device<File>>,
 }
 
-pub(super) struct Preview {
-    pub row: usize,
-    pub workspace: String,
+/// The buffer and its size.
+pub(super) struct Picture {
     pub buffer: Buffer,
-    pub ready: bool,
+    pub size: (u32, u32),
 }
 
 struct Slot {
     workspace: String,
+    /// Empty for the whole workspace.
+    window: String,
     row: usize,
     session: Session,
     size: (u32, u32),
@@ -45,11 +48,30 @@ struct Slot {
     next: Instant,
     timings: Vec<Duration>,
 }
+impl Slot {
+    /// The overview goes on without it.
+    fn optional(&self) -> bool {
+        self.row != 1 || !self.window.is_empty()
+    }
+    fn picture(&self) -> Option<Picture> {
+        self.current.map(|i| Picture {
+            buffer: self.buffers[i].clone(),
+            size: self.size,
+        })
+    }
+    fn end(&mut self) {
+        if let Some((frame, _, _)) = self.pending.take() {
+            frame.destroy();
+        }
+        self.session.destroy();
+    }
+}
 impl Streams {
     pub fn add(
         &mut self,
         row: usize,
         workspace: &str,
+        window: &str,
         src: Source,
         copier: &copy::ExtImageCopyCaptureManagerV1,
         q: &Q,
@@ -58,6 +80,7 @@ impl Streams {
         src.destroy();
         self.slots.push(Slot {
             workspace: workspace.into(),
+            window: window.into(),
             row,
             session,
             size: (0, 0),
@@ -79,36 +102,40 @@ impl Streams {
     pub fn recycled(&self) -> bool {
         self.slots.iter().all(|slot| slot.timings.len() > 2)
     }
-    // Keep sessions, both buffers and any outstanding capture for shared rows.
+    // Keep sessions, both buffers and any outstanding capture for what is still shown.
     // The outgoing surface retains its last image until it slides off screen.
-    pub fn reconcile(&mut self, spaces: &[Workspace], current: usize) {
+    pub fn reconcile(&mut self, rows: &[Option<Row>; 3]) {
         self.retain_active(|slot| {
-            if let Some(i) = spaces
-                .iter()
-                .position(|w| w.name == slot.workspace)
-                .filter(|i| i.abs_diff(current) <= 1)
-            {
-                slot.row = i + 1 - current;
-                return true;
-            }
-            false
+            let shows = |row: &Option<Row>| {
+                row.as_ref().is_some_and(|row| {
+                    row.workspace == slot.workspace
+                        && row.tiles.iter().any(|tile| tile.window == slot.window)
+                })
+            };
+            let row = rows.iter().position(shows);
+            slot.row = row.unwrap_or(slot.row);
+            row.is_some()
         });
     }
     fn retain_active(&mut self, mut keep: impl FnMut(&mut Slot) -> bool) {
+        self.retain(|slot| !slot.stopped && keep(slot));
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&mut Slot) -> bool) {
         self.slots.retain_mut(|slot| {
-            if !slot.stopped && keep(slot) {
-                return true;
+            let kept = keep(slot);
+            if !kept {
+                slot.end();
+                for buffer in slot.buffers.drain(..) {
+                    self.busy.remove(&buffer);
+                    self.retired.push(buffer);
+                }
             }
-            if let Some((frame, _, _)) = slot.pending.take() {
-                frame.destroy();
-            }
-            slot.session.destroy();
-            for buffer in slot.buffers.drain(..) {
-                self.busy.remove(&buffer);
-                self.retired.push(buffer);
-            }
-            false
+            kept
         });
+    }
+    /// Give up the pictures of windows that are out of view. Their surfaces must be empty.
+    pub fn forget(&mut self, away: impl Fn(&str, &str) -> bool) {
+        self.retain(|slot| !away(&slot.workspace, &slot.window));
     }
     // Called after the corresponding subsurfaces have been destroyed.
     pub fn release_retired(&mut self) {
@@ -116,55 +143,46 @@ impl Streams {
             buffer.destroy();
         }
     }
-    pub fn retire_snapshot(&mut self, buffer: Buffer) {
-        self.retired.push(buffer);
-    }
-    pub fn has_row(&self, row: usize) -> bool {
-        self.slots.iter().any(|s| s.row == row)
-    }
-    pub fn uses_shm(&self) -> bool {
-        self.device.is_none()
-    }
-    pub fn active(&self) -> bool {
-        !self.slots.is_empty()
-    }
-    pub fn presented(&mut self) -> Vec<Preview> {
+    fn slot(&self, workspace: &str, window: &str) -> Option<&Slot> {
         self.slots
-            .iter_mut()
-            .map(|slot| {
-                let buffer = slot.buffers[slot.current.unwrap()].clone();
-                let ready = std::mem::take(&mut slot.ready);
-                if ready {
-                    self.busy.insert(buffer.clone());
+            .iter()
+            .find(|slot| slot.workspace == workspace && slot.window == window)
+    }
+    pub fn has(&self, workspace: &str, window: &str) -> bool {
+        self.refused.contains(window) || self.slot(workspace, window).is_some()
+    }
+    /// Whether the first picture of a window in the current row is on its way.
+    pub fn waiting(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.row == 1 && slot.current.is_none() && !slot.stopped)
+    }
+    /// Hand out the new pictures. `show` returns whether it attached one.
+    pub fn deliver(&mut self, mut show: impl FnMut(&str, &str, Picture) -> bool) -> bool {
+        let mut shown = false;
+        for slot in &mut self.slots {
+            if std::mem::take(&mut slot.ready)
+                && let Some(picture) = slot.picture()
+            {
+                let buffer = picture.buffer.clone();
+                if show(&slot.workspace, &slot.window, picture) {
+                    self.busy.insert(buffer);
+                    shown = true;
                 }
-                Preview {
-                    row: slot.row,
-                    workspace: slot.workspace.clone(),
-                    buffer,
-                    ready,
-                }
-            })
-            .collect()
+            }
+        }
+        shown
+    }
+    pub fn picture(&self, workspace: &str, window: &str) -> Option<Picture> {
+        self.slot(workspace, window)?.picture()
+    }
+    /// The compositor reads a buffer from here on, until it releases it.
+    pub fn attached(&mut self, buffer: &Buffer) {
+        self.busy.insert(buffer.clone());
     }
     #[cfg(test)]
     pub fn sessions(&self) -> Vec<Session> {
         self.slots.iter().map(|s| s.session.clone()).collect()
-    }
-    pub fn rows(&self) -> [Option<Thumbnail>; 3] {
-        let mut rows: [Option<Thumbnail>; 3] = Default::default();
-        for slot in &self.slots {
-            let (w, h) = slot.size;
-            let width = 640.min((w * 240 / h).max(1));
-            let height = (h * width / w).clamp(1, 240);
-            rows[slot.row] = Some(Thumbnail {
-                special: slot.workspace.starts_with("special:"),
-                original: Some(slot.buffers[slot.current.unwrap()].clone()),
-                width: width as usize,
-                height: height as usize,
-                pixels: vec![],
-            });
-        }
-        rows
     }
 }
 
@@ -181,8 +199,16 @@ impl Dispatch<Session, LiveCapture> for State {
             return;
         };
         match e {
-            session::Event::Stopped if slot.row != 1 => slot.stopped = true,
+            session::Event::Stopped if slot.optional() => {
+                slot.stopped = true;
+                s.stale = settled();
+            }
             session::Event::Stopped => s.error = Some("live capture stopped".into()),
+            // The window has a new size.
+            _ if slot.done && !slot.window.is_empty() => {
+                slot.stopped = true;
+                s.stale = settled();
+            }
             _ if slot.done => s.error = Some("capture constraints changed, reopen overview".into()),
             session::Event::BufferSize { width, height } => slot.size = (width, height),
             session::Event::DmabufDevice { device } => {
@@ -233,9 +259,16 @@ impl Dispatch<Frame, LiveCapture> for State {
                 slot.ready = true;
             }
             frame::Event::Ready => s.error = Some("unsupported live transform".into()),
-            frame::Event::Failed {
-                reason: WEnum::Value(frame::FailureReason::Stopped),
-            } if slot.row != 1 => slot.stopped = true,
+            frame::Event::Failed { reason }
+                if !slot.window.is_empty()
+                    || slot.optional() && reason == WEnum::Value(frame::FailureReason::Stopped) =>
+            {
+                slot.stopped = true;
+                if reason == WEnum::Value(frame::FailureReason::Unknown) {
+                    s.live.refused.insert(slot.window.clone());
+                }
+                s.stale = settled();
+            }
             frame::Event::Failed { reason } => {
                 s.error = Some(format!("row {} capture failed: {reason:?}", slot.row))
             }
@@ -333,7 +366,7 @@ pub(super) fn prepare(
     queue: &mut Queue,
     s: &mut State,
     shm: &Shm,
-    use_shm: bool,
+    patient: bool,
 ) -> Result<()> {
     if s.live.slots.iter().all(|slot| slot.current.is_some()) {
         return Ok(());
@@ -345,8 +378,11 @@ pub(super) fn prepare(
     // Prune between allocation phases only. Wayland dispatch during import
     // must not change the indices used by the allocation loop.
     s.live.retain_active(|_| true);
+    if s.live.slots.is_empty() {
+        return Ok(());
+    }
     let q = &queue.handle();
-    let dma = if use_shm {
+    let dma = if s.use_shm {
         None
     } else {
         let id = s.live.slots[0]
@@ -387,17 +423,22 @@ pub(super) fn prepare(
     }
     s.live.retain_active(|_| true);
     submit(&mut s.live, q, true);
+    let taken = |slot: &Slot| slot.current.is_some() || slot.stopped;
     wait(queue, s, |s| {
-        s.live
-            .slots
-            .iter()
-            .all(|slot| slot.current.is_some() || slot.stopped)
+        let mut slots = s.live.slots.iter();
+        slots.all(|slot| !slot.window.is_empty() || taken(slot))
     })?;
+    // A single window can be late or never give a picture. Its icon stands in until then.
+    if patient {
+        wait_for(queue, s, Duration::from_millis(100), |s| {
+            s.live.slots.iter().all(taken)
+        })?;
+    }
     s.live.retain_active(|_| true);
     if !s.live.quiet {
         println!(
             "backend={} buffers={:.1}MiB first_batch={:.1?}",
-            if use_shm { "shm" } else { "dmabuf" },
+            if s.use_shm { "shm" } else { "dmabuf" },
             bytes as f64 / 1048576.0,
             start.elapsed()
         );
@@ -410,7 +451,7 @@ fn submit(live: &mut Streams, q: &Q, initial: bool) {
         if initial && slot.current.is_some() {
             continue;
         }
-        if slot.pending.is_some() || slot.ready || Instant::now() < slot.next {
+        if slot.stopped || slot.pending.is_some() || slot.ready || Instant::now() < slot.next {
             continue;
         }
         let index = if slot.current == Some(0) { 1 } else { 0 };
@@ -429,27 +470,41 @@ fn submit(live: &mut Streams, q: &Q, initial: bool) {
     }
 }
 
+/// Why the overview has to be laid out again.
+pub(super) enum Step {
+    /// To another workspace: above for -1, below for 1.
+    Moved(f64, navigation::Destination),
+    Selected,
+    /// Windows came, went or changed size.
+    Changed,
+}
+
+/// Show new pictures as they arrive, until a key or a change needs a new layout. Without a stage
+/// it only measures the captures for `duration`.
 pub(super) fn stream(
     queue: &mut Queue,
     s: &mut State,
-    output: Option<(&WlSurface, &[Option<WlSurface>; 3], &str)>,
+    mut stage: Option<(&mut zoom::Stage, &str)>,
     duration: Duration,
     mut navigate: impl FnMut(&str, navigation::Arrow) -> Result<Option<navigation::Destination>>,
-) -> Result<Option<(navigation::Arrow, navigation::Destination)>> {
-    let mut refresh = None;
+) -> Result<Option<Step>> {
+    use navigation::Arrow;
     let start = Instant::now();
     let q = &queue.handle();
     for slot in &mut s.live.slots {
         slot.timings.clear();
         // An in-flight capture can finish while the geometry is animating.
         // Consume it in the presentation loop before requesting another one.
-        if output.is_none() {
+        if stage.is_none() {
             slot.ready = false;
         }
         slot.next = start;
     }
-    let mut expires = start + duration;
-    while Instant::now() < expires && !s.input.dismiss {
+    loop {
+        let expires = *s.expires.get_or_insert(start + duration);
+        if Instant::now() >= expires || s.input.dismiss {
+            break;
+        }
         queue.dispatch_pending(s)?;
         if let Some(err) = s.error.take() {
             bail!("{err}")
@@ -457,50 +512,31 @@ pub(super) fn stream(
         if s.input.dismiss {
             break;
         }
-        if let Some((_, _, name)) = output {
+        if let Some((stage, name)) = &mut stage {
             while let Some(key) = s.input.arrows.pop_front() {
-                expires = Instant::now() + duration;
-                if let Some(target) = navigate(name, key)? {
-                    if s.live.active()
-                        && matches!(key, navigation::Arrow::Left | navigation::Arrow::Right)
-                    {
-                        continue;
-                    }
-                    refresh = Some((key, target));
-                    break;
+                s.expires = Some(Instant::now() + duration);
+                let step = match key {
+                    Arrow::Left | Arrow::Right => s.select(key).then_some(Step::Selected),
+                    Arrow::Up => navigate(name, key)?.map(|to| Step::Moved(-1., to)),
+                    Arrow::Down => navigate(name, key)?.map(|to| Step::Moved(1., to)),
+                };
+                if step.is_some() {
+                    return Ok(step);
                 }
             }
-            if refresh.is_some() {
-                break;
+            if s.stale.is_some_and(|at| Instant::now() >= at) {
+                return Ok(Some(Step::Changed));
             }
-        }
-        let mut changed = false;
-        if let Some((_, surfaces, _)) = output {
-            for slot in s.live.slots.iter().filter(|slot| slot.stopped) {
-                if let Some(surface) = &surfaces[slot.row] {
-                    surface.attach(None, 0, 0);
-                    surface.commit();
-                    changed = true;
-                }
+            if s.live
+                .deliver(|w, window, picture| stage.present(w, window, picture))
+            {
+                stage.commit();
             }
-        }
-        s.live.retain_active(|_| true);
-        for slot in &mut s.live.slots {
-            if !std::mem::take(&mut slot.ready) {
-                continue;
+        } else {
+            s.live.retain_active(|_| true);
+            for slot in &mut s.live.slots {
+                slot.ready = false;
             }
-            if let Some((_, surfaces, _)) = output {
-                let surface = surfaces[slot.row].as_ref().context("missing row surface")?;
-                let buf = &slot.buffers[slot.current.unwrap()];
-                s.live.busy.insert(buf.clone());
-                surface.attach(Some(buf), 0, 0);
-                surface.damage(0, 0, i32::MAX, i32::MAX);
-                surface.commit();
-                changed = true;
-            }
-        }
-        if changed && let Some((root, _, _)) = output {
-            root.commit()
         }
         let before_submit = Instant::now();
         submit(&mut s.live, q, false);
@@ -508,27 +544,26 @@ pub(super) fn stream(
             .live
             .slots
             .iter()
-            .filter(|slot| slot.pending.is_none() && slot.next > before_submit)
+            .filter(|slot| slot.pending.is_none() && !slot.stopped && slot.next > before_submit)
             .map(|slot| slot.next)
-            .min()
-            .unwrap_or(expires)
-            .min(expires);
+            .chain(s.stale.filter(|_| stage.is_some()))
+            .fold(expires, Instant::min);
         read_events(queue, s, deadline)?;
     }
-    if s.input.dismiss
-        && let Some((_, _, name)) = output
-    {
-        s.input.finish(name, &mut navigate)?;
-    }
-    if refresh.is_some() {
-        return Ok(refresh);
+    if let Some((_, name)) = stage {
+        // Preserve key order even if Enter arrives during a slide.
+        while let Some(key) = s.input.arrows.pop_front() {
+            if matches!(key, Arrow::Left | Arrow::Right) {
+                s.select(key);
+            } else if navigate(name, key)?.is_some() {
+                // Nothing on screen shows the new workspace.
+                s.rows = Default::default();
+            }
+        }
     }
     let elapsed = start.elapsed().as_secs_f64();
     for slot in &mut s.live.slots {
-        if let Some((frame, _, _)) = slot.pending.take() {
-            frame.destroy()
-        }
-        slot.session.destroy();
+        slot.end();
         if s.live.quiet {
             continue;
         }
@@ -551,5 +586,5 @@ pub(super) fn stream(
         println!();
     }
     queue.flush()?;
-    Ok(refresh)
+    Ok(None)
 }

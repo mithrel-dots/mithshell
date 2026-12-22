@@ -74,13 +74,22 @@ struct Monitor {
     #[serde(rename = "specialWorkspace")]
     special: WorkspaceRef,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Client {
     monitor: i64,
     at: [i32; 2],
     size: [i32; 2],
     mapped: bool,
     hidden: bool,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    fullscreen: u8,
+    /// Zero for the focused window, then the ones focused before it.
+    #[serde(rename = "focusHistoryID", default)]
+    history: i32,
     #[serde(rename = "stableId", default)]
     stable: String,
     class: String,
@@ -88,31 +97,50 @@ struct Client {
     workspace: WorkspaceRef,
 }
 impl Monitor {
-    fn offscreen(&self, c: &Client) -> bool {
-        let (w, h) = if self.transform % 2 == 0 {
-            (self.width, self.height)
+    fn size(&self) -> (f64, f64) {
+        let (w, h) = (
+            f64::from(self.width) / self.scale,
+            f64::from(self.height) / self.scale,
+        );
+        if self.transform % 2 == 0 {
+            (w, h)
         } else {
-            (self.height, self.width)
-        };
-        let [x, y] = c.at;
-        x + c.size[0] <= self.x
-            || y + c.size[1] <= self.y
-            || f64::from(x - self.x) >= w as f64 / self.scale
-            || f64::from(y - self.y) >= h as f64 / self.scale
+            (h, w)
+        }
+    }
+
+    fn place(&self, c: &Client) -> Rect {
+        Rect {
+            x: f64::from(c.at[0] - self.x),
+            y: f64::from(c.at[1] - self.y),
+            w: f64::from(c.size[0]),
+            h: f64::from(c.size[1]),
+        }
+    }
+
+    fn offscreen(&self, c: &Client) -> bool {
+        let (w, h) = self.size();
+        let r = self.place(c);
+        r.x + r.w <= 0. || r.y + r.h <= 0. || r.x >= w || r.y >= h
     }
 }
+
 #[derive(Default)]
 struct Window {
     id: String,
     class: String,
     title: String,
 }
-mod animation;
+pub(crate) mod animation;
 mod keyboard;
 mod live;
 mod navigation;
+mod rows;
 mod toggle;
 mod wallpaper;
+mod zoom;
+
+use rows::{Rect, Row};
 
 #[derive(Default)]
 struct State {
@@ -120,6 +148,18 @@ struct State {
     column_socket: Option<std::path::PathBuf>,
     motion: animation::Motion,
     live: live::Streams,
+    /// Capture into shared memory instead of DMA-BUFs.
+    use_shm: bool,
+    /// Above, current and below.
+    rows: [Option<Row>; 3],
+    /// The window that Left and Right moved to, by its stable ID.
+    selected: Option<String>,
+    /// The addresses of windows that [`navigation::hold_still`] holds.
+    still: Vec<String>,
+    /// Windows came, went or changed size. Lay them out again at this time.
+    stale: Option<Instant>,
+    /// Closes without input until then.
+    expires: Option<Instant>,
     input: keyboard::Input,
     toggle: Option<std::os::unix::net::UnixListener>,
     configured: Option<(i32, i32)>,
@@ -133,6 +173,10 @@ struct State {
     normal: bool,
     ready: bool,
     error: Option<String>,
+}
+/// Closing a window makes the others move and resize too. Wait for them to settle.
+fn settled() -> Option<Instant> {
+    Some(Instant::now() + Duration::from_millis(100))
 }
 delegate_noop!(State: ignore Workspaces);
 delegate_noop!(State: ignore Windows);
@@ -204,7 +248,8 @@ impl Dispatch<list::ExtForeignToplevelListV1, ()> for State {
         _: &Q,
     ) {
         if let list::Event::Toplevel { toplevel } = e {
-            s.windows.push((toplevel, Window::default()))
+            s.windows.push((toplevel, Window::default()));
+            s.stale = settled();
         }
     }
 }
@@ -287,16 +332,32 @@ fn buffer(shm: &Shm, q: &Q, w: u32, h: u32) -> Result<(File, wl_buffer::WlBuffer
 }
 type Queue = wayland_client::EventQueue<State>;
 fn wait(queue: &mut Queue, s: &mut State, until: impl Fn(&State) -> bool) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    ensure!(
+        wait_for(queue, s, Duration::from_millis(500), until)?,
+        "capture timeout"
+    );
+    Ok(())
+}
+
+/// Whether it happened in time.
+fn wait_for(
+    queue: &mut Queue,
+    s: &mut State,
+    time: Duration,
+    until: impl Fn(&State) -> bool,
+) -> Result<bool> {
+    let deadline = Instant::now() + time;
     loop {
         queue.dispatch_pending(s)?;
         if let Some(err) = s.error.take() {
             bail!("{err}")
         }
         if until(s) {
-            return Ok(());
+            return Ok(true);
         }
-        ensure!(read_events(queue, s, deadline)?, "capture timeout");
+        if !read_events(queue, s, deadline)? {
+            return Ok(false);
+        }
     }
 }
 
@@ -318,21 +379,14 @@ fn read_events(queue: &mut Queue, s: &mut State, deadline: Instant) -> Result<bo
     Ok(true)
 }
 
-struct Thumbnail {
-    special: bool,
-    height: usize,
-    original: Option<wl_buffer::WlBuffer>,
-    width: usize,
-    pixels: Vec<u8>,
-}
-fn capture(
+/// Capture once and print how it went.
+fn probe(
     queue: &mut Queue,
     s: &mut State,
     shm: &Shm,
     copier: &copy::ExtImageCopyCaptureManagerV1,
     src: Source,
-    keep: bool,
-) -> Result<Thumbnail> {
+) -> Result<()> {
     let start = Instant::now();
     let q = &queue.handle();
     s.done = false;
@@ -352,33 +406,24 @@ fn capture(
         frame.capture();
         let result = wait(queue, s, |s| s.ready).context("frame");
         frame.destroy();
-        let original = if keep && result.is_ok() {
-            Some(buf)
-        } else {
-            buf.destroy();
-            None
-        };
+        buf.destroy();
         result?;
-        Ok((file, w, h, original))
+        Ok((file, w, h))
     })();
     session.destroy();
     src.destroy();
     queue.flush()?;
-    let (file, w, h, original) = result?;
+    let (file, w, h) = result?;
     ensure!(s.normal, "unsupported transform");
     let ready = start.elapsed();
     let width = 640.min((w * 240 / h).max(1));
     let height = (h * width / w).clamp(1, 240);
-    let mut row = vec![0; w as usize * 4];
-    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    let mut row = vec![[0; 4]; w as usize];
+    let mut points = Vec::with_capacity((width * height) as usize);
     for y in 0..height {
-        file.read_exact_at(&mut row, u64::from(y * h / height * w * 4))?;
-        for x in 0..width {
-            let i = (x * w / width * 4) as usize;
-            pixels.extend_from_slice(&row[i..i + 4]);
-        }
+        file.read_exact_at(row.as_flattened_mut(), u64::from(y * h / height * w * 4))?;
+        points.extend((0..width).map(|x| row[(x * w / width) as usize]));
     }
-    let (points, _) = pixels.as_chunks::<4>();
     let visible = points.iter().filter(|p| p[3] != 0).count();
     let varied = points.iter().any(|p| *p != points[0]);
     println!(
@@ -387,55 +432,97 @@ fn capture(
         start.elapsed(),
         visible * 100 / points.len()
     );
-    Ok(Thumbnail {
-        special: false,
-        height: height as usize,
-        original,
-        width: width as usize,
-        pixels,
-    })
+    Ok(())
 }
+
+/// Find out what the current workspace and its neighbors show, and where.
+fn read_rows(
+    s: &mut State,
+    m: &Monitor,
+    (spaces, current): &navigation::Destination,
+) -> Result<()> {
+    let clients: Vec<Client> = query_json("clients")?;
+    s.rows = std::array::from_fn(|row| {
+        let space = spaces.get((current + row).checked_sub(1)?)?;
+        let known = |(_, name): &(_, String)| *name == space.workspace.name;
+        s.workspaces.iter().find(|w| known(w))?;
+        Some(Row::new(space, m, &clients))
+    });
+    ensure!(s.rows[1].is_some(), "missing center workspace handle");
+    Ok(())
+}
+
+/// Before the current row's windows move behind the overview.
+fn hold_still(s: &mut State, m: &Monitor, here: &navigation::Destination) -> Result<()> {
+    let windows = s.rows[1].iter().flat_map(|row| &row.choices);
+    let mut windows: Vec<_> = windows.map(|c| c.address.clone()).collect();
+    windows.retain(|address| !s.still.contains(address));
+    if windows.is_empty() {
+        return Ok(());
+    }
+    navigation::hold_still(&windows)?;
+    s.still.append(&mut windows);
+    read_rows(s, m, here)
+}
+
+/// Capture the current workspace and its neighbors, keeping what is already captured.
+/// `patient` waits a moment for the pictures of single windows, to lay everything out anew.
 fn start_rows(
     globals: &wayland_client::globals::GlobalList,
     queue: &mut Queue,
     s: &mut State,
     shm: &Shm,
-    spaces: &[Workspace],
-    current: usize,
-    use_shm: bool,
+    m: &Monitor,
+    here: &navigation::Destination,
+    patient: bool,
 ) -> Result<()> {
     let q = &queue.handle();
     let copier: copy::ExtImageCopyCaptureManagerV1 = globals.bind(q, 1..=1, ())?;
     let source: Workspaces = globals.bind(q, 1..=1, ())?;
-    s.live.reconcile(spaces, current);
-    for (i, w) in spaces.iter().enumerate() {
-        let row = i as isize - current as isize + 1;
-        if !(0..3).contains(&row) || s.live.has_row(row as usize) {
-            continue;
+    let windows: Windows = globals.bind(q, 1..=1, ())?;
+    if patient {
+        s.stale = None;
+    }
+    read_rows(s, m, here)?;
+    s.live.reconcile(&s.rows);
+    for (i, row) in s.rows.iter().enumerate() {
+        let Some(row) = row else { continue };
+        for tile in row.tiles.iter().filter(|tile| tile.on_monitor) {
+            if s.live.has(&row.workspace, &tile.window) {
+                continue;
+            }
+            let src = if tile.window.is_empty() {
+                let handle = s.workspaces.iter().find(|(_, n)| *n == row.workspace);
+                let (handle, _) = handle.context("workspace removed")?;
+                source.create_source(handle, source::CaptureMode::WindowsOnly, q, ())
+            } else if let Some((handle, _)) = s.windows.iter().find(|(_, w)| w.id == tile.window) {
+                windows.create_source(handle, q, ())
+            } else {
+                continue;
+            };
+            s.live.add(i, &row.workspace, &tile.window, src, &copier, q);
         }
-        let Some((handle, _)) = s.workspaces.iter().find(|(_, name)| name == &w.name) else {
-            ensure!(i != current, "missing center workspace handle");
-            continue;
-        };
-        let src = source.create_source(handle, source::CaptureMode::WindowsOnly, q, ());
-        s.live.add(row as usize, &w.name, src, &copier, q);
     }
     source.destroy();
+    windows.destroy();
     copier.destroy();
-    live::prepare(globals, queue, s, shm, use_shm)
+    live::prepare(globals, queue, s, shm, patient)
 }
 
 pub fn run(socket: Option<std::path::PathBuf>, args: crate::cli::OverviewArgs) -> Result<()> {
     let toggle = args.toggles();
     let show = toggle || args.show;
-    let live = toggle || args.live || args.shm;
+    let live = show || args.live || args.shm;
     let windows = args.windows;
     let monitors: Vec<Monitor> = query_json("monitors")?;
     let m = monitors
         .into_iter()
         .find(|m| args.monitor.as_ref().map_or(m.focused, |n| *n == m.name))
         .context("output unavailable")?;
-    let mut s = State::default();
+    let mut s = State {
+        use_shm: args.shm,
+        ..Default::default()
+    };
     s.live.quiet = toggle;
     if show {
         let Some(listener) = toggle::acquire(&m.name, toggle).context("overview toggle")? else {
@@ -443,24 +530,13 @@ pub fn run(socket: Option<std::path::PathBuf>, args: crate::cli::OverviewArgs) -
         };
         s.toggle = Some(listener);
     }
-    let mut spaces: Vec<Workspace> = query_json("workspaces")?;
-    spaces.retain(|w| w.monitor == m.name);
-    spaces.sort_by_key(|w| w.id);
-    let focus = if m.special.name.is_empty() {
-        &m.active
-    } else {
-        &m.special
-    };
-    let current = spaces
-        .iter()
-        .position(|w| w.name == focus.name)
-        .context("active workspace missing")?;
+    let here = navigation::here(&m.name)?;
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let q = &queue.handle();
     let shm: Shm = globals.bind(q, 1..=1, ())?;
     let _: manager::ExtWorkspaceManagerV1 = globals.bind(q, 1..=1, ())?;
-    if windows {
+    if live || windows {
         let _: list::ExtForeignToplevelListV1 = globals.bind(q, 1..=1, ())?;
     }
     if show {
@@ -490,15 +566,21 @@ pub fn run(socket: Option<std::path::PathBuf>, args: crate::cli::OverviewArgs) -
     }
     queue.roundtrip(&mut s)?;
     if live {
-        start_rows(
-            &globals, &mut queue, &mut s, &shm, &spaces, current, args.shm,
-        )?;
+        start_rows(&globals, &mut queue, &mut s, &shm, &m, &here, true)?;
         if s.input.dismiss {
             return Ok(());
         }
         if show {
-            let rows = s.live.rows();
-            display(&globals, &mut queue, &mut s, &shm, &m.name, rows, vec![])?;
+            let hold = Duration::from_secs(s.settings.idle_seconds.clamp(1, 600).into());
+            zoom::display(
+                &globals,
+                &mut queue,
+                &mut s,
+                &m,
+                here,
+                hold,
+                navigation::navigate,
+            )?;
         } else {
             live::stream(
                 &mut queue,
@@ -512,10 +594,9 @@ pub fn run(socket: Option<std::path::PathBuf>, args: crate::cli::OverviewArgs) -
     }
     let copier: copy::ExtImageCopyCaptureManagerV1 = globals.bind(q, 1..=1, ())?;
     let source: Workspaces = globals.bind(q, 1..=1, ())?;
-    let mut rows: [Option<Thumbnail>; 3] = Default::default();
-    let mut columns = vec![];
     let mut captured_current = false;
-    for (i, w) in spaces.iter().enumerate() {
+    let (spaces, current) = here;
+    for (i, navigation::Space { workspace: w, .. }) in spaces.iter().enumerate() {
         let offset = i as isize - current as isize;
         if offset.abs() > 1 && w.windows == 0 {
             continue;
@@ -532,20 +613,13 @@ pub fn run(socket: Option<std::path::PathBuf>, args: crate::cli::OverviewArgs) -
             continue;
         };
         let src = source.create_source(handle, source::CaptureMode::WindowsOnly, q, ());
-        let mut thumb = match capture(&mut queue, &mut s, &shm, &copier, src, show && offset == 0) {
-            Ok(t) => t,
-            Err(e) => {
-                println!("{e:#}");
-                queue.roundtrip(&mut s)?;
-                s.error = None;
-                continue;
-            }
-        };
-        captured_current |= offset == 0;
-        if show && offset.abs() <= 1 {
-            thumb.special = w.name.starts_with("special:");
-            rows[(offset + 1) as usize] = Some(thumb)
+        if let Err(e) = probe(&mut queue, &mut s, &shm, &copier, src) {
+            println!("{e:#}");
+            queue.roundtrip(&mut s)?;
+            s.error = None;
+            continue;
         }
+        captured_current |= offset == 0;
     }
     ensure!(captured_current, "current workspace capture failed");
     if windows {
@@ -558,10 +632,6 @@ pub fn run(socket: Option<std::path::PathBuf>, args: crate::cli::OverviewArgs) -
             .take(16)
         {
             let off = m.offscreen(c);
-            let slot = columns.len();
-            if show {
-                columns.push(None);
-            }
             let active = c.workspace.matches(&m.active) || c.workspace.matches(&m.special);
             print!("window active={active} offscreen={off} ");
             let exact = s
@@ -591,22 +661,12 @@ pub fn run(socket: Option<std::path::PathBuf>, args: crate::cli::OverviewArgs) -
                 }
             );
             let src = manager.create_source(handle, q, ());
-            let thumb = match capture(&mut queue, &mut s, &shm, &copier, src, false) {
-                Ok(t) => t,
-                Err(e) => {
-                    println!("{e:#}");
-                    queue.roundtrip(&mut s)?;
-                    s.error = None;
-                    continue;
-                }
-            };
-            if show {
-                columns[slot] = Some(thumb);
+            if let Err(e) = probe(&mut queue, &mut s, &shm, &copier, src) {
+                println!("{e:#}");
+                queue.roundtrip(&mut s)?;
+                s.error = None;
             }
         }
-    }
-    if show {
-        display(&globals, &mut queue, &mut s, &shm, &m.name, rows, columns)?
     }
     Ok(())
 }
@@ -644,114 +704,6 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for State {
         }
     }
 }
-const WIDTH: usize = 704;
-const ROW: usize = 264;
-fn paint(canvas: &mut [u8], thumb: &Thumbnail, left: usize, top: usize, w: usize, h: usize) {
-    let height = thumb.height;
-    let scale = (w as f64 / thumb.width as f64).min(h as f64 / height as f64);
-    let dw = (thumb.width as f64 * scale) as usize;
-    let dh = (height as f64 * scale) as usize;
-    for y in 0..dh {
-        for x in 0..dw {
-            let src = (y * height / dh * thumb.width + x * thumb.width / dw) * 4;
-            let dst = ((top + (h - dh) / 2 + y) * WIDTH + left + (w - dw) / 2 + x) * 4;
-            let pixel = &thumb.pixels[src..src + 4];
-            // wl_shm ARGB is premultiplied. Composite over the row background.
-            for i in 0..4 {
-                canvas[dst + i] = pixel[i].saturating_add(
-                    (u16::from(canvas[dst + i]) * u16::from(255 - pixel[3]) / 255) as u8,
-                );
-            }
-        }
-    }
-}
-// Anchor at the middle row. A fixed stride hides both neighbors on 32:9.
-fn row_top(row: usize, height: usize, strip: bool) -> usize {
-    let stride = if strip {
-        ROW
-    } else {
-        height + (height / 24).max(3)
-    };
-    3 * ROW / 2 - height / 2 + row * stride - stride
-}
-fn compose(
-    rows: &[Option<Thumbnail>; 3],
-    columns: &[Option<Thumbnail>],
-    highlight_special: bool,
-) -> Vec<u8> {
-    let height = 3 * ROW + if columns.is_empty() { 0 } else { 136 };
-    let mut canvas = vec![0u8; WIDTH * height * 4];
-    for (i, row) in rows.iter().enumerate() {
-        let Some(t) = row else { continue };
-        let left = WIDTH / 2 - t.width / 2;
-        let top = row_top(i, t.height, !columns.is_empty());
-        let special = highlight_special && t.special;
-        // Premultiplied BGRA, matching the existing one-pixel row outlines.
-        let amber = if i == 1 {
-            [85, 193, 255, 255]
-        } else {
-            [58, 137, 190, 200]
-        };
-        for y in top - 1..top + t.height + 1 {
-            for x in left - 1..left + t.width + 1 {
-                let k = (y * WIDTH + x) * 4;
-                let edge = x < left || x >= left + t.width || y < top || y >= top + t.height;
-                let color = if special && edge {
-                    amber
-                } else if edge && i == 1 {
-                    [143, 128, 71, 152]
-                } else if edge {
-                    [48, 44, 39, 104]
-                } else {
-                    [17, 14, 12, 105]
-                };
-                canvas[k..k + 4].copy_from_slice(&color);
-            }
-        }
-        if special {
-            // Mirror the diamond tabs so either clipped neighbor is identifiable.
-            for cy in [top + t.height / 12, top + t.height - t.height / 12] {
-                let cx = left + t.width + 8;
-                for y in cy.saturating_sub(6)..=(cy + 6).min(height - 1) {
-                    for x in cx - 6..=cx + 6 {
-                        let d = x.abs_diff(cx) + y.abs_diff(cy);
-                        if d <= 6 {
-                            let k = (y * WIDTH + x) * 4;
-                            canvas[k..k + 4].copy_from_slice(if d <= 2 {
-                                &[22, 24, 32, 255]
-                            } else {
-                                &amber
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        // The zooming workspace is a separate full-resolution surface.
-        if t.original.is_none() {
-            paint(&mut canvas, t, left, top, t.width, t.height);
-        }
-    }
-    if !columns.is_empty() {
-        let w = (WIDTH - 24) / columns.len();
-        for (i, t) in columns.iter().enumerate() {
-            if let Some(t) = t {
-                paint(&mut canvas, t, 14 + w * i, 3 * ROW + 4, w - 4, 120);
-            } else {
-                for y in 3 * ROW + 44..3 * ROW + 84 {
-                    for x in 14 + w * i..10 + w * (i + 1) {
-                        let k = (y * WIDTH + x) * 4;
-                        canvas[k..k + 4].copy_from_slice(&[66, 55, 49, 255]);
-                    }
-                }
-            }
-        }
-    }
-    canvas
-}
-mod zoom;
-use zoom::display;
-
 fn configure(
     globals: &wayland_client::globals::GlobalList,
     queue: &mut Queue,
@@ -818,53 +770,6 @@ mod tests {
         assert!(!m.offscreen(&c));
         m.transform = 1;
         assert!(m.offscreen(&c));
-    }
-    #[test]
-    fn special_outline_and_diamonds_follow_the_row_and_can_be_disabled() {
-        for row in 0..3 {
-            let mut rows = [None, None, None];
-            rows[row] = Some(Thumbnail {
-                special: true,
-                height: 180,
-                width: 640,
-                original: None,
-                pixels: vec![0; 640 * 180 * 4],
-            });
-            let highlighted = compose(&rows, &[], true);
-            let plain = compose(&rows, &[], false);
-            let top = row_top(row, 180, false);
-            for (x, y) in [
-                (WIDTH / 2, top - 1),
-                (WIDTH / 2 + 328, top + 15),
-                (WIDTH / 2 + 328, top + 165),
-            ] {
-                let offset = (y * WIDTH + x) * 4;
-                assert_ne!(highlighted[offset..offset + 4], plain[offset..offset + 4]);
-            }
-            rows[row].as_mut().unwrap().special = false;
-            assert!(compose(&rows, &[], true) == plain);
-        }
-    }
-
-    #[test]
-    fn preview_centers_current_and_preserves_missing_columns() {
-        let t = || {
-            Some(Thumbnail {
-                special: false,
-                height: 1,
-                original: None,
-                width: 1,
-                pixels: vec![10, 20, 30, 255],
-            })
-        };
-        let canvas = compose(&[None, t(), None], &[None, t()], true);
-        let pixel = |x: usize, y: usize| {
-            let i = (y * WIDTH + x) * 4;
-            &canvas[i..i + 4]
-        };
-        assert_eq!(pixel(WIDTH / 2, ROW + ROW / 2), [10, 20, 30, 255]);
-        assert_eq!(pixel(180, 3 * ROW + 64), [66, 55, 49, 255]);
-        assert_eq!(pixel(520, 3 * ROW + 64), [10, 20, 30, 255]);
     }
     #[test]
     #[ignore = "requires a running Wayland compositor with layer shell"]

@@ -198,6 +198,15 @@ pub(crate) fn dispatch(lua: &str, legacy: &str, allowed: &dyn Fn() -> bool) -> R
     request_if(&format!("dispatch {legacy}"), allowed).map(|_| ())
 }
 
+pub(crate) fn eval(lua: &str) -> Result<()> {
+    let response = request(&format!("eval {lua}"))?;
+    anyhow::ensure!(
+        response.trim() == "ok",
+        "Hyprland rejected `{lua}`: {response}"
+    );
+    Ok(())
+}
+
 pub(crate) fn lua_string(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }

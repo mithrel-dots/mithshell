@@ -30,11 +30,11 @@ pub struct OverviewArgs {
     /// Capture workspace statistics once without displaying the overview.
     #[arg(long, conflicts_with_all = ["show", "live", "shm"])]
     pub probe: bool,
-    /// Show a snapshot, or the live overview with --live.
+    /// Open the live overview without closing one that is already open.
     #[arg(long)]
     pub show: bool,
     /// Also probe individual windows, including offscreen columns.
-    #[arg(long, conflicts_with_all = ["live", "shm"])]
+    #[arg(long, conflicts_with_all = ["show", "live", "shm"])]
     pub windows: bool,
     /// Stream workspace previews. Without --show, benchmark offscreen for five seconds.
     #[arg(long)]
@@ -324,7 +324,6 @@ mod tests {
             (&["--show"], false),
             (&["--probe"], false),
             (&["--windows"], false),
-            (&["--windows", "--show"], false),
             (&["--live", "--show"], false),
             (&["--live", "--shm"], false),
         ] {

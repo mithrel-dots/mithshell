@@ -2,7 +2,7 @@
 mod circles;
 mod desktop;
 mod desktop_widgets;
-mod icons;
+pub(crate) mod icons;
 mod island;
 mod kit;
 mod launcher;
