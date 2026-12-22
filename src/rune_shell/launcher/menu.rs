@@ -144,15 +144,24 @@ impl SearchView {
         tx.scroll_into_view_in(KEY, format!("action-{}", menu.cursor));
     }
 
-    /// Run the menu's action `index`, or the one under its cursor.
-    pub(super) fn choose_action(&mut self, index: Option<usize>, edit: &mut TextEdit, tx: &mut Tx) {
+    /// Run the pressed action, if the open menu has it, or the one under the menu's cursor.
+    pub(super) fn choose_action(
+        &mut self,
+        pressed: Option<&TarragonAction>,
+        edit: &mut TextEdit,
+        tx: &mut Tx,
+    ) {
         if actions_blocked() {
             return;
         }
         let Some(menu) = self.menu.take() else { return };
         self.focus = true;
         if let Some(result) = menu.target(&self.session.page) {
-            let action = &menu.items[index.unwrap_or(menu.cursor)];
+            let action = match pressed {
+                Some(pressed) => menu.items.iter().find(|item| *item == pressed),
+                None => menu.items.get(menu.cursor),
+            };
+            let Some(action) = action else { return };
             let change = self.session.execute(result, action, edit);
             self.apply(change, tx);
         }
@@ -171,8 +180,9 @@ impl SearchView {
             };
             item(label, index == menu.cursor, u)
                 .key(format!("action-{index}"))
-                .on_press(me.on_edit(move |view, edit, tx| {
-                    view.choose_action(Some(index), edit, tx);
+                .on_press(me.on_edit({
+                    let action = action.clone();
+                    move |view, edit, tx| view.choose_action(Some(&action), edit, tx)
                 }))
         });
         let surface = surface(u)

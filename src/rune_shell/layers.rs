@@ -5,6 +5,7 @@ mod osd;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
+    time::Duration,
 };
 
 use glib::thread_guard::ThreadGuard;
@@ -13,7 +14,7 @@ use rune::{
     OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Tx, WaylandLayer,
 };
 
-use super::ui::{self, Me, State, View};
+use super::ui::{self, Me, State, Task, View};
 pub(super) use osd::FullscreenOsd;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,6 +151,8 @@ pub(super) struct Host<V: 'static> {
     first: Rc<Cell<Option<WaylandLayer>>>,
     /// It should have the keyboard.
     keys: Rc<Cell<bool>>,
+    /// Lets the keyboard go when no frame comes.
+    release: Option<Task>,
     companions: Rc<Cell<usize>>,
     open: Option<Rc<Action>>,
 }
@@ -162,6 +165,7 @@ impl<V> Default for Host<V> {
             active: Role::Resting,
             first: Rc::default(),
             keys: Rc::default(),
+            release: None,
             companions: Rc::default(),
             open: None,
         }
@@ -236,12 +240,18 @@ impl<V: Layered> Host<V> {
         if had_keys {
             // If the pointer is over a surface that lets go of the keyboard, Hyprland returns to
             // the window that had it before, on whatever workspace. So show the closed shape first.
-            let (keys, handle) = (ThreadGuard::new(self.keys.clone()), surface.clone());
-            surface.after_presented(move |_, _, _| {
-                if !keys.into_inner().get() {
-                    handle.release_keys();
+            let release = || {
+                let (keys, handle) = (ThreadGuard::new(self.keys.clone()), surface.clone());
+                move || {
+                    if !keys.into_inner().get() {
+                        handle.release_keys();
+                    }
                 }
-            });
+            };
+            let (shown, late) = (release(), release());
+            surface.after_presented(move |_, _, _| shown());
+            // Behind a fullscreen window the compositor never shows that frame.
+            self.release = Some(me.after(Duration::from_millis(100), move |_, _| late()));
         }
     }
 

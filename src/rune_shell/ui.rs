@@ -89,7 +89,8 @@ static TASKS: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| {
     handle
 });
 
-/// Dropping a task cancels it, including a result already queued for the UI thread.
+/// Dropping a task cancels it. A result queued for the UI thread is dropped too when it comes from
+/// `after` or `Me::task`; work that `spawn`'s future posted itself still runs.
 #[must_use = "dropping a task cancels it"]
 pub(super) struct Task {
     abort: tokio::task::AbortHandle,

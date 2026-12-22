@@ -68,7 +68,12 @@ impl View for Island {
             let elapsed = start.elapsed();
             if elapsed >= animation.duration {
                 self.finish_animation();
-                turn = Turn::Changed;
+                // The last frame can uncover the pointer, which starts the next animation.
+                turn = if self.animation.is_some() {
+                    Turn::Moving
+                } else {
+                    Turn::Changed
+                };
             } else {
                 self.sample = animation.sample(elapsed);
                 self.apply_frame();
@@ -93,6 +98,8 @@ impl View for Island {
             }
         }
         if self.decorative_motion()
+            && !locked()
+            && self.column.is_none()
             && let Some(header) = self.content.header()
         {
             let wave =

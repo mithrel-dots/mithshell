@@ -204,11 +204,13 @@ pub fn run(cli: Cli) -> Result<()> {
                     ui::defer(move |shell, _| shell.reconcile(outputs));
                 });
             ui::install(app.handle());
+            let requests = start.requests.clone();
             let tarragon = services::attach(start);
             let run = rune::try_run_windows_with_args(RunOptions::default(), [], |displays| {
                 let outputs = outputs::connected(displays);
                 ui::defer(move |shell, _| {
                     shell.start_lock();
+                    services::accept(requests);
                     shell.queue_palette();
                     shell.reconcile(outputs);
                 });

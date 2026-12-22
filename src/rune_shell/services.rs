@@ -50,12 +50,17 @@ async fn serve(request: IncomingRequest) {
         .await;
 }
 
-pub(super) fn attach(start: Start) -> Option<tarragon::Listener> {
+/// Answer the command line. Only once the lock knows whether the session is locked: after a crash
+/// it may still be.
+pub(super) fn accept(requests: Receiver<IncomingRequest>) {
     ui::detach(async move {
-        while let Ok(request) = start.requests.recv().await {
+        while let Ok(request) = requests.recv().await {
             ui::detach(serve(request));
         }
     });
+}
+
+pub(super) fn attach(start: Start) -> Option<tarragon::Listener> {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         let (tx, rx) = async_channel::unbounded();
         hyprland::start_listener(tx);
