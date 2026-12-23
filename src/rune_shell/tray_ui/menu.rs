@@ -392,12 +392,8 @@ impl View for Menu {
 }
 
 impl Layered for Menu {
-    fn dismiss(&mut self, escape: bool, tx: &mut Tx) {
-        if escape {
-            self.back(tx);
-        } else {
-            self.close();
-        }
+    fn dismiss(&mut self, _: bool, _: &mut Tx) {
+        self.close();
     }
 }
 

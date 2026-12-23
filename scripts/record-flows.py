@@ -532,8 +532,12 @@ class TrayItem:
 
         for path, xml in ((sni.ITEM, sni.ITEM_XML), ("/Menu", sni.MENU_XML)):
             self.conn.register_object(path, Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0], called, property_, None)
+        # The shell sorts icons by bus name, and the bus's own names put 10 before 9.
+        name = "org.kde.StatusNotifierItem-" + title.replace(" ", "")
+        self.conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+                            V("(su)", (name, 0)), None, Gio.DBusCallFlags.NONE, 3000, None)
         self.conn.call_sync(sni.WATCHER, "/StatusNotifierWatcher", sni.WATCHER, "RegisterStatusNotifierItem",
-                            V("(s)", (self.conn.get_unique_name(),)), None, Gio.DBusCallFlags.NONE, 3000, None)
+                            V("(s)", (name,)), None, Gio.DBusCallFlags.NONE, 3000, None)
 
 
 # ------------------------------------------------------------------------- the private desktop
@@ -1099,6 +1103,7 @@ def circle_tray(s):
         s.hold(.9)
         s.caption("right-click for the menu")
         s.click(*s.inside(icons, 16, 17), button="right")
+        s.wait("menu open", lambda: s.island().get("tray_menu_open"))
         s.hold(1.4)
         s.key("Escape")
         s.hold(.4)
