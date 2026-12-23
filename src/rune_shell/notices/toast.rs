@@ -1,7 +1,7 @@
 //! One output's popups: a stack of toasts, or the pill above a fullscreen window.
 //!
-//! The surface keeps its place and only resizes: it grows before toasts move and shrinks once they
-//! rest. The toasts animate inside it, and only their own rounded boxes take the pointer.
+//! The surface keeps its place and size: Hyprland animates a new size by squeezing or stretching
+//! what is on it. The toasts animate inside, and only their own rounded boxes take the pointer.
 
 use std::{
     rc::Rc,
@@ -28,14 +28,17 @@ use crate::{
     state::{Notification, NotificationIdentity, Urgency},
 };
 
+/// Room around the toasts for the shadow they cast.
+const SHADOW: f32 = 40.;
+
 /// Where a popup goes and how large it may get, in logical pixels of its output.
 #[derive(Clone, Debug, PartialEq)]
 struct Geometry {
     pill: bool,
     placement: OverlayPlacement,
     zone: ExclusiveZone,
+    /// The pill, or the most the stack gets, without the room around it.
     size: (f32, f32),
-    max_height: f32,
     gap: f32,
     scale: f32,
 }
@@ -58,6 +61,7 @@ impl Geometry {
         }
         .min((height - 1.).max(0.));
         let max_height = (height - y.max(0.)).max(1.);
+        let room = if pill { 0. } else { SHADOW };
         Self {
             pill,
             placement: OverlayPlacement::Edge {
@@ -65,13 +69,13 @@ impl Geometry {
                     BottomLeft | BottomRight => ScreenEdge::Bottom,
                     _ => ScreenEdge::Top,
                 },
-                margin: y,
+                margin: y - room,
                 align: match position {
                     Pill | BelowPill => Align::Center,
                     TopLeft | BottomLeft => Align::Start,
                     TopRight | BottomRight => Align::End,
                 },
-                inset: x,
+                inset: if position.is_corner() { x - room } else { 0. },
             },
             // Centered surfaces use physical island coordinates; respecting its
             // exclusive zone here would count the island height twice.
@@ -82,9 +86,12 @@ impl Geometry {
             },
             size: (
                 px(if pill { 280. } else { 320. }).min(width - x).max(1.),
-                px(if pill { 36. } else { 58. }).min(max_height).max(1.),
+                if pill {
+                    px(36.).min(max_height).max(1.)
+                } else {
+                    max_height
+                },
             ),
-            max_height,
             gap,
             scale,
         }
@@ -98,6 +105,11 @@ impl Geometry {
                 ..
             }
         )
+    }
+
+    fn surface(&self) -> (f32, f32) {
+        let room = if self.pill { 0. } else { 2. * SHADOW };
+        (self.size.0 + room, self.size.1 + room)
     }
 
     fn px(&self, value: f32) -> f32 {
@@ -320,12 +332,10 @@ impl Popup {
             id,
             display: display.clone(),
             geometry: geometry.clone(),
-            height: geometry.size.1,
             padding: 0.,
             rows: vec![],
             motion,
             now: Instant::now(),
-            me: None,
         };
         stack.set(rows, motion);
         let namespace = if geometry.pill {
@@ -333,7 +343,7 @@ impl Popup {
         } else {
             "mithshell-notifications"
         };
-        let spec = layers::spec(namespace, display, geometry.placement, geometry.size)
+        let spec = layers::spec(namespace, display, geometry.placement, geometry.surface())
             .wayland_layer(layer)
             .exclusive_zone(geometry.zone);
         Self {
@@ -359,15 +369,12 @@ struct Stack {
     id: u64,
     display: DisplayId,
     geometry: Geometry,
-    /// The surface's height.
-    height: f32,
     /// What a style sheet adds around the rows.
     padding: f32,
     rows: Vec<Row>,
     motion: Motion,
     /// The time this frame shows.
     now: Instant,
-    me: Option<Me<Self>>,
 }
 
 impl Stack {
@@ -405,7 +412,7 @@ impl Stack {
     }
 
     fn scrolls(&self) -> bool {
-        self.room() + self.padding > self.geometry.max_height
+        self.room() + self.padding > self.geometry.size.1
     }
 
     fn measured(&mut self, revision: u64, height: f32, tx: &mut Tx) {
@@ -458,15 +465,31 @@ impl Stack {
             .child(face)
     }
 
-    fn toast(&self, me: &Me<Self>, row: &Row, (visible, gap): (f32, f32)) -> El {
-        let n = &row.notice;
-        let g = &self.geometry;
-        let path = if n.urgency == Urgency::Critical {
+    fn style(&self, row: &Row) -> (&'static str, f32) {
+        let path = if row.notice.urgency == Urgency::Critical {
             "box.notification-stack box.notification-toast.urgency-critical"
         } else {
             "box.notification-stack box.notification-toast"
         };
-        let radius = styles::radius(path).unwrap_or(g.px(16.));
+        let radius = styles::radius(path).unwrap_or(self.geometry.px(16.));
+        (path, radius)
+    }
+
+    /// The shadow of a toast that shows `visible` of its height `top` below the first one.
+    fn shade(&self, row: &Row, top: f32, visible: f32) -> El {
+        let (path, radius) = self.style(row);
+        let bounds = rune::el()
+            .key(format!("shade-{}", row.notice.revision))
+            .pin(Some(0.), Some(top), Some(0.), None)
+            .h(visible)
+            .layer_opacity(row.shown.value(self.now));
+        styles::cast_shadow(path, bounds, radius.min(visible / 2.))
+    }
+
+    fn toast(&self, me: &Me<Self>, row: &Row, (visible, gap): (f32, f32)) -> El {
+        let n = &row.notice;
+        let g = &self.geometry;
+        let (path, radius) = self.style(row);
         let resting = row.height.is_none_or(|height| height.resting(self.now));
         let height = row.height.map_or(0., |height| height.value(self.now));
         let mut card = card(n, path, g)
@@ -486,7 +509,6 @@ impl Stack {
         } else {
             card = card.h(height);
         }
-        let shade = rune::el().pin(Some(0.), Some(0.), Some(0.), Some(0.));
         let mut region = Vec::new();
         if !row.leaving {
             kit::rounded_region(rect(0., 0., g.size.0, height), radius, radius, &mut region);
@@ -497,14 +519,12 @@ impl Stack {
             .pin(Some(0.), Some(top), Some(0.), None)
             .layer_opacity(row.shown.value(self.now))
             .children(kit::input(&region))
-            .child(styles::cast_shadow(path, shade, radius))
             .child(card);
         let layer = if row.leaving {
             layer.inert()
         } else {
             track_hover(layer, &self.display, n.identity(), Surface::Popup(self.id))
         };
-        // The gap takes the drop shadow, but never the neighboring toast's text, icon or controls.
         rune::el()
             .key(n.revision.to_string())
             .w_full()
@@ -515,27 +535,12 @@ impl Stack {
 }
 
 impl View for Stack {
-    fn attached(&mut self, me: &Me<Self>) {
-        self.me = Some(me.clone());
-    }
-
     fn poll(&mut self, _: &mut Tx) -> Frame {
         self.settle(Instant::now());
         if self.rows.is_empty() {
             ui::defer(|shell, _| shell.notices.retire());
         }
         let moving = self.rows.iter().any(|row| !row.resting(self.now));
-        if !self.geometry.pill {
-            let measured = self.rows.iter().all(|row| row.height.is_some());
-            let room = (self.room() + self.padding).ceil();
-            let height = room.clamp(1., self.geometry.max_height);
-            if height > self.height || height < self.height && !moving && measured {
-                self.height = height;
-                if let Some(me) = &self.me {
-                    me.surface().resize((self.geometry.size.0, height));
-                }
-            }
-        }
         if moving { Frame::Moving } else { Frame::Idle }
     }
 
@@ -545,25 +550,32 @@ impl View for Stack {
         }
         let slots = self.slots();
         let rows_height = total(&slots);
+        let mut top = 0.;
+        let shades = self.rows.iter().zip(&slots).map(|(row, (visible, gap))| {
+            let shade = self.shade(row, top, *visible);
+            top += visible + gap;
+            shade
+        });
+        // Shadows fall on the desktop, never on a neighboring toast's text, icon or controls.
         // A toast that has not been measured yet has no height here either.
-        let column = rune::col()
-            .w_full()
-            .children(
-                self.rows
-                    .iter()
-                    .zip(slots)
-                    .map(|(row, slot)| self.toast(me, row, slot)),
-            )
-            .on_layout_tx(me.on_with(move |stack, [_, _, _, height]: [f32; 4], tx| {
+        let toasts = rune::col().w_full().children(shades).children(
+            self.rows
+                .iter()
+                .zip(&slots)
+                .map(|(row, slot)| self.toast(me, row, *slot)),
+        );
+        let column = rune::col().w_full().child(toasts).on_layout_tx(me.on_with(
+            move |stack, [_, _, _, height]: [f32; 4], tx| {
                 let padding = (height - rows_height).max(0.);
                 if (stack.padding - padding).abs() > 0.5 {
                     stack.padding = padding;
                 } else {
                     tx.live_only();
                 }
-            }));
+            },
+        ));
         let column = styles::apply("box.notification-stack", column);
-        let root = rune::col().w_full().h_full().child(column);
+        let root = rune::col().w_full().h_full().padding(SHADOW).child(column);
         // Only a stack taller than its output scrolls.
         if self.scrolls() {
             root.scroll(ScrollSpec::default())
@@ -843,7 +855,7 @@ mod tests {
             align: Align::Center,
             inset: 0.,
         };
-        assert_eq!(stack.placement, top(9. + 24. + 6.));
+        assert_eq!(stack.placement, top(9. + 24. + 6. - SHADOW));
         assert_eq!(stack.zone, ExclusiveZone::Ignore);
         assert_eq!(stack.size.0, 240.);
         config.notifications.position = NotificationPosition::Pill;
@@ -871,17 +883,17 @@ mod tests {
                 stack.placement,
                 OverlayPlacement::Edge {
                     edge,
-                    margin: 10.,
+                    margin: 10. - SHADOW,
                     align,
-                    inset: 10.
+                    inset: 10. - SHADOW
                 }
             );
             assert_eq!(stack.zone, ExclusiveZone::None);
             assert_eq!(stack.at_bottom(), at_bottom);
-            assert_eq!(stack.max_height, 1070.);
+            assert_eq!(stack.size.1, 1070.);
             // A margin larger than the output still leaves a valid surface.
             let tiny = Geometry::new(&config, "DP-1", (8., 8.));
-            assert_eq!((tiny.size, tiny.max_height), ((1., 1.), 1.));
+            assert_eq!(tiny.size, (1., 1.));
         }
     }
 

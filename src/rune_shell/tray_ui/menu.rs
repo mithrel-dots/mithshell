@@ -65,7 +65,7 @@ impl Menu {
             "mithshell-tray-menu",
             display,
             overlay(place),
-            (place.width, place.height),
+            extent(place),
         )
         // A press beside the menu only closes it, on the shell's other surfaces too.
         .outside_layer(WaylandLayer::Overlay)
@@ -205,10 +205,10 @@ impl Menu {
             .rows()
             .map(|row| if row.separator { 0.4 } else { 1.75 });
         let height = (0.5 + back + rows.sum::<f32>()).clamp(2., 24.);
-        let extent = size(self.rem * 14., self.rem * height + 2.);
-        let place = placement(self.anchor, extent, self.output);
+        let wanted = size(self.rem * 14., self.rem * height + 2.);
+        let place = placement(self.anchor, wanted, self.output);
         let surface = self.me().surface();
-        surface.resize((place.width, place.height));
+        surface.resize(extent(place));
         surface.set_placement(Some(overlay(place)));
         surface.set_outside(Some(beside(place)));
     }
@@ -351,7 +351,7 @@ impl View for Menu {
                 }
             }))
             .w_full()
-            .h_full()
+            .grow(1.)
             .hit()
             .fill(colors.surface.into())
             .border(1., colors.outline.into())
@@ -367,11 +367,13 @@ impl View for Menu {
             .key(format!("page-{page}"))
             .scroll(ScrollSpec::default())
             .grow(1.);
-        menu.child(if self.fetch.is_some() {
+        let menu = menu.child(if self.fetch.is_some() {
             list.child(self.bar("loading", "Loading…").child(text("Loading…")))
         } else {
             list.children(self.rows().map(|entry| self.row(me, entry, colors)))
-        })
+        });
+        // The surface is a row taller, see `extent`.
+        rune::col().w_full().h_full().pb(1.).child(menu)
     }
 
     fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -438,6 +440,12 @@ fn placement(anchor: Rect, menu: Size, output: Size) -> Rect {
         width,
         height,
     )
+}
+
+/// The surface of a menu at `place`. It ends in a transparent row: Hyprland stretches the last one
+/// while it animates a shorter surface.
+fn extent(place: Rect) -> (f32, f32) {
+    (place.width, place.height + 1.)
 }
 
 fn overlay(place: Rect) -> OverlayPlacement {

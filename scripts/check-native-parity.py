@@ -82,6 +82,15 @@ def frame(box):
         return np.asarray(image.convert("RGB"), dtype=np.int16)
 
 
+def toast_area(layer, height):
+    """The part of a toast surface that shows toasts, on an output of this height."""
+    if layer["h"] <= height / 2:
+        return layer
+    # Rune's surface has the output's height, and room for shadows around the toasts.
+    y = layer["y"] + 40
+    return layer | {"x": layer["x"] + 40, "y": y, "w": layer["w"] - 80, "h": min(layer["h"] - 80, height - y)}
+
+
 def configure(path, connector, scale, side="right"):
     path.write_text(f'[shell]\nmonitors=[{json.dumps(connector)}]\nscale={scale}\n'
                     f'[circles]\n{side}="media"\n[launcher]\npresentation="independent"\n'

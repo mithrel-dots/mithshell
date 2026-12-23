@@ -144,7 +144,9 @@ def check_auto_scale(runtime, binary, daemon, source, config, pointer, status, s
                                       globals_enabled=True) as process:
         def geometry(scale, pill_top, notice_top, view):
             layers = smoke["mapped_layers"]("mithshell-island")
-            toast = smoke["mapped"]("mithshell-notifications")
+            # The surface has 40 px room for shadows around the toasts.
+            toast = {name: layer | {"y": layer["y"] + 40}
+                     for name, layer in smoke["mapped"]("mithshell-notifications").items()}
             if len(layers) != 1 or layers[0][0] != source or set(toast) != {source}:
                 return None
             window = status()["windows"].get(source, {})

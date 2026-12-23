@@ -1167,7 +1167,9 @@ def notifications(s):
         s.hold(1.3)
         s.caption("invoking an action, dismissing")
         stack = s.layer("notifications")
-        origin = stack["x"], stack["y"]
+        # Rune's surface has the output's height, and room for shadows around the toasts.
+        room = 40 if stack["h"] > SIZE[1] / 2 else 0
+        origin = stack["x"] + room, stack["y"] + room
         toasts = lambda count: s.wait(f"{count} toasts", lambda: s.island()["notification_toasts"] == count)
         s.click(*s.inside(origin, 60, 87))
         toasts(2)

@@ -127,6 +127,8 @@ def exercise(ctx, bus):
 
     def live_corner():
         for name, layer in native.mapped_layers("mithshell-notifications"):
+            layer = native.toast_area(layer, ctx.size[1])
+            layer = dict(layer, h=min(layer["h"], 240))  # OCR fails with much desktop below the toasts.
             edge = ctx.size[0] - layer["x"] - layer["w"]
             if name == ctx.monitor and 0 <= edge < 64 and 0 <= layer["y"] < 128 and word_center(layer, TRANSIENT):
                 return layer
